@@ -1173,6 +1173,23 @@ int v = ((f(1, 2)) > (g(3, 4)) ? (f(1, 2)) : (g(3, 4)));
 )");
 }
 
+TEST(Preprocessor, FunctionMacroParamListSpacingAndKeywords) {
+  // Blanks around parameters and an empty list with a blank are fine, and a
+  // parameter may be named like a keyword: it is a word to the preprocessor.
+  EXPECT_EQ(pp(R"(
+#define ADD( a ,b ) ((a) + (b))
+#define ONE( ) 1
+#define KW(int, string) ((int) + (string))
+int v = ADD(1, 2) + ONE() + KW(3, 4);
+)"),
+            R"(
+
+
+
+int v = ((1) + (2)) + 1 + ((3) + (4));
+)");
+}
+
 // ---------------------------------------------------------------------------
 // 4. Comment stripping
 // ---------------------------------------------------------------------------
@@ -1996,7 +2013,15 @@ INSTANTIATE_TEST_SUITE_P(
                       // (RedefDifferentBody removed: redefining a macro is a non-fatal
                       // warning now, not an error -- see RedefinitionIsAllowedWithWarning.)
                       ErrorCase{"EmptyIfExpr", "#if\nint x;\n#endif\n"},
-                      ErrorCase{"TernaryMissingColon", "#if 1 ? 2\nint x;\n#endif\n"}),
+                      ErrorCase{"TernaryMissingColon", "#if 1 ? 2\nint x;\n#endif\n"},
+                      // A macro parameter list is identifiers separated by commas.
+                      ErrorCase{"MacroParamMissingComma", "#define F(a b) a\n"},
+                      ErrorCase{"MacroParamNotIdentifier", "#define F(1) 1\n"},
+                      ErrorCase{"MacroParamStrayChar", "#define F(@) x\n"},
+                      ErrorCase{"MacroParamTrailingComma", "#define F(a,) a\n"},
+                      ErrorCase{"MacroParamLeadingComma", "#define F(,b) b\n"},
+                      ErrorCase{"MacroParamUnclosed", "#define F(a\n"},
+                      ErrorCase{"MacroParamUnclosedAfterComma", "#define F(a,\n"}),
     [](const ::testing::TestParamInfo<ErrorCase>& i) { return i.param.name; });
 
 // ---------------------------------------------------------------------------
