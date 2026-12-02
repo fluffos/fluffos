@@ -822,12 +822,21 @@ void lpc_lex_close_file_conditionals() {
   }
 }
 
+// O(1): a level is only ever made emitting while every level outside it
+// emits (pp_cond_open() and the #elif/#else arms take the outer state into
+// account), and an outer level can only change while it is the innermost one.
+// So the innermost level answers for the whole stack -- no walk per
+// directive, which made deeply nested conditionals quadratic.
 bool lpc_lex_emitting() {
   if (!g_compile.pp_active) return true;
-  for (const auto& cs : g_compile.conds) {
-    if (!cs.emitting) return false;
-  }
-  return true;
+  return g_compile.conds.empty() || g_compile.conds.back().emitting;
+}
+
+// Whether every level OUTSIDE the innermost one emits: what an #elif/#else
+// on the innermost level decides against.
+static bool pp_outer_emitting() {
+  size_t const n = g_compile.conds.size();
+  return n < 2 || g_compile.conds[n - 2].emitting;
 }
 
 bool lpc_lex_builtin_macro(std::string_view name, ScratchString* out) {
@@ -1236,8 +1245,10 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
       }
       // Evaluated against the ENCLOSING levels: this level's own current
       // branch is being replaced.
-      cs->emitting = true;
-      bool outer = lpc_lex_emitting();
+      bool outer = pp_outer_emitting();
+      // The #elif expression below is evaluated as emitting code iff the
+      // enclosing levels emit.
+      cs->emitting = outer;
       bool cond = false;
       if (outer && !cs->had_true && !cs->seen_else) {
         ScratchString stripped = ScratchString(rest);
@@ -1257,8 +1268,7 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
       if (cs->seen_else) {
         lexerror("#else after #else");
       }
-      cs->emitting = true;
-      bool outer = lpc_lex_emitting();
+      bool outer = pp_outer_emitting();
       cs->emitting = outer && !cs->had_true && !cs->seen_else;
       cs->had_true = true;
       cs->seen_else = true;
