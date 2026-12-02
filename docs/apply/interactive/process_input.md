@@ -22,6 +22,11 @@ title: interactive / process_input
     string,  that  string  is used by the driver instead of what the player
     typed.
 
+    If process_input() raises an error, the driver stops calling it for that
+    player and parses the line itself. Running out of evaluation time is
+    different: the line is dropped (it is not parsed again on the exhausted
+    budget) and process_input() stays in use for the next line.
+
 ### AUTHOR
 
     Truilkan@TMI
