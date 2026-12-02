@@ -17,7 +17,8 @@ title: contrib / remove_charmode.pre
     sending one keystroke at a time (telnet), and input already typed ahead
     is kept and read as line input from then on (a backspace in it erases
     the character before it, as it would have in line mode). If a whole
-    line is already waiting, it is processed as the next command.
+    line is already waiting, it is processed next -- as a command, or by a
+    pending input_to()/get_char() callback, like any line typed.
 
     returns -1 if argument missing
     -2 in case of error (object destroyed or not interactive)
