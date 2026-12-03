@@ -1604,6 +1604,43 @@ std::string NawsThenMore() {
 
 }  // namespace
 
+// Saving a closing user's ed buffer calls the master
+// (get_save_file_name), and LPC there may destruct the user. That
+// destruct saves the same buffer again, nested, and frees it; the outer save
+// then wrote from freed memory (ASan: heap-use-after-free). The buffer is now
+// detached before the apply, so the nested save finds none.
+TEST_F(DriverTest, EdSaveSurvivesUserDestructedByMaster) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "void go() { ed(\"/data/zz_ed_reentry\"); }\n"
+        "void arm() { master()->set_ed_save_probe((: destruct($1) :)); }\n",
+        "ed_save_reentry", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  RunGuarded([&] {
+    save_command_giver(body);
+    safe_apply("go", body, 0, ORIGIN_DRIVER);
+    restore_command_giver();
+  });
+  ASSERT_NE(ip->ed_buffer, nullptr);
+  RunGuarded([&] { safe_apply("arm", body, 0, ORIGIN_DRIVER); });
+
+  RunGuarded([&] { remove_interactive(body, 0); });
+  svalue_t* r = nullptr;
+  RunGuarded([&] { r = safe_apply("query_ed_save_probe_result", master_ob, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(r, nullptr);
+  EXPECT_EQ(r->type, T_STRING);
+  if (r->type == T_STRING) EXPECT_STREQ(r->u.string, "ran");
+  EXPECT_TRUE(body->flags & O_DESTRUCTED);
+
+  RunGuarded([&] { free_object(&body, "EdSaveSurvivesUserDestructedByMaster"); });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
 // Telnet options follow what the client negotiated, and the config.
 namespace {
 constexpr char kDO = static_cast<char>(253);
