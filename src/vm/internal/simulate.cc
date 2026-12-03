@@ -1691,6 +1691,9 @@ void destruct_object(object_t* ob, const char* cause) {
    * only noticed when the awaited promise settles, which for a promise that
    * never settles is never. */
   abandon_coroutines_of_object(ob);
+  // Live -> Destructing -> Destructed: commit only from Destructing.
+  DEBUG_CHECK((ob->flags & (O_BEING_DESTRUCTED | O_DESTRUCTED)) != O_BEING_DESTRUCTED,
+              "destruct_object(): commit of an object not in its prepare phase.\n");
   ob->flags = (ob->flags & ~O_BEING_DESTRUCTED) | O_DESTRUCTED;
   /* moved this here from destruct2() -- see comments in destruct2() */
   if (ob->interactive) {
