@@ -5062,20 +5062,25 @@ case YY_STATE_EOF(SC_TEMPLATE_BODY):
             lexerror(YY_START == SC_TEMPLATE_BODY ? "End of file in template literal"
                                                    : "End of file in string");
             BEGIN(INITIAL);
-            return YYEOF;
+            // At the end of an #include'd file the literal ends with the
+            // file and scanning goes on: the INITIAL <<EOF>> rule pops back
+            // to the includer. Only the end of all input ends the scan.
+            if (lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE) {
+              return YYEOF;
+            }
           }
         }
 	YY_BREAK
 case 33:
 /* rule 33 can match eol */
 YY_RULE_SETUP
-#line 447 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 452 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { lpc_lex_newline(yyscanner); }
 	YY_BREAK
 case 34:
 /* rule 34 can match eol */
 YY_RULE_SETUP
-#line 448 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 453 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { lpc_lex_newline(yyscanner); }
 	YY_BREAK
 /* Simple one-character escapes, all decoded through the one shared
@@ -5086,12 +5091,12 @@ YY_RULE_SETUP
      * itself exists exactly once for string, template, AND char-literal
      * bodies. */
 case 35:
-#line 457 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 462 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 case 36:
-#line 458 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 463 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 case 37:
 YY_RULE_SETUP
-#line 458 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 463 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           yyextra->str_accum += static_cast<char>(lpc_lex_simple_escape(yytext[1]));
           STR_CHECK_OVERFLOW();
@@ -5099,7 +5104,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 38:
 YY_RULE_SETUP
-#line 462 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 467 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           lpc_lex_append_octal_escape(yyscanner, yytext, YY_START == SC_TEMPLATE_BODY);
           STR_CHECK_OVERFLOW();
@@ -5114,14 +5119,14 @@ YY_RULE_SETUP
      * instead of replicating that. */
 case 39:
 YY_RULE_SETUP
-#line 473 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 478 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           lpc_lex_append_bad_octal_escape(yyscanner, YY_START == SC_TEMPLATE_BODY);
         }
 	YY_BREAK
 case 40:
 YY_RULE_SETUP
-#line 476 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 481 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           lpc_lex_append_hex_escape(yyscanner, yytext, YY_START == SC_TEMPLATE_BODY);
           STR_CHECK_OVERFLOW();
@@ -5129,7 +5134,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 41:
 YY_RULE_SETUP
-#line 480 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 485 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           lpc_lex_append_bad_hex_escape(yyscanner, YY_START == SC_TEMPLATE_BODY);
           STR_CHECK_OVERFLOW();
@@ -5144,7 +5149,7 @@ YY_RULE_SETUP
      * support \u/\U. */
 case 42:
 YY_RULE_SETUP
-#line 491 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 496 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           lpc_lex_append_unicode_pair_escape(yyscanner, yytext);
           STR_CHECK_OVERFLOW();
@@ -5159,7 +5164,7 @@ YY_RULE_SETUP
      * purpose, and both still report a clear error and recover. */
 case 43:
 YY_RULE_SETUP
-#line 502 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 507 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           lpc_lex_append_unicode_escape(yyscanner, yytext);
           STR_CHECK_OVERFLOW();
@@ -5167,12 +5172,12 @@ YY_RULE_SETUP
 	YY_BREAK
 case 44:
 YY_RULE_SETUP
-#line 506 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 511 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { lexerror("Illegal unicode sequence."); }
 	YY_BREAK
 case 45:
 YY_RULE_SETUP
-#line 507 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 512 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           lpc_lex_append_long_unicode_escape(yyscanner, yytext, yyleng);
           STR_CHECK_OVERFLOW();
@@ -5180,12 +5185,12 @@ YY_RULE_SETUP
 	YY_BREAK
 case 46:
 YY_RULE_SETUP
-#line 511 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 516 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { lexerror("Illegal unicode sequence."); }
 	YY_BREAK
 case 47:
 YY_RULE_SETUP
-#line 512 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 517 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           lpc_lex_append_unknown_escape(yyscanner, yytext, YY_START == SC_TEMPLATE_BODY);
           STR_CHECK_OVERFLOW();
@@ -5199,7 +5204,7 @@ YY_RULE_SETUP
      * accumulation for Flex to sidestep. */
 case 48:
 YY_RULE_SETUP
-#line 523 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 528 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { BEGIN(SC_CHAR_BODY); }
 	YY_BREAK
 /* Simple escapes decode through the same shared table as
@@ -5208,7 +5213,7 @@ YY_RULE_SETUP
      * this rule's character class. */
 case 49:
 YY_RULE_SETUP
-#line 528 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 533 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           yylval_param->number = lpc_lex_simple_escape(yytext[1]);
           BEGIN(SC_CHAR_CLOSE);
@@ -5216,12 +5221,12 @@ YY_RULE_SETUP
 	YY_BREAK
 case 50:
 YY_RULE_SETUP
-#line 532 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 537 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = lpc_lex_char_octal_escape(yytext); BEGIN(SC_CHAR_CLOSE); }
 	YY_BREAK
 case 51:
 YY_RULE_SETUP
-#line 533 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 538 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           // Deviation from the original hand-written scanner (documented in
           // historical note): '\8'/'\9' aren't valid octal, so
@@ -5236,21 +5241,21 @@ YY_RULE_SETUP
 	YY_BREAK
 case 52:
 YY_RULE_SETUP
-#line 544 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 549 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = lpc_lex_char_hex_escape(yytext); BEGIN(SC_CHAR_CLOSE); }
 	YY_BREAK
 case 53:
 YY_RULE_SETUP
-#line 545 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 550 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = lpc_lex_char_bad_hex_escape(); BEGIN(SC_CHAR_CLOSE); }
 	YY_BREAK
 case 54:
 /* rule 54 can match eol */
-#line 547 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 552 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 case 55:
 /* rule 55 can match eol */
 YY_RULE_SETUP
-#line 547 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 552 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           yylval_param->number = '\n';
           lpc_lex_newline(yyscanner);
@@ -5259,7 +5264,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 56:
 YY_RULE_SETUP
-#line 552 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 557 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = lpc_lex_char_unknown_escape(yytext); BEGIN(SC_CHAR_CLOSE); }
 	YY_BREAK
 /* Matches the original's unconditional raw-byte fallback: any
@@ -5271,7 +5276,7 @@ YY_RULE_SETUP
 case 57:
 /* rule 57 can match eol */
 YY_RULE_SETUP
-#line 559 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 564 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           yylval_param->number = static_cast<unsigned char>(yytext[0]);
           BEGIN(SC_CHAR_CLOSE);
@@ -5279,7 +5284,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 58:
 YY_RULE_SETUP
-#line 563 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 568 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           BEGIN(INITIAL);
           reinterpret_cast<compiler_context_t *>(yyget_extra(yyscanner))->is_char_literal = true;
@@ -5296,13 +5301,13 @@ YY_RULE_SETUP
      * 10 instead of 0). The non-EOF failure pushes the offending byte
      * back for the next scan, matching the original. */
 case YY_STATE_EOF(SC_CHAR_BODY):
-#line 577 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 582 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           if (!lpc_lex_pop_splice_if_any(yyscanner)) { BEGIN(INITIAL); return lpc_lex_char_error(yylval_param); }
         }
 	YY_BREAK
 case YY_STATE_EOF(SC_CHAR_CLOSE):
-#line 580 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 585 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           if (!lpc_lex_pop_splice_if_any(yyscanner)) { BEGIN(INITIAL); return lpc_lex_char_error(yylval_param); }
         }
@@ -5310,7 +5315,7 @@ case YY_STATE_EOF(SC_CHAR_CLOSE):
 case 59:
 /* rule 59 can match eol */
 YY_RULE_SETUP
-#line 583 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 588 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           LPC_YYLESS(0);
           BEGIN(INITIAL);
@@ -5322,7 +5327,7 @@ YY_RULE_SETUP
      * the number. */
 case 60:
 YY_RULE_SETUP
-#line 592 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 597 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           int result = lpc_lex_function_param(yylval_param, yytext, yyleng);
           if (result != kLpcLexFunctionParamRetry) return result;
@@ -5335,7 +5340,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 61:
 YY_RULE_SETUP
-#line 601 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 606 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return lpc_lex_function_param(yylval_param, yytext, yyleng); }
 	YY_BREAK
 /* '(' compound tokens, reduced by 9.1/9.2 to just "(:" (one
@@ -5349,7 +5354,7 @@ YY_RULE_SETUP
 case 62:
 /* rule 62 can match eol */
 YY_RULE_SETUP
-#line 611 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 616 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           // '(' followed by the "::" scope operator, not a function-pointer
           // open. Put everything but '(' back -- whitespace included -- and
@@ -5362,7 +5367,7 @@ YY_RULE_SETUP
 case 63:
 /* rule 63 can match eol */
 YY_RULE_SETUP
-#line 619 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 624 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           /* 9.2: "(:" is one token; the named-vs-anonymous split lives in
            * the GRAMMAR now (shift-preference on the ':'/','' lookahead
@@ -5378,7 +5383,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 64:
 YY_RULE_SETUP
-#line 631 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 636 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '('; }
 	YY_BREAK
 /* Preprocessor directives -- ONE anchored rule, serving BOTH scan
@@ -5403,7 +5408,7 @@ YY_RULE_SETUP
      */
 case 65:
 YY_RULE_SETUP
-#line 654 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 659 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     /* A directive is scanned, not captured-then-repaired. C does this
      * as phases 2 (backslash-newline splice), 3 (comments -> space),
@@ -5430,14 +5435,14 @@ YY_RULE_SETUP
      * a word-ending comment returns to DATA. */
 case 66:
 YY_RULE_SETUP
-#line 678 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 683 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yy_push_state(SC_DIRECTIVE_SLASH, yyscanner);
 }
 	YY_BREAK
 case 67:
 YY_RULE_SETUP
-#line 681 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 686 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     BEGIN(SC_DIRECTIVE_DATA);
     yy_push_state(SC_DIRECTIVE_SLASH, yyscanner);
@@ -5446,14 +5451,14 @@ YY_RULE_SETUP
 case 68:
 /* rule 68 can match eol */
 YY_RULE_SETUP
-#line 685 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 690 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     lpc_lex_newline(yyscanner);
 }
 	YY_BREAK
 case 69:
 YY_RULE_SETUP
-#line 688 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 693 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yy_pop_state(yyscanner);
     yyextra->directive_accum += ' ';
@@ -5462,7 +5467,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 70:
 YY_RULE_SETUP
-#line 693 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 698 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yy_pop_state(yyscanner);
     yyextra->directive_accum += ' ';
@@ -5472,7 +5477,7 @@ YY_RULE_SETUP
 case 71:
 /* rule 71 can match eol */
 YY_RULE_SETUP
-#line 698 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 703 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum += '/';
     yy_pop_state(yyscanner);
@@ -5480,7 +5485,7 @@ YY_RULE_SETUP
 }
 	YY_BREAK
 case YY_STATE_EOF(SC_DIRECTIVE_SLASH):
-#line 703 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 708 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum += '/';
     yy_pop_state(yyscanner);
@@ -5488,7 +5493,7 @@ case YY_STATE_EOF(SC_DIRECTIVE_SLASH):
 	YY_BREAK
 case 72:
 YY_RULE_SETUP
-#line 707 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 712 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum += '/';
     yy_pop_state(yyscanner);
@@ -5500,32 +5505,32 @@ YY_RULE_SETUP
 case 73:
 /* rule 73 can match eol */
 YY_RULE_SETUP
-#line 715 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 720 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     lpc_lex_newline(yyscanner);
 }
 	YY_BREAK
 case 74:
 YY_RULE_SETUP
-#line 718 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 723 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { /* lone backslash, not a splice */ }
 	YY_BREAK
 case 75:
 YY_RULE_SETUP
-#line 719 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 724 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { /* discarded */ }
 	YY_BREAK
 case 76:
 /* rule 76 can match eol */
 YY_RULE_SETUP
-#line 720 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 725 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yy_pop_state(yyscanner);
     LPC_YYLESS(0);
 }
 	YY_BREAK
 case YY_STATE_EOF(SC_DIRECTIVE_LINE_COMMENT):
-#line 724 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 729 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yy_pop_state(yyscanner);
 }
@@ -5536,19 +5541,19 @@ case YY_STATE_EOF(SC_DIRECTIVE_LINE_COMMENT):
 case 77:
 /* rule 77 can match eol */
 YY_RULE_SETUP
-#line 731 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 736 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     lpc_lex_newline(yyscanner);
 }
 	YY_BREAK
 case 78:
 YY_RULE_SETUP
-#line 735 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 740 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yyextra->directive_accum.append(yytext, yyleng); }
 	YY_BREAK
 case 79:
 YY_RULE_SETUP
-#line 736 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 741 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum += yytext[0];
     BEGIN(SC_DIRECTIVE_WORD);
@@ -5556,7 +5561,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 80:
 YY_RULE_SETUP
-#line 740 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 745 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     LPC_YYLESS(0);
     BEGIN(SC_DIRECTIVE_DATA);
@@ -5564,14 +5569,14 @@ YY_RULE_SETUP
 	YY_BREAK
 case 81:
 YY_RULE_SETUP
-#line 745 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 750 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum.append(yytext, yyleng);
 }
 	YY_BREAK
 case 82:
 YY_RULE_SETUP
-#line 748 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 753 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum.append(yytext, yyleng);
     BEGIN(SC_DIRECTIVE_DATA);
@@ -5579,7 +5584,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 83:
 YY_RULE_SETUP
-#line 752 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 757 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     LPC_YYLESS(0);
     BEGIN(SC_DIRECTIVE_DATA);
@@ -5593,14 +5598,14 @@ YY_RULE_SETUP
      * literal. */
 case 84:
 YY_RULE_SETUP
-#line 763 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 768 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum.append(yytext, yyleng);
 }
 	YY_BREAK
 case 85:
 YY_RULE_SETUP
-#line 766 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 771 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum += '"';
     yy_push_state(SC_DIRECTIVE_STRING, yyscanner);
@@ -5608,7 +5613,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 86:
 YY_RULE_SETUP
-#line 770 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 775 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum += '`';
     yy_push_state(SC_DIRECTIVE_TEMPLATE, yyscanner);
@@ -5616,12 +5621,12 @@ YY_RULE_SETUP
 	YY_BREAK
 case 87:
 YY_RULE_SETUP
-#line 774 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 779 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yyextra->directive_accum += yytext[0]; }
 	YY_BREAK
 case 88:
 YY_RULE_SETUP
-#line 776 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 781 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum += '"';
     yy_pop_state(yyscanner);
@@ -5629,7 +5634,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 89:
 YY_RULE_SETUP
-#line 780 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 785 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum += '`';
     yy_pop_state(yyscanner);
@@ -5638,35 +5643,35 @@ YY_RULE_SETUP
 case 90:
 /* rule 90 can match eol */
 YY_RULE_SETUP
-#line 784 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 789 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     lpc_lex_newline(yyscanner);
 }
 	YY_BREAK
 case 91:
 YY_RULE_SETUP
-#line 787 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 792 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum.append(yytext, yyleng);
 }
 	YY_BREAK
 case 92:
 YY_RULE_SETUP
-#line 790 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 795 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum.append(yytext, yyleng);
 }
 	YY_BREAK
 case 93:
 YY_RULE_SETUP
-#line 793 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 798 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum.append(yytext, yyleng);
 }
 	YY_BREAK
 case 94:
 YY_RULE_SETUP
-#line 796 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 801 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yyextra->directive_accum += '\\';
 }
@@ -5674,7 +5679,7 @@ YY_RULE_SETUP
 case 95:
 /* rule 95 can match eol */
 YY_RULE_SETUP
-#line 799 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 804 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yy_pop_state(yyscanner);
     LPC_YYLESS(0);
@@ -5682,7 +5687,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case YY_STATE_EOF(SC_DIRECTIVE_STRING):
 case YY_STATE_EOF(SC_DIRECTIVE_TEMPLATE):
-#line 803 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 808 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yy_pop_state(yyscanner);
 }
@@ -5690,7 +5695,7 @@ case YY_STATE_EOF(SC_DIRECTIVE_TEMPLATE):
 case 96:
 /* rule 96 can match eol */
 YY_RULE_SETUP
-#line 807 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 812 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yy_pop_state(yyscanner);
     lpc_lex_newline(yyscanner);
@@ -5712,7 +5717,7 @@ YY_RULE_SETUP
 case YY_STATE_EOF(SC_DIRECTIVE):
 case YY_STATE_EOF(SC_DIRECTIVE_WORD):
 case YY_STATE_EOF(SC_DIRECTIVE_DATA):
-#line 825 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 830 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
     yy_pop_state(yyscanner);
     LpcDirectiveAction act = lpc_lex_on_directive(
@@ -5733,18 +5738,18 @@ case YY_STATE_EOF(SC_DIRECTIVE_DATA):
      * ties with it, and the directive rule is written first. */
 case 97:
 YY_RULE_SETUP
-#line 843 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 848 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { /* dead-branch line */ }
 	YY_BREAK
 case 98:
 YY_RULE_SETUP
-#line 844 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 849 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { /* dead-branch remainder */ }
 	YY_BREAK
 case 99:
 /* rule 99 can match eol */
 YY_RULE_SETUP
-#line 845 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 850 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { lpc_lex_newline(yyscanner); }
 	YY_BREAK
 /* Heredoc "@"/"@@" prefix and terminator identifier: fully native, no
@@ -5755,7 +5760,7 @@ YY_RULE_SETUP
      * still detected even though that rule then never fires. */
 case 100:
 YY_RULE_SETUP
-#line 853 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 858 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           yyextra->heredoc_terminator.clear();
           yyextra->heredoc_is_array = (yyleng == 2);
@@ -5764,13 +5769,13 @@ YY_RULE_SETUP
 	YY_BREAK
 case 101:
 YY_RULE_SETUP
-#line 858 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 863 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yyextra->heredoc_terminator.assign(yytext, yyleng); }
 	YY_BREAK
 case 102:
 /* rule 102 can match eol */
 YY_RULE_SETUP
-#line 859 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 864 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           /* parseHeredoc() reads the body through lpc_lex_getc() (Flex's
            * own stream), so no rewind/flush choreography is needed here
@@ -5801,11 +5806,11 @@ YY_RULE_SETUP
      * original does. */
 case 103:
 YY_RULE_SETUP
-#line 886 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 891 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { /* consumed; next scan decides via <<EOF>> or "." below */ }
 	YY_BREAK
 case YY_STATE_EOF(SC_HEREDOC_TERM):
-#line 887 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 892 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           if (!lpc_lex_pop_splice_if_any(yyscanner)) {
             // Matches the original: EOF anywhere before the trailing
@@ -5813,13 +5818,15 @@ case YY_STATE_EOF(SC_HEREDOC_TERM):
             // terminator identifier was already read.
             lexerror("Illegal terminator");
             BEGIN(INITIAL);
-            return YYEOF;
+            if (lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE) {  // see the string rule
+              return YYEOF;
+            }
           }
         }
 	YY_BREAK
 case 104:
 YY_RULE_SETUP
-#line 897 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 904 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           // Non-whitespace, non-newline byte right after the terminator
           // name (or immediately after "@"/"@@"): the original leaves it
@@ -5836,177 +5843,177 @@ YY_RULE_SETUP
 	YY_BREAK
 case 105:
 YY_RULE_SETUP
-#line 911 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 918 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = '+'; return L_INC_DEC; }
 	YY_BREAK
 case 106:
 YY_RULE_SETUP
-#line 912 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 919 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_ADD_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 107:
 YY_RULE_SETUP
-#line 913 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 920 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '+'; }
 	YY_BREAK
 case 108:
 YY_RULE_SETUP
-#line 914 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 921 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return L_ARROW; }
 	YY_BREAK
 case 109:
 YY_RULE_SETUP
-#line 915 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 922 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = '-'; return L_INC_DEC; }
 	YY_BREAK
 case 110:
 YY_RULE_SETUP
-#line 916 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 923 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_SUB_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 111:
 YY_RULE_SETUP
-#line 917 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 924 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '-'; }
 	YY_BREAK
 case 112:
 YY_RULE_SETUP
-#line 919 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 926 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_LAND_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 113:
 YY_RULE_SETUP
-#line 920 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 927 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return L_LAND; }
 	YY_BREAK
 case 114:
 YY_RULE_SETUP
-#line 921 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 928 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_AND_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 115:
 YY_RULE_SETUP
-#line 922 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 929 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '&'; }
 	YY_BREAK
 case 116:
 YY_RULE_SETUP
-#line 924 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 931 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_LOR_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 117:
 YY_RULE_SETUP
-#line 925 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 932 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return L_LOR; }
 	YY_BREAK
 case 118:
 YY_RULE_SETUP
-#line 926 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 933 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_OR_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 119:
 YY_RULE_SETUP
-#line 927 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 934 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '|'; }
 	YY_BREAK
 case 120:
 YY_RULE_SETUP
-#line 929 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 936 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_XOR_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 121:
 YY_RULE_SETUP
-#line 930 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 937 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '^'; }
 	YY_BREAK
 case 122:
 YY_RULE_SETUP
-#line 932 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 939 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_LSH_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 123:
 YY_RULE_SETUP
-#line 933 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 940 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_LSH; return L_SHIFT; }
 	YY_BREAK
 case 124:
 YY_RULE_SETUP
-#line 934 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 941 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_LE; return L_ORDER; }
 	YY_BREAK
 case 125:
 YY_RULE_SETUP
-#line 935 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 942 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '<'; }
 	YY_BREAK
 case 126:
 YY_RULE_SETUP
-#line 937 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 944 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_RSH_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 127:
 YY_RULE_SETUP
-#line 938 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 945 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_RSH; return L_SHIFT; }
 	YY_BREAK
 case 128:
 YY_RULE_SETUP
-#line 939 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 946 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_GE; return L_ORDER; }
 	YY_BREAK
 case 129:
 YY_RULE_SETUP
-#line 940 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 947 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_GT; return L_ORDER; }
 	YY_BREAK
 case 130:
 YY_RULE_SETUP
-#line 942 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 949 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_MULT_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 131:
 YY_RULE_SETUP
-#line 943 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 950 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '*'; }
 	YY_BREAK
 case 132:
 YY_RULE_SETUP
-#line 945 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 952 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_MOD_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 133:
 YY_RULE_SETUP
-#line 946 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 953 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '%'; }
 	YY_BREAK
 case 134:
 YY_RULE_SETUP
-#line 948 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 955 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_DIV_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 135:
 YY_RULE_SETUP
-#line 949 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 956 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '/'; }
 	YY_BREAK
 case 136:
 YY_RULE_SETUP
-#line 951 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 958 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_EQ; return L_EQ_NE; }
 	YY_BREAK
 case 137:
 YY_RULE_SETUP
-#line 952 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 959 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_ASSIGN; return L_ASSIGN; }
 	YY_BREAK
 case 138:
 YY_RULE_SETUP
-#line 954 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 961 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_NULLISH_EQ; return L_ASSIGN; }
 	YY_BREAK
 case 139:
 YY_RULE_SETUP
-#line 955 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 962 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return L_QUESTION_QUESTION; }
 	YY_BREAK
 /* Optional chaining "?." (mapping member/bracket access, e.g. m?.key,
@@ -6018,42 +6025,42 @@ case 140:
 yyg->yy_c_buf_p = yy_cp = yy_bp + 2;
 YY_DO_BEFORE_ACTION; /* set up yytext again */
 YY_RULE_SETUP
-#line 960 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 967 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return L_OPTIONAL_DOT; }
 	YY_BREAK
 case 141:
 YY_RULE_SETUP
-#line 961 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 968 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '?'; }
 	YY_BREAK
 case 142:
 YY_RULE_SETUP
-#line 963 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 970 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { yylval_param->number = F_NE; return L_EQ_NE; }
 	YY_BREAK
 case 143:
 YY_RULE_SETUP
-#line 964 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 971 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '!'; }
 	YY_BREAK
 case 144:
 YY_RULE_SETUP
-#line 966 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 973 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return L_COLON_COLON; }
 	YY_BREAK
 case 145:
 YY_RULE_SETUP
-#line 967 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 974 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return ':'; }
 	YY_BREAK
 case 146:
 YY_RULE_SETUP
-#line 969 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 976 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return L_DOT_DOT_DOT; }
 	YY_BREAK
 case 147:
 YY_RULE_SETUP
-#line 970 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 977 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return L_RANGE; }
 	YY_BREAK
 /* Optional chaining bracket form "m.?[idx]" -- the only grammar
@@ -6062,17 +6069,17 @@ YY_RULE_SETUP
      * a literal '?' right after '.' was already a syntax error otherwise. */
 case 148:
 YY_RULE_SETUP
-#line 975 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 982 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return L_DOT_OPTIONAL; }
 	YY_BREAK
 case 149:
 YY_RULE_SETUP
-#line 976 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 983 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '.'; }
 	YY_BREAK
 case 150:
 YY_RULE_SETUP
-#line 978 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 985 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return ')'; }
 	YY_BREAK
 /* '{'/'}' inside a template literal's ${...} interpolation need brace-
@@ -6081,7 +6088,7 @@ YY_RULE_SETUP
      * expression itself. See SC_TEMPLATE_BODY above. */
 case 151:
 YY_RULE_SETUP
-#line 983 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 990 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           lpc_lex_brace_open(yyscanner);
           return '{';
@@ -6089,7 +6096,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 152:
 YY_RULE_SETUP
-#line 987 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 994 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           if (!lpc_lex_brace_close(yyscanner)) return '}';
           /* This '}' ends a template interpolation: swallow it, switch
@@ -6102,32 +6109,32 @@ YY_RULE_SETUP
 	YY_BREAK
 case 153:
 YY_RULE_SETUP
-#line 996 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 1003 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '['; }
 	YY_BREAK
 case 154:
 YY_RULE_SETUP
-#line 997 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 1004 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return ']'; }
 	YY_BREAK
 case 155:
 YY_RULE_SETUP
-#line 998 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 1005 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return ';'; }
 	YY_BREAK
 case 156:
 YY_RULE_SETUP
-#line 999 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 1006 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return ','; }
 	YY_BREAK
 case 157:
 YY_RULE_SETUP
-#line 1000 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 1007 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 { return '~'; }
 	YY_BREAK
 case YY_STATE_EOF(INITIAL):
 case YY_STATE_EOF(SC_COND_SKIP):
-#line 1002 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 1009 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           if (lpc_lex_pushed_depth() > 0) {
             if (lpc_lex_top_buffer_kind() == LPC_BUF_IF_EXPR) {
@@ -6153,7 +6160,7 @@ case YY_STATE_EOF(SC_COND_SKIP):
 	YY_BREAK
 case 158:
 YY_RULE_SETUP
-#line 1025 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 1032 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 {
           // Nothing above matched: genuinely invalid input. No outp
           // rewind/flush needed -- lpc_lex_badlex() only inspects the
@@ -6163,10 +6170,10 @@ YY_RULE_SETUP
 	YY_BREAK
 case 159:
 YY_RULE_SETUP
-#line 1032 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 1039 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 YY_FATAL_ERROR( "flex scanner jammed" );
 	YY_BREAK
-#line 6170 "$BUILD_ROOT$/src/lexer.autogen.cc"
+#line 6177 "$BUILD_ROOT$/src/lexer.autogen.cc"
 
 	case YY_END_OF_BUFFER:
 		{
@@ -7339,7 +7346,7 @@ static int yy_flex_strlen (const char * s , yyscan_t yyscanner)
 
 #define YYTABLES_NAME "yytables"
 
-#line 1032 "$REPO_ROOT$/src/compiler/internal/lexer.l"
+#line 1039 "$REPO_ROOT$/src/compiler/internal/lexer.l"
 
 
 // Where the scanner's held character belongs. During a rule action Flex
@@ -7398,15 +7405,12 @@ int lpc_lex_getc(void *yyscanner) {
 // buffers; the next lpc_lex_set_source materializes a fresh base.
 // An #include'd file's conditional levels end with the file
 // (lpc_lex_close_file_conditionals); so does the dead-branch skip mode they
-// implied. It can be the current start condition or saved underneath one
-// pushed on top (a block comment the file left open), so both are reset.
+// implied. Every construct a file opens ends with it too (comments, literals
+// and directives cannot cross an include edge: lpc_lex_pop_splice_if_any),
+// so at that point the skip mode, if any, is the current start condition --
+// nothing of the file is left saved on the start-condition stack.
 void lpc_lex_leave_cond_skip(void *yyscanner) {
   struct yyguts_t *yyg = (struct yyguts_t *)yyscanner;
-  for (int i = 0; i < yyg->yy_start_stack_ptr; i++) {
-    if (yyg->yy_start_stack[i] == SC_COND_SKIP) {
-      yyg->yy_start_stack[i] = INITIAL;
-    }
-  }
   if (YY_START == SC_COND_SKIP) {
     BEGIN(INITIAL);
   }
@@ -7610,4 +7614,4 @@ void lpc_lex_reset(void *yyscanner) {
 }
 
 
-/* FluffOS generated-from lexer.l sha256=70e112987f22d30471400a06fe4299ad417f32ed47f1f4d927443948672d3f93 */
+/* FluffOS generated-from lexer.l sha256=45456c15550e471c08f976d7d7ec91e89702e0eea1e76b258141f3bb81fe9457 */

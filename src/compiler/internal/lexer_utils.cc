@@ -652,8 +652,9 @@ std::vector<char> pushed_kind_stack;
 bool unwinding_buffers = false;
 
 struct UnwindingBuffersScope {
+  bool const outer = unwinding_buffers;  // nests: restore, don't clear
   UnwindingBuffersScope() { unwinding_buffers = true; }
-  ~UnwindingBuffersScope() { unwinding_buffers = false; }
+  ~UnwindingBuffersScope() { unwinding_buffers = outer; }
 };
 }  // namespace
 
@@ -1227,7 +1228,8 @@ int lpc_lex_badlex(unsigned char c, void* yyscanner) {
 // ever reached). Returns -1, the compile loop's end-of-tokens signal.
 int parseMainEof(union YYSTYPE* yylval_param, void* yyscanner) {
   if (g_compile.pp_active && !g_compile.conds.empty()) {
-    yyerror("Missing #endif");
+    // Name the outermost level left open, as the end of an #include does.
+    yyerror("Missing #endif (for the conditional opened at line %d)", g_compile.conds.front().line);
     // Recover the session: leaving the conditional stack non-empty would
     // make lpc_lex_emitting() false forever, silently skipping ALL input
     // of any later chunk fed through the same (e.g. REPL) session.
@@ -1392,12 +1394,17 @@ void lpc_lex_pop_pushed_buffer(void* yyscanner) {
   yypop_buffer_state(yyscanner);
 }
 
-// The shared <<EOF>> decision for lexer.l's EOF rules: a drained pushed
-// buffer (splice or #include content -- NOT a #if expression, whose edge
-// is hard) is popped and scanning simply continues; returns 0 when this
-// is a genuine end-of-input the rule must handle itself.
+// The shared <<EOF>> decision for lexer.l's construct EOF rules (comment,
+// string, char literal, heredoc): a drained macro-expansion splice is popped
+// and the construct simply continues into the parent's bytes; returns 0 when
+// the construct must end here, which it handles itself (its "End of file in
+// ..." error). An #include'd file is such an edge, like a #if expression: a
+// construct cannot run past the end of the file it began in (as in C) --
+// letting it continue into the includer carried a header's dead-branch
+// directive, and its open comment, into live code.
 int lpc_lex_pop_splice_if_any(void* yyscanner) {
-  if (lpc_lex_pushed_depth() > 0 && lpc_lex_top_buffer_kind() != LPC_BUF_IF_EXPR) {
+  if (lpc_lex_pushed_depth() > 0 && lpc_lex_top_buffer_kind() != LPC_BUF_IF_EXPR &&
+      lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE) {
     lpc_lex_pop_pushed_buffer(yyscanner);
     return 1;
   }

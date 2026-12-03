@@ -829,7 +829,13 @@ void lpc_lex_close_file_conditionals() {
 // directive, which made deeply nested conditionals quadratic.
 bool lpc_lex_emitting() {
   if (!g_compile.pp_active) return true;
-  return g_compile.conds.empty() || g_compile.conds.back().emitting;
+  if (g_compile.conds.empty()) return true;
+  // The invariant this O(1) answer rests on: a level emits only if the one
+  // outside it does.
+  DEBUG_CHECK(g_compile.conds.back().emitting && g_compile.conds.size() > 1 &&
+                  !g_compile.conds[g_compile.conds.size() - 2].emitting,
+              "preprocessor: an emitting conditional inside a dead one.\n");
+  return g_compile.conds.back().emitting;
 }
 
 // Whether every level OUTSIDE the innermost one emits: what an #elif/#else
