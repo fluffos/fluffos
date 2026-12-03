@@ -2079,8 +2079,7 @@ void close_referencing_sockets(object_t* ob) {
   int i;
 
   for (i = 0; i < lpc_socks.size(); i++) {
-    if (lpc_socks[i].owner_ob == ob && lpc_socks[i].state != STATE_CLOSED &&
-        lpc_socks[i].state != STATE_FLUSHING) {
+    if (lpc_socks[i].owner_ob == ob && socket_is_open(i)) {
       socket_close(i, SC_FORCE);
     }
   }
@@ -2153,7 +2152,11 @@ array_t* socket_status(int which) {
       sockaddr_to_lpcaddr((struct sockaddr*)&lpc_socks[which].r_addr, lpc_socks[which].r_addrlen),
       "socket_status");
 
-  if (!(lpc_socks[which].flags & STATE_FLUSHING) && lpc_socks[which].owner_ob &&
+  /* A flushing socket is already closed as far as the mudlib can see, so it
+   * shows no owner. (This tested `flags & STATE_FLUSHING`: a state value
+   * used as a flag bit -- it equals S_RELEASE, so a socket being RELEASED
+   * hid its owner and a flushing one showed it.) */
+  if (lpc_socks[which].state != STATE_FLUSHING && lpc_socks[which].owner_ob &&
       !(lpc_socks[which].owner_ob->flags & O_DESTRUCTED)) {
     ret->item[5].type = T_OBJECT;
     ret->item[5].u.ob = lpc_socks[which].owner_ob;
