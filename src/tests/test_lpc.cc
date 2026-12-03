@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+
+#include <fstream>
 #include "base/package_api.h"
 #include "packages_missing_efuns.autogen.h"
 
@@ -1638,6 +1640,32 @@ TEST_F(DriverTest, EdSaveSurvivesUserDestructedByMaster) {
   EXPECT_TRUE(body->flags & O_DESTRUCTED);
 
   RunGuarded([&] { free_object(&body, "EdSaveSurvivesUserDestructedByMaster"); });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// A reset attempt on a program with no reset() stops further resets
+// (O_WILL_RESET cleared). recompile_object() swapping in a program that has
+// one must re-arm it, as loading does; it re-derived O_WILL_CLEAN_UP but
+// not this, so the new reset() never ran.
+TEST_F(DriverTest, RecompileReArmsReset) {
+  std::string const path = std::string(TESTSUITE_DIR) + "/data/zz_recompile_reset.lpc";
+  auto write = [&](const char* src) {
+    std::ofstream f(path);
+    f << src;
+  };
+  write("int x;\n");
+  object_t* ob = nullptr;
+  RunGuarded([&] { ob = load_object("/data/zz_recompile_reset", 1); });
+  ASSERT_NE(ob, nullptr);
+  RunGuarded([&] { reset_object(ob); });  // finds no reset()
+  EXPECT_FALSE(ob->flags & O_WILL_RESET);
+
+  write("int x;\nvoid reset() { x++; }\n");
+  RunGuarded([&] { recompile_object(ob); });
+  EXPECT_TRUE(ob->flags & O_WILL_RESET);
+
+  unlink(path.c_str());
+  RunGuarded([&] { destruct_object(ob); });
   RunGuarded([&] { remove_destructed_objects(); });
 }
 

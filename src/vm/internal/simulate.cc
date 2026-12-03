@@ -1104,6 +1104,10 @@ int recompile_object(object_t* target) {
       } else {
         ob->flags &= ~O_WILL_CLEAN_UP;
       }
+      // ...and re-arm reset the way load_object does: a reset attempt clears
+      // O_WILL_RESET once it finds no reset(), so a program that gains one
+      // on reload was never reset again.
+      ob->flags |= O_WILL_RESET;
 #ifdef NO_ADD_ACTION
       if (function_exists(APPLY_CATCH_TELL, ob, 1) ||
           function_exists(APPLY_RECEIVE_MESSAGE, ob, 1)) {
