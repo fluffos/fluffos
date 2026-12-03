@@ -2942,23 +2942,13 @@ vm::Value f_query_charmode(vm::EfunArgs&, object_t* ob) { return query_charmode(
 
 #ifdef F_REMOVE_CHARMODE
 static int remove_charmode(object_t* ob) {
-  int ret;
   if (!ob || ob->interactive == nullptr) {
-    ret = -2;
-  } else {
-    interactive_t* ip = ob->interactive;
-    bool const was_single = ip->iflags & I_SINGLE_CHAR;
-    /* I_WAS_SINGLE_CHAR too: during a '!' escape out of character mode it
-     * is the only flag set, and would switch the user back to character
-     * mode after the escaped line. */
-    ret = (ip->iflags &= ~(I_SINGLE_CHAR | I_WAS_SINGLE_CHAR));
-    if (was_single) {
-      /* Clearing the flag alone left the client in character mode, still
-       * sending a keystroke at a time. */
-      comm_charmode_removed(ip);
-    }
+    return -2;
   }
-  return ret;
+  /* The transition (telling the client, keeping the type-ahead, cancelling
+   * a pending '!' escape back to character mode) is comm's. */
+  comm_remove_charmode(ob->interactive);
+  return ob->interactive->iflags;
 }
 
 vm::Value f_remove_charmode(vm::EfunArgs&, object_t* ob) {

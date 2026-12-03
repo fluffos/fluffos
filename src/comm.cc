@@ -45,6 +45,8 @@ static char* get_user_command(interactive_t* /*ip*/);
 static char* first_cmd_in_buf(interactive_t* /*ip*/);
 static int call_function_interactive(interactive_t* /*i*/, char* /*str*/);
 static void print_prompt(interactive_t* /*ip*/);
+static void comm_escape_charmode(interactive_t* ip);
+static void comm_resume_charmode(interactive_t* ip);
 
 #ifdef NO_SNOOP
 #define handle_snoop(str, len, who)
@@ -472,7 +474,7 @@ static const int ANSI_SUBSTITUTE = 0x20;
  * Store one received byte under LINE-mode rules: BS/DEL edit the buffer
  * instead of being stored, and ESC is rewritten when ANSI input is being
  * stripped. Character mode stores every byte raw (the mudlib asked for raw
- * keystrokes); comm_charmode_removed() re-reads such bytes through here.
+ * keystrokes); comm_remove_charmode() re-reads such bytes through here.
  * A backspace never erases below `floor`.
  */
 static void put_line_mode_byte(interactive_t* ip, unsigned char c, int floor = 0) {
@@ -782,16 +784,11 @@ int process_user_command(interactive_t* ip) {
   if (escape_command(ip, user_command)) {
     if (ip->iflags & SINGLE_CHAR) {
       /* only 1 char ... switch to line buffer mode */
-      ip->iflags |= WAS_SINGLE_CHAR;
-      ip->iflags &= ~SINGLE_CHAR;
-      ip->text_start = ip->text_end = *ip->text = 0;
-      set_linemode(ip, true);
+      comm_escape_charmode(ip);
     } else {
       if (ip->iflags & WAS_SINGLE_CHAR) {
         /* we now have a string ... switch back to char mode */
-        ip->iflags &= ~WAS_SINGLE_CHAR;
-        ip->iflags |= SINGLE_CHAR;
-        set_charmode(ip, true);
+        comm_resume_charmode(ip);
         if (!IP_VALID(ip, command_giver)) {
           goto exit;
         }
@@ -996,32 +993,80 @@ InteractiveScope::~InteractiveScope() {
 }
 
 /*
- * Character mode -> line mode after a get_char() keystroke was delivered and
- * its callback did not ask for another: the partial buffer was collected
- * under character-mode rules and is dropped, and the client is told
- * (set_linemode()), or it goes on sending one keystroke at a time. The
- * caller has already cleared SINGLE_CHAR.
+ * Input mode, per connection. Two iflags bits store it; they are never both
+ * set:
+ *
+ *   Line    neither bit         lines are commands (or input_to() input)
+ *   Char    SINGLE_CHAR         get_char() pending: each keystroke delivered
+ *   Escape  WAS_SINGLE_CHAR     one '!'-escaped line read in line mode, then
+ *                               back to Char
+ *
+ *   Line   --get_char()----------------------> Char    comm_enter_charmode()
+ *   Char   --keystroke delivered, no re-arm--> Line    comm_leave_charmode()
+ *   Char   --remove_charmode()---------------> Line    comm_remove_charmode()
+ *   Escape --remove_charmode()---------------> Line    comm_remove_charmode()
+ *   Char   --'!' line-------------------------> Escape  comm_escape_charmode()
+ *   Escape --the escaped line read------------> Char    comm_resume_charmode()
+ *
+ * Every transition is one of these functions, and each leaves CMD_IN_BUF
+ * saying whether the buffer holds a command under the NEW mode (a whole
+ * line in Line/Escape, a keystroke in Char), scheduling it if so -- the flag
+ * is a cache of cmd_in_buf(), and a stale one either loses input until the
+ * next packet or runs an empty command.
  */
+static void input_mode_check(const interactive_t* ip) {
+  DEBUG_CHECK((ip->iflags & (SINGLE_CHAR | WAS_SINGLE_CHAR)) == (SINGLE_CHAR | WAS_SINGLE_CHAR),
+              "interactive in both character and escaped-character mode.\n");
+}
+
+static void input_mode_rescan(interactive_t* ip) {
+  input_mode_check(ip);
+  if (cmd_in_buf(ip)) {
+    ip->iflags |= CMD_IN_BUF;
+    maybe_schedule_user_command(ip);
+  } else {
+    ip->iflags &= ~CMD_IN_BUF;
+  }
+}
+
+/* Line -> Char (get_char()). A keystroke already buffered -- typed ahead of
+ * the get_char() -- is now a command and is scheduled; it used to wait for
+ * the next packet. */
+void comm_enter_charmode(interactive_t* ip) {
+  ip->iflags |= SINGLE_CHAR;
+  set_charmode(ip);
+  input_mode_rescan(ip);
+}
+
+/* Char -> Line after a get_char() keystroke was delivered and its callback
+ * did not ask for another (call_function_interactive() cleared SINGLE_CHAR
+ * before the callback, so a get_char() from it re-arms): the partial buffer
+ * was collected under character-mode rules and is dropped, and the client is
+ * told (set_linemode()), or it goes on sending one keystroke at a time. */
 void comm_leave_charmode(interactive_t* ip) {
+  input_mode_check(ip);
   ip->text_start = ip->text_end = 0;
   ip->text[0] = '\0';
   ip->iflags &= ~CMD_IN_BUF;
   set_linemode(ip, true);
 }
 
-/*
- * Character mode -> line mode at the mudlib's request (remove_charmode()),
- * at any moment -- from a call_out or a heart_beat, say. Nothing was
- * consumed, so what is buffered is type-ahead the user really typed: keep
- * it, re-read under line-mode rules (it was stored raw: BS/DEL unapplied,
- * ESC untouched), and let CMD_IN_BUF mean "a whole line is waiting" again
- * instead of "a keystroke is". The re-read is in place from text_start and
- * a backspace stops there: what lies before it may be the text of a command
- * still being processed (a line-mode command can switch to character mode
- * and back inside its own process_input()). The caller has already cleared
- * SINGLE_CHAR.
- */
-void comm_charmode_removed(interactive_t* ip) {
+/* Char or Escape -> Line at the mudlib's request (remove_charmode()), at any
+ * moment -- from a call_out or a heart_beat, say. From Escape the client is
+ * already in line mode and only the pending return to Char is cancelled.
+ * From Char nothing was consumed, so what is buffered is type-ahead the user
+ * really typed: keep it, re-read under line-mode rules (it was stored raw:
+ * BS/DEL unapplied, ESC untouched). The re-read is in place from text_start
+ * and a backspace stops there: what lies before it may be the text of a
+ * command still being processed (a line-mode command can switch to
+ * character mode and back inside its own process_input()). */
+void comm_remove_charmode(interactive_t* ip) {
+  input_mode_check(ip);
+  bool const was_char = ip->iflags & SINGLE_CHAR;
+  ip->iflags &= ~(SINGLE_CHAR | WAS_SINGLE_CHAR);
+  if (!was_char) {
+    return;
+  }
   set_linemode(ip, true);
   std::string const raw(ip->text + ip->text_start, ip->text_end - ip->text_start);
   ip->text_end = ip->text_start;
@@ -1029,12 +1074,23 @@ void comm_charmode_removed(interactive_t* ip) {
     put_line_mode_byte(ip, c, ip->text_start);
   }
   ip->text[ip->text_end] = '\0';
-  if (cmd_in_buf(ip)) {
-    ip->iflags |= CMD_IN_BUF;
-    maybe_schedule_user_command(ip);
-  } else {
-    ip->iflags &= ~CMD_IN_BUF;
-  }
+  input_mode_rescan(ip);
+}
+
+/* Char -> Escape: a '!' keystroke asks for one line in line mode. */
+static void comm_escape_charmode(interactive_t* ip) {
+  input_mode_check(ip);
+  ip->iflags = (ip->iflags & ~(SINGLE_CHAR | CMD_IN_BUF)) | WAS_SINGLE_CHAR;
+  ip->text_start = ip->text_end = 0;
+  ip->text[0] = '\0';
+  set_linemode(ip, true);
+}
+
+/* Escape -> Char: the escaped line has been read. */
+static void comm_resume_charmode(interactive_t* ip) {
+  input_mode_check(ip);
+  ip->iflags = (ip->iflags & ~WAS_SINGLE_CHAR) | SINGLE_CHAR;
+  set_charmode(ip, true);
 }
 
 #if defined(F_INPUT_TO) || defined(F_GET_CHAR)
@@ -1184,12 +1240,12 @@ int set_call(object_t* ob, sentence_t* sent, int flags) {
     return (0);
   }
   ip->input_to = sent;
-  ip->iflags |= (flags & (I_NOECHO | I_NOESC | I_SINGLE_CHAR));
+  ip->iflags |= (flags & (I_NOECHO | I_NOESC));
   if (flags & I_NOECHO) {
     set_localecho(ip, false);
   }
   if (flags & I_SINGLE_CHAR) {
-    set_charmode(ip);
+    comm_enter_charmode(ip);
   }
   return (1);
 } /* set_call() */
