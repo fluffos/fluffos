@@ -1048,6 +1048,17 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
     pop_args();
     return HookRun::Skipped;
   }
+  /* A nested handler runs on the enclosing handler's budget. When an earlier
+   * handler in this dispatch has spent it, this one would die of "Too long
+   * evaluation" on its first opcode -- counted as ITS error, toward the
+   * auto-detach limit, though it ran nothing. Skip it instead; the
+   * exhaustion stays set and stops the enclosing handler at its next opcode.
+   * (The same test the interpreter makes before each opcode.) */
+  if (g_hook_depth > 0 && outoftime && !hooks_eval_may_continue()) {
+    a->skipped++;
+    pop_args();
+    return HookRun::Skipped;
+  }
 
   auto const t0 = std::chrono::steady_clock::now();
   bool const outermost = !g_hook_depth++;
