@@ -22,6 +22,7 @@
 
 int outer_iters;
 int spin_timed_out;
+int bystander_ran;
 int *hooks = ({});
 
 int inner() { return 1; }
@@ -48,6 +49,13 @@ private int metered() {
   return b < a;
 }
 
+// A second handler on the same hooked function, after the spinner: it is
+// innocent, and must not be charged for the exhaustion it inherits.
+mixed bystander(int id, object actor, object caller, object t, string fn, mixed *args) {
+  bystander_ran++;
+  return 0;
+}
+
 mixed call_inner_then_spin(int id, object actor, object caller, object t, string fn, mixed *args) {
   this_object()->inner();  // its handler exhausts the budget this handler runs on
   while (outer_iters <= OUTER_ROUNDS) {
@@ -59,12 +67,18 @@ mixed call_inner_then_spin(int id, object actor, object caller, object t, string
 private void run_checks() {
   mixed err;
 
+  int bystander_id;
+
   outer_iters = 0;
   spin_timed_out = 0;
+  bystander_ran = 0;
   hooks += ({ hook_attach("function", (: call_inner_then_spin :),
     ([ "object": this_object(), "function": "target" ]), HOOK_BEFORE) });
   hooks += ({ hook_attach("function", (: spin_forever :),
     ([ "object": this_object(), "function": "inner" ]), HOOK_BEFORE) });
+  bystander_id = hook_attach("function", (: bystander :),
+    ([ "object": this_object(), "function": "inner" ]), HOOK_BEFORE);
+  hooks += ({ bystander_id });
   err = catch(this_object()->target());
   ASSERT_EQ(0, err);
   ASSERT2(!spin_timed_out, "the eval timer never stopped the nested handler");
@@ -74,6 +88,10 @@ private void run_checks() {
   // 300 s limit its overrun was then charged to the caller, which died of an
   // uncatchable eval error and shut the run down).
   ASSERT_EQ(0, outer_iters);
+  // The budget was gone before the bystander's turn: it is skipped, not run
+  // into an instant eval error that counts toward its auto-detach limit.
+  ASSERT_EQ(0, bystander_ran);
+  ASSERT_EQ(0, hook_query(bystander_id)["errors"]);
 }
 
 int orig_limit, orig_budget, orig_handler;
