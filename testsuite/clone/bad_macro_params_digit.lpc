@@ -1,0 +1,2 @@
+#define F(1) 1
+int probe() { return F(5); }

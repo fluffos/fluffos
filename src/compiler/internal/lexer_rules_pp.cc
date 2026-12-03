@@ -1060,24 +1060,47 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
       if (idx < rest.size() && rest[idx] == '(') {
         m.is_function_like = true;
         idx++;  // skip '('
-        while (idx < rest.size() && rest[idx] != ')') {
-          size_t const before = idx;
+        auto skip_blanks = [&] {
           while (idx < rest.size() && (rest[idx] == ' ' || rest[idx] == '\t')) idx++;
-          size_t ps = idx;
-          while (idx < rest.size() &&
-                 (std::isalnum(static_cast<unsigned char>(rest[idx])) || rest[idx] == '_'))
-            idx++;
-          if (idx > ps) m.params.emplace_back(rest.substr(ps, idx - ps));
-          while (idx < rest.size() && (rest[idx] == ' ' || rest[idx] == '\t')) idx++;
-          if (idx < rest.size() && rest[idx] == ',') idx++;
-          // A stray character (not identifier/comma/space/')' -- e.g. '@' or a
-          // UTF-8 lead byte) consumes nothing; bail instead of looping forever.
-          if (idx == before) {
-            lexerror("#define: malformed macro parameter list");
-            return;
+        };
+        skip_blanks();
+        // Parameters are identifiers separated by commas, as in the pre-Flex
+        // lexer (lex.cc's GETALPHA loop) and tools/lpc-syntax's macroParameters:
+        // "F(a b)", "F(1)", "F(a,)" and a stray character such as '@' or a
+        // UTF-8 lead byte are errors, not parameters.
+        if (idx < rest.size() && rest[idx] != ')') {
+          while (true) {
+            size_t ps = idx;
+            if (idx < rest.size() &&
+                (std::isalpha(static_cast<unsigned char>(rest[idx])) || rest[idx] == '_')) {
+              while (idx < rest.size() &&
+                     (std::isalnum(static_cast<unsigned char>(rest[idx])) || rest[idx] == '_'))
+                idx++;
+            }
+            if (idx == ps) {
+              lexerror("Invalid macro argument");
+              return;
+            }
+            m.params.emplace_back(rest.substr(ps, idx - ps));
+            skip_blanks();
+            if (idx >= rest.size()) {
+              lexerror("Missing ')' in #define parameter list");
+              return;
+            }
+            if (rest[idx] == ')') break;
+            if (rest[idx] != ',') {
+              lexerror("Missing ',' in #define parameter list");
+              return;
+            }
+            idx++;  // skip ','
+            skip_blanks();
           }
         }
-        if (idx < rest.size()) idx++;  // skip ')'
+        if (idx >= rest.size()) {
+          lexerror("Missing ')' in #define parameter list");
+          return;
+        }
+        idx++;  // skip ')'
       }
       while (idx < rest.size() && (rest[idx] == ' ' || rest[idx] == '\t')) idx++;
       // trim(): a stripped trailing comment leaves trailing whitespace,

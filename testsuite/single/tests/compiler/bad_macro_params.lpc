@@ -1,7 +1,13 @@
-// A malformed function-like macro parameter list (a stray non-identifier in
-// the parameters) used to spin the preprocessor's parameter loop forever,
-// hanging the compiler. It must now report a compile error instead.
+// A function-like macro's parameter list is identifiers separated by commas.
+// A stray non-identifier (/clone/bad_macro_params) used to spin the
+// preprocessor's parameter loop forever, hanging the compiler; a missing
+// comma or a parameter that is not an identifier was silently accepted.
+// Each must report a compile error instead.
 void do_tests() {
-  string err = catch(load_object("/clone/bad_macro_params"));
-  ASSERT_NE(0, err);
+  string *files = ({ "/clone/bad_macro_params", "/clone/bad_macro_params_comma",
+    "/clone/bad_macro_params_digit" });
+  foreach (string file in files) {
+    string err = catch(load_object(file));
+    ASSERT_NE(0, err);
+  }
 }
