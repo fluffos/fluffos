@@ -1741,6 +1741,50 @@ TEST_F(DriverTest, MxpTagApplyDestructsUser) {
   RunGuarded([&] { remove_destructed_objects(); });
 }
 
+// Entering character mode with a keystroke already typed ahead (the "a" after
+// the "x" line whose process_input() called get_char()) makes that keystroke
+// the next command: it is delivered on the next run, not left waiting for
+// another packet behind a stale CMD_IN_BUF.
+TEST_F(DriverTest, GetCharDeliversTypedAheadKeystroke) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "mixed got;\n"
+        "void cb(string c) { got = c; }\n"
+        "mixed process_input(string s) { get_char(\"cb\"); return 1; }\n"
+        "string query_got() { return got; }\n",
+        "get_char_typeahead", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  ip->iflags |= HAS_PROCESS_INPUT | CMD_IN_BUF;
+  std::string const input = "x\na";
+  ip->text_end = static_cast<int>(input.copy(ip->text, input.size()));
+
+  RunGuarded([&] { process_user_command(ip); });  // "x": process_input -> get_char
+  EXPECT_TRUE(ip->iflags & SINGLE_CHAR);
+  EXPECT_TRUE(ip->iflags & CMD_IN_BUF);
+  EXPECT_NE(ip->input_to, nullptr);
+  EXPECT_EQ(std::string(ip->text + ip->text_start, ip->text_end - ip->text_start), "a");
+  RunGuarded([&] { process_user_command(ip); });  // the scheduled keystroke
+  EXPECT_EQ(ip->input_to, nullptr);
+
+  svalue_t* ret = nullptr;
+  RunGuarded([&] { ret = safe_apply("query_got", body, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(ret, nullptr);
+  ASSERT_EQ(ret->type, T_STRING);
+  EXPECT_STREQ(ret->u.string, "a");
+
+  RunGuarded([&] { remove_interactive(body, 0); });
+  RunGuarded([&] {
+    destruct_object(body);
+    free_object(&body, "GetCharDeliversTypedAheadKeystroke");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
 // write_prompt(), run after a command, destructs the user -- returning
 // normally (process_user_command() then sent a GA and rescheduled on the
 // gone connection) or erroring (print_prompt() fell back to the default
