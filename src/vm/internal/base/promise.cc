@@ -1451,7 +1451,7 @@ promise_t* promise_async_yield() {
          * efuns refuse a second settle in that state on the grounds that
          * the adoption owns the outcome; settling here anyway would
          * override it and silently discard the adopted value. */
-        if (!p->resolving) {
+        if (!promise_fate_committed(p)) {
           svalue_t zero = const0;
           (void)promise_settle(p, &zero, 0);
         }
@@ -1934,7 +1934,7 @@ int promise_request_cancel(promise_t* p) {
      * link cannot stop its upstream. */
     error("promise_cancel: promise does not belong to an async function.\n");
   }
-  if (p->state != PROMISE_PENDING || p->resolving) {
+  if (promise_fate_committed(p)) {
     /* Already finished, or the body returned a still-pending promise and is
      * gone -- in both cases there is no frame left to interrupt. NOT an
      * error: a body racing to completion against its canceller is the
