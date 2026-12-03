@@ -439,7 +439,12 @@ WS_NO_NL    [ \t\r\v\f]
             lexerror(YY_START == SC_TEMPLATE_BODY ? "End of file in template literal"
                                                    : "End of file in string");
             BEGIN(INITIAL);
-            return YYEOF;
+            // At the end of an #include'd file the literal ends with the
+            // file and scanning goes on: the INITIAL <<EOF>> rule pops back
+            // to the includer. Only the end of all input ends the scan.
+            if (lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE) {
+              return YYEOF;
+            }
           }
         }
 
@@ -890,7 +895,9 @@ WS_NO_NL    [ \t\r\v\f]
             // terminator identifier was already read.
             lexerror("Illegal terminator");
             BEGIN(INITIAL);
-            return YYEOF;
+            if (lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE) {  // see the string rule
+              return YYEOF;
+            }
           }
         }
 <SC_HEREDOC_TERM>. {
@@ -1086,15 +1093,12 @@ int lpc_lex_getc(void *yyscanner) {
 // buffers; the next lpc_lex_set_source materializes a fresh base.
 // An #include'd file's conditional levels end with the file
 // (lpc_lex_close_file_conditionals); so does the dead-branch skip mode they
-// implied. It can be the current start condition or saved underneath one
-// pushed on top (a block comment the file left open), so both are reset.
+// implied. Every construct a file opens ends with it too (comments, literals
+// and directives cannot cross an include edge: lpc_lex_pop_splice_if_any),
+// so at that point the skip mode, if any, is the current start condition --
+// nothing of the file is left saved on the start-condition stack.
 void lpc_lex_leave_cond_skip(void *yyscanner) {
   struct yyguts_t *yyg = (struct yyguts_t *)yyscanner;
-  for (int i = 0; i < yyg->yy_start_stack_ptr; i++) {
-    if (yyg->yy_start_stack[i] == SC_COND_SKIP) {
-      yyg->yy_start_stack[i] = INITIAL;
-    }
-  }
   if (YY_START == SC_COND_SKIP) {
     BEGIN(INITIAL);
   }

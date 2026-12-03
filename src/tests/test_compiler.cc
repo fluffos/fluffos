@@ -2164,7 +2164,7 @@ TEST(Diagnostics, IncludeEndingInDeadBranchInsideACommentResumesTheIncluder) {
     std::ofstream inc(inc_path);
     inc << "#if 0\n#define X /* open\n";
   }
-  pp("#include \"zz_diag_dead_comment.h\"\nint a; /* closes */\n#error after the include\n");
+  pp("#include \"zz_diag_dead_comment.h\"\nint a;\n#error after the include\n");
   unlink(inc_path.c_str());
   bool unterminated = false, after = false;
   for (const Diagnostic& d : compiler_diags) {
@@ -2173,6 +2173,31 @@ TEST(Diagnostics, IncludeEndingInDeadBranchInsideACommentResumesTheIncluder) {
   }
   EXPECT_TRUE(unterminated);
   EXPECT_TRUE(after);
+}
+
+TEST(Diagnostics, ConstructsEndWithTheIncludedFile) {
+  // A comment a header leaves open ends with the header ("End of file in a
+  // comment"), like any construct: it does not run on into the includer.
+  // It used to -- and here it carried a dead-branch #define with it, which
+  // then finished as LIVE code in the includer and defined G.
+  std::string inc_path = std::string(TESTSUITE_DIR) + "/zz_diag_dead_define.h";
+  {
+    std::ofstream inc(inc_path);
+    inc << "#if 0\n#define G 7 /* dead\n";
+  }
+  pp("#include \"zz_diag_dead_define.h\"\n#ifdef G\n#error G leaked\n#endif\n"
+     "#error after the include\n");
+  unlink(inc_path.c_str());
+  bool eof_in_header = false, leaked = false, after = false;
+  for (const Diagnostic& d : compiler_diags) {
+    eof_in_header |= d.message.find("End of file in a comment") != std::string::npos &&
+                     d.file.find("zz_diag_dead_define.h") != std::string::npos;
+    leaked |= d.message.find("G leaked") != std::string::npos;
+    after |= d.message.find("after the include") != std::string::npos;
+  }
+  EXPECT_TRUE(eof_in_header);  // the comment ends with the header
+  EXPECT_FALSE(leaked);        // the dead #define stays dead
+  EXPECT_TRUE(after);          // and the includer is scanned normally
 }
 
 TEST(Diagnostics, ExpansionChainNote) {
