@@ -359,6 +359,10 @@ This exact flow — including the deepest case, editing an include of an
   driver rebuilds their dispatch tables (with name-stable simul_efun
   indices) during the swap. Do it from a `call_out` or another idle
   context: like any object, they cannot be recompiled while executing.
+* **The new program's `reset()` and `clean_up()` take effect.** After
+  `recompile_object()` the object is scheduled for `reset()` again, as at
+  load (an earlier program without one had stopped its resets), and for
+  `clean_up()` exactly when the new program defines it.
 * **Function pointers into a hot-updated object go stale** (pointers
   to local functions, functionals): calling one afterwards raises a
   clean error rather than running mis-indexed code. Recreate them
