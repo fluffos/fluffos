@@ -16,8 +16,8 @@ keywords:
 **LPC** 编译器与虚拟机，外加 Telnet / WebSocket / TLS。已有的 MudOS
 mudlib 仍能跑。
 
-本页是术语表。要启动游戏：[先选 mudlib](start)。语言：[LPC](lpc/)。
-助手：[/llm](llm)。
+本页是术语表。免安装试玩 285+ 经典 LPMUD 游戏：[mudlibs.fluffos.info](https://mudlibs.fluffos.info/zh/)。
+本机启动：[先选 mudlib](start)。语言：[LPC](lpc/)。助手：[/llm](llm)。
 
 ## 什么是 LPMUD？
 
@@ -77,6 +77,7 @@ flowchart LR
 
 ## 从这里开始
 
+- **浏览器免安装试玩：**[mudlibs.fluffos.info](https://mudlibs.fluffos.info/zh/) — 285+ 经典中英文 Mudlib（侠客行、风云、泥潭、Dead Souls、Discworld、Lima、LPmud 2.4.5 …）
 - **跑起来：**[从零到一个能连上的 MUD](start)
 - **语言：**[LPC](lpc/) · [efun](efun/) · [apply](apply/)
 - **从 MudOS 升级：**在 `master` 上 [从源码构建](build)，再把配置指向你的 mudlib。不要留在 v2017。

@@ -10,6 +10,10 @@ mudlib from an in-memory filesystem, and **speaks real telnet with the
 page** — the page is the telnet client, JavaScript is the wire. The LPC
 testsuite passes in the browser and under node.
 
+See it in action at [mudlibs.fluffos.info](https://mudlibs.fluffos.info/),
+which runs 285+ classic English and Chinese mudlibs directly in the browser on
+this WebAssembly target.
+
 This page is the end-to-end workflow: build the toolchain deps once,
 build the driver, package **your** mudlib, serve it, embed it. For the
 architecture (event-loop inversion, the `Transport` interface, what is

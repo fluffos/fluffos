@@ -37,6 +37,8 @@ You need a path on disk or a git URL.
 
 **Already have a lib?** Use that. Generate or edit *its* config.
 
+**Want to try mudlibs in your browser first?** Visit [mudlibs.fluffos.info](https://mudlibs.fluffos.info/) — 285+ classic English and Chinese mudlibs (Dead Souls, Discworld, Lima, TMI-2, LPmud 2.4.5, 侠客行, 风云, 泥潭, …) running in WebAssembly with no install.
+
 **Want an English full game?**
 [Dead Souls](https://github.com/fluffos/dead-souls) — `git clone --recurse-submodules https://github.com/fluffos/dead-souls.git` then `./build.sh && ./run.sh`. Browser [http://localhost:5555](http://localhost:5555), telnet `:6666`. Docs: [dead-souls.net](https://dead-souls.net/).
 
@@ -47,7 +49,7 @@ You need a path on disk or a git URL.
 [Nightmare 3](https://github.com/fluffos/nightmare3).
 
 **Want a Chinese classic?**
-- Play in the browser first: [https://mudlibs.fluffos.info/](https://mudlibs.fluffos.info/) (~199 restored games: 侠客行, 风云, 东方故事, 西游记, 书剑, 笑傲江湖, …)
+- Play in the browser first: [https://mudlibs.fluffos.info/zh/](https://mudlibs.fluffos.info/zh/) (侠客行, 风云, 东方故事, 西游记, 书剑, 笑傲江湖, 泥潭, …)
 - Then clone [fluffos/mudlibs](https://github.com/fluffos/mudlibs) and `cd libs/<slug>`
 - Or a single snapshot: [泥潭 7](https://github.com/fluffos/nt7), [侠客行 100](https://github.com/fluffos/xkx100), [三国志](https://github.com/fluffos/sanguozhi)
 

@@ -20,6 +20,7 @@ FluffOS 是一个 GitHub **组织**，不是单个仓库。驱动是
 站点（不是 git 仓库）：
 
 - 文档：[https://www.fluffos.info](https://www.fluffos.info)
+- Mudlib 博物馆（浏览器试玩）：[https://mudlibs.fluffos.info/zh/](https://mudlibs.fluffos.info/zh/)
 - 论坛：[https://forum.fluffos.info](https://forum.fluffos.info)
 - Intermud 列表：[https://imud.fluffos.info](https://imud.fluffos.info)（[源码](https://github.com/fluffos/imud)）
 - 容器：`ghcr.io/fluffos/fluffos:master`
@@ -46,7 +47,7 @@ FluffOS 是一个 GitHub **组织**，不是单个仓库。驱动是
 | **[fluffos/nt7](https://github.com/fluffos/nt7)** | 泥潭 7，UTF-8 |
 | **[fluffos/xkx100](https://github.com/fluffos/xkx100)** | 侠客行 100，UTF-8 |
 | **[fluffos/sanguozhi](https://github.com/fluffos/sanguozhi)** | 三国志（较旧，v2017） |
-| **[fluffos/mudlibs](https://github.com/fluffos/mudlibs)** | 约 199 份已修复的中文经典。先玩：[mudlibs.fluffos.info](https://mudlibs.fluffos.info/)，本机 `cd libs/<slug>` |
+| **[fluffos/mudlibs](https://github.com/fluffos/mudlibs)** | 285+ 份可在浏览器试玩的经典中英文 Mudlib（侠客行、风云、泥潭、Dead Souls、Discworld、Lima …）。先玩：[mudlibs.fluffos.info](https://mudlibs.fluffos.info/zh/)，本机 `cd libs/<slug>` |
 | **[fluffos/lpc-test](https://github.com/fluffos/lpc-test)** | 额外 LPC 测试库，不是可玩的游戏 |
 
 **不要从 `testsuite/` 开始。** 那是驱动的 LPC 测试套件。选一份真正的 lib：[入门](start) / [LLM 约定](llm)。
