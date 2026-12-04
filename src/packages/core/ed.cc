@@ -583,8 +583,13 @@ static void free_ed_buffer(object_t* who) {
     if (P_OLDPAT) {
       FREE((char*)P_OLDPAT);
     }
+    // Detach only if it is still attached here (save_ed_buffer() detached it
+    // already, and the user may have lost its connection meanwhile).
+    if (who->interactive && who->interactive->ed_buffer == ED_BUFFER) {
+      who->interactive->ed_buffer = nullptr;
+    }
     FREE((char*)ED_BUFFER);
-    who->interactive->ed_buffer = nullptr;
+    current_ed_buffer = nullptr;
     set_prompt("> ");
 
     /* make this "safe" */
@@ -600,8 +605,11 @@ static void free_ed_buffer(object_t* who) {
     FREE((char*)P_OLDPAT);
   }
 #ifdef OLD_ED
+  if (who->interactive && who->interactive->ed_buffer == ED_BUFFER) {  // see above
+    who->interactive->ed_buffer = nullptr;
+  }
   FREE((char*)ED_BUFFER);
-  who->interactive->ed_buffer = nullptr;
+  current_ed_buffer = nullptr;
   set_prompt("> ");
 #else
   object_free_ed_buffer();
@@ -2660,11 +2668,23 @@ static void report_status(int status) {
 }
 
 #ifdef OLD_ED
+/*
+ * An ed session (OLD_ED) is Active while it hangs off its user's connection
+ * (ip->ed_buffer), Saving while this runs, then freed. Saving calls the
+ * master (get_save_file_name) -- arbitrary LPC that can destruct
+ * the user, whose destruct would save this same buffer again, nested, and
+ * free it under us; or start another ed and repoint the module's
+ * current_ed_buffer. So the buffer is detached from the connection BEFORE
+ * the apply (a nested save finds none) and everything after it works from
+ * this function's own pointer, not the globals.
+ */
 void save_ed_buffer(object_t* who) {
   const char* fname;
+  ed_buffer_t* const buf = who->interactive->ed_buffer;
 
+  who->interactive->ed_buffer = nullptr;  // Active -> Saving
   regexp_user = ED_REGEXP;
-  current_ed_buffer = who->interactive->ed_buffer;
+  current_ed_buffer = buf;
   current_editor = who;
 
   vm::Call call;
@@ -2672,6 +2692,9 @@ void save_ed_buffer(object_t* who) {
   call.push(vm::Value::object(who));
   /* must be safe; we get called by remove_interactive() */
   vm::CallResult stmp = call.safe_apply_master(APPLY_GET_ED_BUFFER_SAVE_FILE_NAME);
+  current_ed_buffer = buf;  // the apply may have run ed itself
+  current_editor = who;
+  regexp_user = ED_REGEXP;
   if (stmp) {
     if (stmp->type == T_STRING) {
       fname = stmp->u.string;

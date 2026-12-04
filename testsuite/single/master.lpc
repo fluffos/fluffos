@@ -369,6 +369,26 @@ int save_ed_setup(object who, int code) {
 // Retrieve the ed setup. No meaning to defend this file read from
 // unauthorized access.
 
+// A test can run LPC from inside get_save_file_name(), which the
+// driver calls while it saves a closing user's ed buffer. Used once, then
+// cleared.
+nosave function ed_save_probe;
+
+public void set_ed_save_probe(function f) { ed_save_probe = f; }
+
+nosave mixed ed_save_probe_result;
+public mixed query_ed_save_probe_result() { return ed_save_probe_result; }
+
+string get_save_file_name(string file, object who) {
+  ed_save_probe_result = "called";
+  if (ed_save_probe) {
+    function f = ed_save_probe;
+    ed_save_probe = 0;
+    ed_save_probe_result = catch(evaluate(f, who)) || "ran";
+  }
+  return 0;  // no save file
+}
+
 int retrieve_ed_setup(object who) {
   string file;
   int code;
