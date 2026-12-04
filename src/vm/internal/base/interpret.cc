@@ -4893,10 +4893,11 @@ void eval_instruction(char* p) {
             free_svalue(sp, "F_TEMPLATE_COERCE");
             sp->type = T_STRING;
             sp->subtype = STRING_MALLOC;
-            sp->u.string = string_copy(outbuf.buffer ? outbuf.buffer : "", "F_TEMPLATE_COERCE");
-            if (outbuf.buffer) {
-              FREE(outbuf.buffer);
-            }
+            /* outbuf_fix() left a malloced LPC string of exactly the right
+             * size (block header in front of the chars), so it becomes the
+             * result as is. Releasing it instead would take FREE_MSTR, never
+             * a plain FREE of the char pointer. */
+            sp->u.string = outbuf.buffer ? outbuf.buffer : string_copy("", "F_TEMPLATE_COERCE");
             break;
           }
         }
