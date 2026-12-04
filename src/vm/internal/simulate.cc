@@ -1388,12 +1388,13 @@ void destruct_object(object_t* ob, const char* cause) {
    * then a commit phase, which runs none:
    *
    *   Live --> Destructing (O_BEING_DESTRUCTED) --> Destructed (O_DESTRUCTED)
-   *              |   on_destruct(), object:destruct hooks, contents moved
-   *              |   out, ed buffer saved, vital object reloaded
+   *              |   on_destruct(), object:destruct hooks, ob's own hooks
+   *              |   detached, contents moved out, ed buffer saved, vital
+   *              |   object reloaded
    *              +-- error(): back to Live (not torn down; but whatever
    *                  LPC already ran stays done -- on_destruct() has been
-   *                  called and earlier contents may have moved out, so a
-   *                  retried destruct notifies again)
+   *                  called, ob's hooks are gone and earlier contents may
+   *                  have moved out, so a retried destruct notifies again)
    *
    * Every step that runs LPC is in the prepare phase, before anything is
    * torn down: LPC run after the teardown could call into ob and give it a
@@ -1477,6 +1478,13 @@ void destruct_object(object_t* ob, const char* cause) {
    * the socket's owner dangled once `ob` was freed. */
   if (g_hook_mask & HOOK_MASK_OBJECT_DESTRUCT) {
     hook_dispatch_object_destruct(ob, cause);
+  }
+  /* ob's own hooks go now, as they always did: a hook ob attached must not
+   * fire for its contents' move() or "environment" destruct below. Only
+   * ob's hooks are touched, so this is safe to run before LPC; a hook that
+   * LPC re-attaches to ob is dropped again at the commit point. */
+  if (g_hook_mask) {
+    hooks_owner_destructed(ob);
   }
 
 #ifndef NO_ENVIRONMENT
@@ -1595,7 +1603,7 @@ void destruct_object(object_t* ob, const char* cause) {
 #endif
 
   if (g_hook_mask) {
-    hooks_owner_destructed(ob);
+    hooks_owner_destructed(ob);  // any re-attached by the prepare phase's LPC
   }
   remove_object_from_stack(ob);
 #ifndef NO_SHADOWS

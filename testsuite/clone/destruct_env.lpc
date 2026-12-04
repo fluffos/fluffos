@@ -4,6 +4,12 @@ int notified;
 
 void create() { set_notify_destruct(1); }
 void on_destruct() { notified++; "/single/tests/efuns/destruct_phases"->note_notified(); }
+
+// A destruct watcher owned by this environment.
+void watch() {
+  hook_attach("object:destruct",
+    (: "/single/tests/efuns/destruct_phases"->note_watched($2, $3) :), ([]), 0);
+}
 #ifdef __PACKAGE_SOCKETS__
 #include <socket.h>
 

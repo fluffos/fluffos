@@ -3,12 +3,17 @@
 // environment or fail.
 int fd = -1;
 int fail;
+int stay;
 
 void set_fail(int f) { fail = f; }
+void set_stay(int s) { stay = s; }
 void go_to(object dest) { move_object(dest); }
 int query_fd() { return fd; }
 
 int move_or_destruct(object dest) {
+  if (stay) {
+    return 0;  // not moved: destructed with cause "environment"
+  }
   if (fail) {
     error("refusing to move\n");
   }
