@@ -25,6 +25,8 @@ flowchart LR
 
 **已有 lib？** 用那个路径。
 
+**想先在浏览器免安装试玩？** 打开 [mudlibs.fluffos.info](https://mudlibs.fluffos.info/zh/) — 285+ 经典中英文 Mudlib（侠客行、风云、泥潭、Dead Souls、Discworld、Lima、LPmud 2.4.5 …）直接在 WebAssembly 里运行。
+
 **要英文完整游戏？** [Dead Souls](https://github.com/fluffos/dead-souls) — `git clone --recurse-submodules https://github.com/fluffos/dead-souls.git`，然后 `./build.sh && ./run.sh`。网页 `:5555`，telnet `:6666`。
 
 **要模块化英文 lib？** [Lima](https://github.com/limalib/lima) — `--recurse-submodules` 后 `cd adm/dist && ./rebuild`，常见 `7878`。试玩：[lima.lostsouls.org](https://lima.lostsouls.org)。
@@ -32,7 +34,7 @@ flowchart LR
 **要更瘦的历史英文 lib？** [Nightmare 3](https://github.com/fluffos/nightmare3)。
 
 **要中文经典？**
-- 先浏览器玩：[https://mudlibs.fluffos.info/](https://mudlibs.fluffos.info/)（侠客行、风云、东方故事、西游记、书剑、笑傲江湖…）
+- 先浏览器玩：[https://mudlibs.fluffos.info/zh/](https://mudlibs.fluffos.info/zh/)（侠客行、风云、东方故事、西游记、书剑、笑傲江湖、泥潭…）
 - 再克隆 [fluffos/mudlibs](https://github.com/fluffos/mudlibs)，`cd libs/<slug>`
 - 或单库：[泥潭 7](https://github.com/fluffos/nt7)、[侠客行 100](https://github.com/fluffos/xkx100)、[三国志](https://github.com/fluffos/sanguozhi)
 

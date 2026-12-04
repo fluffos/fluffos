@@ -22,6 +22,7 @@ Org page: [https://github.com/fluffos](https://github.com/fluffos)
 Companion sites (not git repos):
 
 - Docs: [https://www.fluffos.info](https://www.fluffos.info)
+- Mudlib Museum (play in browser): [https://mudlibs.fluffos.info](https://mudlibs.fluffos.info)
 - Forum: [https://forum.fluffos.info](https://forum.fluffos.info)
 - Intermud listing: [https://imud.fluffos.info](https://imud.fluffos.info) ([source](https://github.com/fluffos/imud))
 - Container image: `ghcr.io/fluffos/fluffos:master`
@@ -57,14 +58,14 @@ tree. Check each repo's README for which FluffOS version it last targeted
 | **[fluffos/nt7](https://github.com/fluffos/nt7)** | 泥潭 7, UTF-8, FluffOS v2019. |
 | **[fluffos/xkx100](https://github.com/fluffos/xkx100)** | 侠客行 100, UTF-8, FluffOS v2019. |
 | **[fluffos/sanguozhi](https://github.com/fluffos/sanguozhi)** | 三国志 MUD. Last noted on FluffOS v2017 — expect more porting. |
-| **[fluffos/mudlibs](https://github.com/fluffos/mudlibs)** | ~199 restored Chinese games. Play first at [mudlibs.fluffos.info](https://mudlibs.fluffos.info/); locally `cd libs/<slug>`. |
+| **[fluffos/mudlibs](https://github.com/fluffos/mudlibs)** | 285+ browser-playable classic English and Chinese mudlibs (Dead Souls, Discworld, Lima, LPmud 2.4.5, 侠客行, 风云, 泥潭, …). Play first at [mudlibs.fluffos.info](https://mudlibs.fluffos.info/); locally `cd libs/<slug>`. |
 | **[fluffos/lpc-test](https://github.com/fluffos/lpc-test)** | Extra LPC test lib for the driver, not a playable game. |
 
 **Do not start with `testsuite/`.** That tree is the driver’s LPC test
 harness. Pick a real lib: [onboarding](start) / [LLM contract](llm).
 
-**Chinese catalog (play in the browser):** [https://mudlibs.fluffos.info/](https://mudlibs.fluffos.info/)
-— hundreds of restored games in [fluffos/mudlibs](https://github.com/fluffos/mudlibs).
+**Mudlib Museum (play in the browser):** [https://mudlibs.fluffos.info/](https://mudlibs.fluffos.info/)
+— 285+ English and Chinese classic mudlibs in [fluffos/mudlibs](https://github.com/fluffos/mudlibs).
 Ask for a **slug** (`libs/<slug>`), not the collection root.
 
 **English upstreams** not only in this org: [Dead Souls](https://dead-souls.net/),

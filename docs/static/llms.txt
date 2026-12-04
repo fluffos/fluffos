@@ -18,7 +18,7 @@ https://www.fluffos.info/mudlib-agents
 Human twin: https://www.fluffos.info/start
 Glossary (MudOS, LPMUD, LPC): https://www.fluffos.info/lpmud
 Ecosystem: https://www.fluffos.info/ecosystem
-Chinese game catalog (browser): https://mudlibs.fluffos.info/
+Mudlib Museum (285+ English & Chinese games in browser): https://mudlibs.fluffos.info/
 
 ## Do first
 
@@ -44,7 +44,7 @@ Chinese snapshots:
 - https://github.com/fluffos/xkx100
 - https://github.com/fluffos/sanguozhi
 
-Chinese collection (pick a slug under libs/):
+Full English & Chinese collection (285+ browser-playable; pick a slug under libs/):
 - https://github.com/fluffos/mudlibs
 - https://mudlibs.fluffos.info/
 

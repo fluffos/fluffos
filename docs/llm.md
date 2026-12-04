@@ -58,8 +58,9 @@ Ask, in this order:
 
 If they say “just get something running” and will not pick, recommend
 **Dead Souls** (English, batteries included) or **侠客行 / 泥潭** from
-[fluffos/mudlibs](https://github.com/fluffos/mudlibs) (Chinese, playable
-in the browser first). Still confirm before cloning.
+[fluffos/mudlibs](https://github.com/fluffos/mudlibs) (playable in the
+browser first at [mudlibs.fluffos.info](https://mudlibs.fluffos.info/)).
+Still confirm before cloning.
 
 ### English / general-purpose libs
 
@@ -68,7 +69,7 @@ in the browser first). Still confirm before cloning.
 | **Dead Souls** | Beginner-friendly full game (races, combat, town, OLC). Best English “I want a mud.” | [fluffos/dead-souls](https://github.com/fluffos/dead-souls) — `git clone --recurse-submodules` then `./build.sh && ./run.sh`. Web `http://localhost:5555`, telnet `:6666`. Upstream docs: [dead-souls.net](https://dead-souls.net/). |
 | **Lima** | Modular, modern-ish, well documented. Often the other English default. | Preferred upstream: [limalib/lima](https://github.com/limalib/lima) (`git clone --recurse-submodules`, then `cd adm/dist && ./rebuild`). Telnet/web often `:7878`. Play: [lima.lostsouls.org](https://lima.lostsouls.org). Org snapshot: [fluffos/lima](https://github.com/fluffos/lima) (archived). Install notes: [docs.limamudlib.dev](https://docs.limamudlib.dev/Installation.html). |
 | **Nightmare 3** | Slimmer historic lib; common tutorial starting point. | [fluffos/nightmare3](https://github.com/fluffos/nightmare3) — `git clone --recurse-submodules`. Read that README for config/ports. |
-| **Discworld lib** | Powers Discworld MUD (since 1991). Heavy, not a 10-minute boot. | Point the user at [dwwiki.mooo.com](https://dwwiki.mooo.com/) and their published lib tarball. Do not pretend a one-line clone exists under `fluffos/*`. |
+| **Discworld lib** | Powers Discworld MUD (since 1991). Heavy, not a 10-minute boot. | Point the user at [dwwiki.mooo.com](https://dwwiki.mooo.com/) and their published lib tarball. Do not pretend a one-line clone exists under `fluffos/*`. Can be tried in the browser at [mudlibs.fluffos.info/discworld/](https://mudlibs.fluffos.info/discworld/). |
 | **User’s own tree** | Existing production or hobby lib. | Use their path. Generate or edit **their** config. Do not overwrite it with `config.test`. |
 
 ### Chinese libs (standalone org snapshots)
@@ -79,11 +80,12 @@ in the browser first). Still confirm before cloning.
 | **侠客行 100** | 侠客行 100, UTF-8. | [fluffos/xkx100](https://github.com/fluffos/xkx100) — read the repo README for config and ports. |
 | **三国志** | 三国志 MUD; older (v2017-era). Expect porting. | [fluffos/sanguozhi](https://github.com/fluffos/sanguozhi) |
 
-### Chinese collection — pick a *slug*, not “mudlibs”
+### Mudlib collection — pick a *slug*, not “mudlibs”
 
-[fluffos/mudlibs](https://github.com/fluffos/mudlibs) is **~199 restored
-classic Chinese LPC games** (侠客行, 笑傲江湖, 金庸群侠传, 西游记, 风云,
-大唐双龙, 书剑天下, 东方故事, 仙侣情缘, …). Play first with no install:
+[fluffos/mudlibs](https://github.com/fluffos/mudlibs) is **285+ browser-playable
+classic English and Chinese LPC mudlibs** (Dead Souls, Discworld, Lima, TMI-2,
+LPmud 2.4.5, 侠客行, 笑傲江湖, 金庸群侠传, 西游记, 风云, 大唐双龙, 书剑天下,
+东方故事, 仙侣情缘, …). Play first with no install:
 
 **https://mudlibs.fluffos.info/**
 

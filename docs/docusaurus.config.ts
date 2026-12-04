@@ -21,6 +21,7 @@ const jsonLd = {
         'https://github.com/fluffos',
         'https://github.com/fluffos/fluffos',
         'https://forum.fluffos.info',
+        'https://mudlibs.fluffos.info',
       ],
     },
     {
@@ -300,6 +301,11 @@ const config: Config = {
         { to: '/efun/', label: 'Efuns', position: 'left' },
         { to: '/ecosystem', label: 'Ecosystem', position: 'left' },
         {
+          href: 'https://mudlibs.fluffos.info/',
+          label: 'Mudlibs',
+          position: 'left',
+        },
+        {
           type: 'docSidebar',
           sidebarId: 'docs',
           position: 'left',
@@ -323,6 +329,10 @@ const config: Config = {
           title: 'Start',
           items: [
             { label: 'From zero to a running mud', to: '/start' },
+            {
+              label: 'Play mudlibs in browser',
+              href: 'https://mudlibs.fluffos.info/',
+            },
             { label: 'LLM onboarding', to: '/llm' },
             { label: 'Mudlib AGENTS.md', to: '/mudlib-agents' },
             { label: 'Dev environment', to: '/lpc/dev-environment' },

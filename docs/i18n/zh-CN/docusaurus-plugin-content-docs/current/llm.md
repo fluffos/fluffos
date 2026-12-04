@@ -37,7 +37,7 @@ flowchart TD
 1. 磁盘上是否已有 mudlib？有就用那个路径。
 2. 若没有：要英文完整游戏、模块化英文 lib、还是中文经典？具体点名。
 
-用户只说「先跑起来」也不要擅自开 `testsuite/`。可建议 **Dead Souls**（英文）或先打开 [mudlibs.fluffos.info](https://mudlibs.fluffos.info/) 选一个中文游戏，**确认后再克隆**。
+用户只说「先跑起来」也不要擅自开 `testsuite/`。可建议 **Dead Souls**（英文）或先打开 [mudlibs.fluffos.info](https://mudlibs.fluffos.info/zh/) 选一个中英文游戏，**确认后再克隆**。
 
 ### 英文 / 通用
 
@@ -56,11 +56,11 @@ flowchart TD
 | **侠客行 100** | [fluffos/xkx100](https://github.com/fluffos/xkx100) |
 | **三国志** | [fluffos/sanguozhi](https://github.com/fluffos/sanguozhi)（较旧） |
 
-### 中文合集：要选 *slug*，不是仓库根
+### Mudlib 合集：要选 *slug*，不是仓库根
 
-[fluffos/mudlibs](https://github.com/fluffos/mudlibs) 里有约 199 份已修复的经典中文 LPC 游戏（侠客行、笑傲江湖、金庸群侠传、西游记、风云、大唐双龙、书剑天下、东方故事、仙侣情缘…）。
+[fluffos/mudlibs](https://github.com/fluffos/mudlibs) 里有 **285+ 份可在浏览器试玩的经典中英文 LPC Mudlib**（侠客行、笑傲江湖、金庸群侠传、西游记、风云、大唐双龙、书剑天下、东方故事、仙侣情缘、Dead Souls、Discworld、Lima、LPmud 2.4.5 …）。
 
-先玩（不用装）：**https://mudlibs.fluffos.info/**
+先玩（不用装）：**https://mudlibs.fluffos.info/zh/**
 
 本机：克隆后 **`cd libs/<slug>`**，用该目录的 `config.fluffos`。不要从 `fluffos/mudlibs` 仓库根启动驱动。问用户要哪个**游戏名或 slug**。
 

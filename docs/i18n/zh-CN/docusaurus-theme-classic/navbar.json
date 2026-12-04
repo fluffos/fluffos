@@ -27,6 +27,10 @@
     "message": "生态",
     "description": "Navbar item with label Ecosystem"
   },
+  "item.label.Mudlibs": {
+    "message": "试玩 Mudlib",
+    "description": "Navbar item with label Mudlibs"
+  },
   "item.label.Docs": {
     "message": "文档",
     "description": "Navbar item with label Docs"
