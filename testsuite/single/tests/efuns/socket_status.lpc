@@ -1,11 +1,24 @@
 #ifdef __PACKAGE_SOCKETS__
 #include <socket.h>
+
+mixed owner_during_release = -1;
+
 void rcb(int fd) {}
+
+// socket_release()'s callback runs while the socket is being released.
+void released(int fd, object from) { owner_during_release = socket_status(fd)[5]; }
+
 void do_tests() {
   int fd = socket_create(STREAM, "rcb");
   mixed *all = socket_status();
   ASSERT(arrayp(all));
   ASSERT(arrayp(socket_status(fd)));
+  ASSERT_EQ(this_object(), socket_status(fd)[5]);
+
+  // A socket being released still has its owner (socket_status() used to
+  // test a STATE value against the flag bits, and S_RELEASE matched it).
+  socket_release(fd, this_object(), "released");
+  ASSERT_EQ(this_object(), owner_during_release);
   socket_close(fd);
 }
 #endif

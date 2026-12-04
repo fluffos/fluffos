@@ -45,6 +45,8 @@ static char* get_user_command(interactive_t* /*ip*/);
 static char* first_cmd_in_buf(interactive_t* /*ip*/);
 static int call_function_interactive(interactive_t* /*i*/, char* /*str*/);
 static void print_prompt(interactive_t* /*ip*/);
+static void comm_escape_charmode(interactive_t* ip);
+static void comm_resume_charmode(interactive_t* ip);
 
 #ifdef NO_SNOOP
 #define handle_snoop(str, len, who)
@@ -88,6 +90,19 @@ void comm_run_scheduled_command(interactive_t* ip) {
 
 // Called upon user, when he's finished negotiations , and ready to logon
 void on_user_logon(interactive_t* user) {
+  if (conn_closing(user)) {
+    /* Closed before its logon ran (conn_close() on a PreLogon connection):
+     * the transport is gone, no object was ever attached, and ip holds no
+     * object reference. This event is the last holder of ip. */
+    if (user->telnet != nullptr) {
+      telnet_free(user->telnet);
+      user->telnet = nullptr;
+    }
+    user_del(user);
+    FREE(user);
+    return;
+  }
+
   // connect() runs with the connection on the master, which may destruct
   // itself (see below); `user` is still read afterwards.
   InteractiveScope const scope;
@@ -95,6 +110,7 @@ void on_user_logon(interactive_t* user) {
   set_command_giver(master_ob);
   master_ob->flags |= O_ONCE_INTERACTIVE;
   master_ob->interactive = user;
+  user->phase = ConnPhase::Attached;
 
   /*
    * The user object has one extra reference. It is asserted that the
@@ -221,7 +237,7 @@ void add_message(object_t* who, const char* data, int len) {
    * (maybe)
    */
   if (!who || (who->flags & O_DESTRUCTED) || !who->interactive ||
-      (who->interactive->iflags & (NET_DEAD | CLOSING))) {
+      conn_closing(who->interactive)) {
     if (CONFIG_INT(__RC_NONINTERACTIVE_STDERR_WRITE__)) {
       putc(']', stderr);
       fwrite(data, len, 1, stderr);
@@ -235,7 +251,7 @@ void add_message(object_t* who, const char* data, int len) {
     }
     /* A handler may have destructed or disconnected `who`. */
     if ((who->flags & O_DESTRUCTED) || !who->interactive ||
-        (who->interactive->iflags & (NET_DEAD | CLOSING))) {
+        conn_closing(who->interactive)) {
       return;
     }
   }
@@ -400,7 +416,7 @@ void comm_text_received(interactive_t* ip, const char* data, size_t len) {
   comm_reserve_input_space(ip, len);
 
   on_user_input(ip, data, len);
-  if (ip->iflags & CLOSING) {
+  if (conn_closing(ip)) {
     return;
   }
 
@@ -425,7 +441,7 @@ void comm_telnet_received(interactive_t* ip, const char* data, size_t len) {
 
   // this will read data into ip->text
   telnet_recv(ip->telnet, data, len);
-  if (ip->iflags & CLOSING) {
+  if (conn_closing(ip)) {
     return;
   }
   // If we read something
@@ -434,7 +450,7 @@ void comm_telnet_received(interactive_t* ip, const char* data, size_t len) {
       telnet being in linemode */
     if (!(ip->iflags & NOECHO)) {
       handle_snoop(ip->text + start, ip->text_end - start, ip);
-      if (ip->iflags & CLOSING) {
+      if (conn_closing(ip)) {
         return; /* receive_snoop() is LPC */
       }
     }
@@ -454,13 +470,41 @@ static const int ANSI_SUBSTITUTE = 0x20;
 // Used by both telnet and ws_ascii, in case of telnet, default is linemode, which means
 // client will actually send entire line. In ascii mode, we will get an single char input
 // each time.
+/*
+ * Store one received byte under LINE-mode rules: BS/DEL edit the buffer
+ * instead of being stored, and ESC is rewritten when ANSI input is being
+ * stripped. Character mode stores every byte raw (the mudlib asked for raw
+ * keystrokes); comm_remove_charmode() re-reads such bytes through here.
+ * A backspace never erases below `floor`.
+ */
+static void put_line_mode_byte(interactive_t* ip, unsigned char c, int floor = 0) {
+  switch (c) {
+    case 0x08:  // BACKSPACE
+    case 0x7f:  // DEL
+      if (ip->text_end > floor) {
+        ip->text_end--;
+      }
+      break;
+    case 0x1b:
+      // The anti-ANSI-injection rewrite is a line-mode protection.
+      if (CONFIG_INT(__RC_NO_ANSI__) && CONFIG_INT(__RC_STRIP_BEFORE_PROCESS_INPUT__)) {
+        ip->text[ip->text_end++] = ANSI_SUBSTITUTE;
+        break;
+      }
+      // fallthrough
+    default:
+      ip->text[ip->text_end++] = c;
+      break;
+  }
+}
+
 void on_user_input(interactive_t* ip, const char* data, size_t len) {
   if (g_hook_mask & HOOK_MASK_NET_READ) {
     object_t* user_ob = !(ip->ob->flags & O_DESTRUCTED) ? ip->ob : nullptr;
     if (!hook_dispatch_net_read(user_ob, data, static_cast<int>(len))) {
       return; /* DECIDE refuse drops the input */
     }
-    if (ip->iflags & CLOSING) {
+    if (conn_closing(ip)) {
       return; /* the hook removed the user; the caller's scope keeps ip */
     }
   }
@@ -470,30 +514,12 @@ void on_user_input(interactive_t* ip, const char* data, size_t len) {
       break;
     }
     auto c = static_cast<unsigned char>(data[i]);
-    switch (c) {
-      case 0x08:  // BACKSPACE
-      case 0x7f:  // DEL
-        if (ip->iflags & SINGLE_CHAR) {
-          ip->text[ip->text_end++] = c;
-        } else {
-          if (ip->text_end > 0) {
-            ip->text_end--;
-          }
-        }
-        break;
-      case 0x1b:
-        // The anti-ANSI-injection rewrite is a line-mode protection; in
-        // single-char mode the mudlib asked for raw keystrokes and needs
-        // ESC intact to decode arrow/function keys.
-        if (!(ip->iflags & SINGLE_CHAR) && CONFIG_INT(__RC_NO_ANSI__) &&
-            CONFIG_INT(__RC_STRIP_BEFORE_PROCESS_INPUT__)) {
-          ip->text[ip->text_end++] = ANSI_SUBSTITUTE;
-          break;
-        }
-        // fallthrough
-      default:
-        ip->text[ip->text_end++] = c;
-        break;
+    if (ip->iflags & SINGLE_CHAR) {
+      // Raw: the mudlib asked for keystrokes, and needs BS/DEL and ESC
+      // intact (arrow and function keys).
+      ip->text[ip->text_end++] = c;
+    } else {
+      put_line_mode_byte(ip, c);
     }
   }
 }
@@ -751,16 +777,11 @@ int process_user_command(interactive_t* ip) {
   if (escape_command(ip, user_command)) {
     if (ip->iflags & SINGLE_CHAR) {
       /* only 1 char ... switch to line buffer mode */
-      ip->iflags |= WAS_SINGLE_CHAR;
-      ip->iflags &= ~SINGLE_CHAR;
-      ip->text_start = ip->text_end = *ip->text = 0;
-      set_linemode(ip, true);
+      comm_escape_charmode(ip);
     } else {
       if (ip->iflags & WAS_SINGLE_CHAR) {
         /* we now have a string ... switch back to char mode */
-        ip->iflags &= ~WAS_SINGLE_CHAR;
-        ip->iflags |= SINGLE_CHAR;
-        set_charmode(ip, true);
+        comm_resume_charmode(ip);
         if (!IP_VALID(ip, command_giver)) {
           goto exit;
         }
@@ -813,7 +834,7 @@ exit:
 void remove_interactive(object_t* ob, int dested) {
   /* don't have to worry about this dangling, since this is the routine
    * that causes this to dangle elsewhere, and we are protected from
-   * getting called recursively by CLOSING.  safe_apply() should be
+   * getting called recursively by ConnPhase::Closing.  safe_apply() should be
    * used here, since once we start this process we can't back out,
    * so jumping out with an error would be bad.
    */
@@ -823,7 +844,7 @@ void remove_interactive(object_t* ob, int dested) {
     return;
   }
 
-  if (ip->iflags & CLOSING) {
+  if (conn_closing(ip)) {
     if (!dested) {
       debug_message("Double call to remove_interactive()\n");
     }
@@ -832,7 +853,7 @@ void remove_interactive(object_t* ob, int dested) {
   debug(connections, "Closing connection from %s.\n",
         sockaddr_to_string((struct sockaddr*)&ip->addr, ip->addrlen));
   flush_message(ip);
-  ip->iflags |= CLOSING;
+  ip->phase = ConnPhase::Closing;
 
 #ifdef OLD_ED
   if (ip->ed_buffer) {
@@ -903,13 +924,40 @@ void remove_interactive(object_t* ob, int dested) {
   if (g_interactive_scopes > 0) {
     // Driver code up the C stack may have run the LPC that brought us here
     // and still hold ip -- libtelnet may be in the middle of telnet_recv() on
-    // ip->telnet. The outermost InteractiveScope frees what is left; CLOSING
-    // tells that code to stop.
+    // ip->telnet. The outermost InteractiveScope frees what is left;
+    // conn_closing(ip) tells that code to stop.
     g_closed_interactives.push_back(ip);
     return;
   }
   free_interactive(ip);
 } /* remove_interactive() */
+
+/*
+ * The transport's peer went away (EOF, a read error, a protocol violation).
+ * Unlike remove_interactive(), which starts from an object, this works in
+ * every phase: a PreLogon connection has no object to detach -- ip->ob is
+ * the master, which does not point back at ip, so remove_interactive() of
+ * it did nothing and the logon later attached a user to a dead transport.
+ */
+void conn_close(interactive_t* ip) {
+  switch (ip->phase) {
+    case ConnPhase::Closing:
+      return;
+    case ConnPhase::PreLogon:
+      /* Close the transport now; the pending logon event, which still holds
+       * ip, frees the rest (on_user_logon()). */
+      ip->phase = ConnPhase::Closing;
+      if (ip->transport != nullptr) {
+        ip->transport->close();
+        delete ip->transport;
+        ip->transport = nullptr;
+      }
+      return;
+    case ConnPhase::Attached:
+      remove_interactive(ip->ob, 0);
+      return;
+  }
+}
 
 /*
  * The part of remove_interactive() that input processing may still be
@@ -935,6 +983,107 @@ InteractiveScope::~InteractiveScope() {
     }
     g_closed_interactives.clear();
   }
+}
+
+/*
+ * Input mode, per connection. Two iflags bits store it; they are never both
+ * set:
+ *
+ *   Line    neither bit         lines are commands (or input_to() input)
+ *   Char    SINGLE_CHAR         get_char() pending: each keystroke delivered
+ *   Escape  WAS_SINGLE_CHAR     one '!'-escaped line read in line mode, then
+ *                               back to Char
+ *
+ *   Line   --get_char()----------------------> Char    comm_enter_charmode()
+ *   Char   --keystroke delivered, no re-arm--> Line    comm_leave_charmode()
+ *   Char   --remove_charmode()---------------> Line    comm_remove_charmode()
+ *   Escape --remove_charmode()---------------> Line    comm_remove_charmode()
+ *   Char   --'!' line-------------------------> Escape  comm_escape_charmode()
+ *   Escape --the escaped line read------------> Char    comm_resume_charmode()
+ *
+ * Every transition is one of these functions, and each leaves CMD_IN_BUF
+ * saying whether the buffer holds a command under the NEW mode (a whole
+ * line in Line/Escape, a keystroke in Char), scheduling it if so -- the flag
+ * is a cache of cmd_in_buf(), and a stale one either loses input until the
+ * next packet or runs an empty command.
+ */
+static void input_mode_check(const interactive_t* ip) {
+  DEBUG_CHECK((ip->iflags & (SINGLE_CHAR | WAS_SINGLE_CHAR)) == (SINGLE_CHAR | WAS_SINGLE_CHAR),
+              "interactive in both character and escaped-character mode.\n");
+}
+
+static void input_mode_rescan(interactive_t* ip) {
+  input_mode_check(ip);
+  if (cmd_in_buf(ip)) {
+    ip->iflags |= CMD_IN_BUF;
+    maybe_schedule_user_command(ip);
+  } else {
+    ip->iflags &= ~CMD_IN_BUF;
+  }
+}
+
+/* Line -> Char (get_char()). A keystroke already buffered -- typed ahead of
+ * the get_char() -- is now a command and is scheduled; it used to wait for
+ * the next packet. */
+void comm_enter_charmode(interactive_t* ip) {
+  ip->iflags |= SINGLE_CHAR;
+  set_charmode(ip);
+  input_mode_rescan(ip);
+}
+
+/* Char -> Line after a get_char() keystroke was delivered and its callback
+ * did not ask for another (call_function_interactive() cleared SINGLE_CHAR
+ * before the callback, so a get_char() from it re-arms): the partial buffer
+ * was collected under character-mode rules and is dropped, and the client is
+ * told (set_linemode()), or it goes on sending one keystroke at a time. */
+void comm_leave_charmode(interactive_t* ip) {
+  input_mode_check(ip);
+  ip->text_start = ip->text_end = 0;
+  ip->text[0] = '\0';
+  ip->iflags &= ~CMD_IN_BUF;
+  set_linemode(ip, true);
+}
+
+/* Char or Escape -> Line at the mudlib's request (remove_charmode()), at any
+ * moment -- from a call_out or a heart_beat, say. From Escape the client is
+ * already in line mode and only the pending return to Char is cancelled.
+ * From Char nothing was consumed, so what is buffered is type-ahead the user
+ * really typed: keep it, re-read under line-mode rules (it was stored raw:
+ * BS/DEL unapplied, ESC untouched). The re-read is in place from text_start
+ * and a backspace stops there: what lies before it may be the text of a
+ * command still being processed (a line-mode command can switch to
+ * character mode and back inside its own process_input()). */
+void comm_remove_charmode(interactive_t* ip) {
+  input_mode_check(ip);
+  bool const was_char = ip->iflags & SINGLE_CHAR;
+  ip->iflags &= ~(SINGLE_CHAR | WAS_SINGLE_CHAR);
+  if (!was_char) {
+    return;
+  }
+  set_linemode(ip, true);
+  std::string const raw(ip->text + ip->text_start, ip->text_end - ip->text_start);
+  ip->text_end = ip->text_start;
+  for (unsigned char const c : raw) {
+    put_line_mode_byte(ip, c, ip->text_start);
+  }
+  ip->text[ip->text_end] = '\0';
+  input_mode_rescan(ip);
+}
+
+/* Char -> Escape: a '!' keystroke asks for one line in line mode. */
+static void comm_escape_charmode(interactive_t* ip) {
+  input_mode_check(ip);
+  ip->iflags = (ip->iflags & ~(SINGLE_CHAR | CMD_IN_BUF)) | WAS_SINGLE_CHAR;
+  ip->text_start = ip->text_end = 0;
+  ip->text[0] = '\0';
+  set_linemode(ip, true);
+}
+
+/* Escape -> Char: the escaped line has been read. */
+static void comm_resume_charmode(interactive_t* ip) {
+  input_mode_check(ip);
+  ip->iflags = (ip->iflags & ~WAS_SINGLE_CHAR) | SINGLE_CHAR;
+  set_charmode(ip, true);
 }
 
 #if defined(F_INPUT_TO) || defined(F_GET_CHAR)
@@ -966,6 +1115,12 @@ static int call_function_interactive(interactive_t* i, char* str) {
     i->iflags &= ~SINGLE_CHAR;
     was_single = 1;
   }
+  /* Escape -> Line: the get_char() an escape would return to is consumed
+   * here (a line read in Escape -- possible while an OLD_ED session also
+   * owns the input -- goes to it whole), so there is nothing to resume. A
+   * stale WAS_SINGLE_CHAR used to switch the client to character mode on a
+   * later '!' line with no get_char() pending. */
+  i->iflags &= ~WAS_SINGLE_CHAR;
   if (i->iflags & NOECHO) {
     was_noecho = 1;
     i->iflags &= ~NOECHO;
@@ -1066,10 +1221,7 @@ static int call_function_interactive(interactive_t* i, char* str) {
   if (!(ob->flags & O_DESTRUCTED) && ob->interactive) {
     i = ob->interactive;
     if (was_single && !(i->iflags & SINGLE_CHAR)) {
-      i->text_start = i->text_end = 0;
-      i->text[0] = '\0';
-      i->iflags &= ~CMD_IN_BUF;
-      set_linemode(i, true);
+      comm_leave_charmode(i);
     }
     if (was_noecho && !(i->iflags & NOECHO)) {
       set_localecho(i, true);
@@ -1087,12 +1239,12 @@ int set_call(object_t* ob, sentence_t* sent, int flags) {
     return (0);
   }
   ip->input_to = sent;
-  ip->iflags |= (flags & (I_NOECHO | I_NOESC | I_SINGLE_CHAR));
+  ip->iflags |= (flags & (I_NOECHO | I_NOESC));
   if (flags & I_NOECHO) {
     set_localecho(ip, false);
   }
   if (flags & I_SINGLE_CHAR) {
-    set_charmode(ip);
+    comm_enter_charmode(ip);
   }
   return (1);
 } /* set_call() */

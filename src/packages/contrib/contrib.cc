@@ -2942,13 +2942,13 @@ vm::Value f_query_charmode(vm::EfunArgs&, object_t* ob) { return query_charmode(
 
 #ifdef F_REMOVE_CHARMODE
 static int remove_charmode(object_t* ob) {
-  int ret;
   if (!ob || ob->interactive == nullptr) {
-    ret = -2;
-  } else {
-    ret = (ob->interactive->iflags &= ~I_SINGLE_CHAR);
+    return -2;
   }
-  return ret;
+  /* The transition (telling the client, keeping the type-ahead, cancelling
+   * a pending '!' escape back to character mode) is comm's. */
+  comm_remove_charmode(ob->interactive);
+  return ob->interactive->iflags;
 }
 
 vm::Value f_remove_charmode(vm::EfunArgs&, object_t* ob) {
@@ -2989,7 +2989,7 @@ vm::Value f_send_nullbyte(vm::EfunArgs&, object_t* who) {
   tmp = 0;
 
   if (!who || (who->flags & O_DESTRUCTED) || !who->interactive ||
-      (who->interactive->iflags & (NET_DEAD | CLOSING))) {
+      conn_closing(who->interactive)) {
     tmp = -2;
   } else {
     tmp = 1;

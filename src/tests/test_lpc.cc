@@ -1394,8 +1394,9 @@ TEST_F(DriverTest, NetDeadPlainStress) {
 }
 
 // net_dead() destructs the body itself: the recursive remove_interactive()
-// from destruct_object() must be absorbed by the CLOSING guard, and the
-// outer teardown still releases exactly one interactive ref.
+// from destruct_object() must be absorbed by the Closing-phase guard
+// (conn_closing()), and the outer teardown still releases exactly one
+// interactive ref.
 TEST_F(DriverTest, NetDeadSelfDestructStress) {
   const char* src = "void net_dead() { destruct(this_object()); }\n";
 
@@ -1736,6 +1737,101 @@ TEST_F(DriverTest, MxpTagApplyDestructsUser) {
       destruct_object(body);
     }
     free_object(&body, "MxpTagApplyDestructsUser");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// Entering character mode with a keystroke already typed ahead (the "a" after
+// the "x" line whose process_input() called get_char()) makes that keystroke
+// the next command: it is delivered on the next run, not left waiting for
+// another packet behind a stale CMD_IN_BUF.
+TEST_F(DriverTest, GetCharDeliversTypedAheadKeystroke) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "mixed got;\n"
+        "void cb(string c) { got = c; }\n"
+        "mixed process_input(string s) { get_char(\"cb\"); return 1; }\n"
+        "string query_got() { return got; }\n",
+        "get_char_typeahead", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  ip->iflags |= HAS_PROCESS_INPUT | CMD_IN_BUF;
+  std::string const input = "x\na";
+  ip->text_end = static_cast<int>(input.copy(ip->text, input.size()));
+
+  RunGuarded([&] { process_user_command(ip); });  // "x": process_input -> get_char
+  EXPECT_TRUE(ip->iflags & SINGLE_CHAR);
+  EXPECT_TRUE(ip->iflags & CMD_IN_BUF);
+  EXPECT_NE(ip->input_to, nullptr);
+  EXPECT_EQ(std::string(ip->text + ip->text_start, ip->text_end - ip->text_start), "a");
+  RunGuarded([&] { process_user_command(ip); });  // the scheduled keystroke
+  EXPECT_EQ(ip->input_to, nullptr);
+
+  svalue_t* ret = nullptr;
+  RunGuarded([&] { ret = safe_apply("query_got", body, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(ret, nullptr);
+  ASSERT_EQ(ret->type, T_STRING);
+  EXPECT_STREQ(ret->u.string, "a");
+
+  RunGuarded([&] { remove_interactive(body, 0); });
+  RunGuarded([&] {
+    destruct_object(body);
+    free_object(&body, "GetCharDeliversTypedAheadKeystroke");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// A line read in Escape mode goes to the pending get_char() whole; that ends
+// the escape. The callback arming another get_char() then enters plain Char
+// mode (the escape flag used to survive, leaving the connection in both
+// modes at once: a Debug fatal, and a later '!' line switched the client to
+// character mode with nothing pending). The real route into Escape with a
+// line left for the get_char() runs through an OLD_ED session ('!' typed
+// while ed owns the input); the flags are set directly here.
+TEST_F(DriverTest, LineInEscapeModeEndsTheEscape) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "mixed got;\n"
+        "void cb2(string c) { }\n"
+        "void cb(string c) { got = c; get_char(\"cb2\"); }\n"
+        "mixed process_input(string s) { get_char(\"cb\"); return 1; }\n"
+        "string query_got() { return got; }\n",
+        "get_char_escape_line", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  ip->iflags |= HAS_PROCESS_INPUT | CMD_IN_BUF;
+  std::string input = "x\n";
+  ip->text_end = static_cast<int>(input.copy(ip->text, input.size()));
+  RunGuarded([&] { process_user_command(ip); });  // process_input -> get_char
+  ASSERT_TRUE(ip->iflags & SINGLE_CHAR);
+
+  ip->iflags = (ip->iflags & ~SINGLE_CHAR) | WAS_SINGLE_CHAR;  // Escape
+  input = "hello\n";
+  ip->text_start = 0;
+  ip->text_end = static_cast<int>(input.copy(ip->text, input.size()));
+  ip->iflags |= CMD_IN_BUF;
+  RunGuarded([&] { process_user_command(ip); });  // to cb, which re-arms
+  EXPECT_TRUE(ip->iflags & SINGLE_CHAR);
+  EXPECT_FALSE(ip->iflags & WAS_SINGLE_CHAR);
+
+  svalue_t* ret = nullptr;
+  RunGuarded([&] { ret = safe_apply("query_got", body, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(ret, nullptr);
+  ASSERT_EQ(ret->type, T_STRING);
+  EXPECT_STREQ(ret->u.string, "hello");
+
+  RunGuarded([&] { remove_interactive(body, 0); });
+  RunGuarded([&] {
+    destruct_object(body);
+    free_object(&body, "LineInEscapeModeEndsTheEscape");
   });
   RunGuarded([&] { remove_destructed_objects(); });
 }
