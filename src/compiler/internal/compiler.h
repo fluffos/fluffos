@@ -310,7 +310,7 @@ void yywarn(const char* fmt, ...);
 char* the_file_name(const char*);
 void free_all_local_names(int);
 void release_local_names(int);
-void pop_n_locals(int);
+void pop_n_locals(int, bool warn_unused = true);
 void reactivate_current_locals(void);
 void clean_up_locals(void);
 void deactivate_current_locals(void);
@@ -440,12 +440,20 @@ struct Diagnostic {
 // Legacy spellings below are inline references into it, so call sites keep
 // their established names while the storage lives in one object.
 // ---------------------------------------------------------------------------
-// One level of the #if/#ifdef conditional stack: whether this level's
-// current branch emits, and whether ANY branch of it has been true yet
-// (so a later #elif/#else knows not to fire).
+// One level of the #if/#ifdef conditional stack. The level's state machine
+// is  IF --#elif--> IF --#else--> ELSE --#endif--> (popped);  `seen_else`
+// is the ELSE state, in which #elif and a second #else are errors (C
+// 6.10.1). `emitting` is whether the current branch emits, `had_true`
+// whether ANY branch has been true yet (so a later #elif/#else knows not to
+// fire), and `file_depth` the #include nesting depth of the file that
+// opened the level: a conditional must open and close in the same file.
+// `line` is where it opened, for the "unterminated" report.
 struct CondState {
   bool emitting;
   bool had_true;
+  bool seen_else;
+  int file_depth;
+  int line;
 };
 
 // PpMacro — one macro entry
@@ -513,6 +521,12 @@ struct CompileState {
   // typeless global variable declaration) with a targeted error instead
   // of silently declaring 'var' with unknown type.
   int class_def_cooldown = 0;
+
+  // How often pop_n_locals() / rule_block() had to clamp a locals count
+  // that an unclosed scope had made wrong. grammar.y's %destructors close
+  // every scope error recovery discards, so this should stay 0; the clamps
+  // stay as a backstop and the GTests check the count (test_compiler.cc).
+  int locals_count_clamps = 0;
 };
 extern CompileState g_compile;
 

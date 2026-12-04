@@ -2134,6 +2134,72 @@ TEST(Diagnostics, IncludeProvenanceNote) {
   EXPECT_LT(r.find("In file included from"), r.find("error:"));
 }
 
+TEST(Diagnostics, IncludeEndingInDeadBranchResumesTheIncluder) {
+  // A header that ends inside a false #if is reported unterminated, and its
+  // levels are dropped -- and the scanner must leave skip mode with them,
+  // or the rest of the includer is silently skipped and its own errors are
+  // never reported.
+  std::string inc_path = std::string(TESTSUITE_DIR) + "/zz_diag_dead_tail.h";
+  {
+    std::ofstream inc(inc_path);
+    inc << "#if 0\nint dead;\n";
+  }
+  pp("#include \"zz_diag_dead_tail.h\"\n#error after the include\n");
+  unlink(inc_path.c_str());
+  bool unterminated = false, after = false;
+  for (const Diagnostic& d : compiler_diags) {
+    unterminated |= d.message.find("unterminated conditional") != std::string::npos;
+    after |= d.message.find("after the include") != std::string::npos;
+  }
+  EXPECT_TRUE(unterminated);
+  EXPECT_TRUE(after);
+}
+
+TEST(Diagnostics, IncludeEndingInDeadBranchInsideACommentResumesTheIncluder) {
+  // The same, with the header also leaving a block comment open: the dead
+  // branch's skip mode is then saved UNDER the comment state, and still has
+  // to go when the header's levels do.
+  std::string inc_path = std::string(TESTSUITE_DIR) + "/zz_diag_dead_comment.h";
+  {
+    std::ofstream inc(inc_path);
+    inc << "#if 0\n#define X /* open\n";
+  }
+  pp("#include \"zz_diag_dead_comment.h\"\nint a;\n#error after the include\n");
+  unlink(inc_path.c_str());
+  bool unterminated = false, after = false;
+  for (const Diagnostic& d : compiler_diags) {
+    unterminated |= d.message.find("unterminated conditional") != std::string::npos;
+    after |= d.message.find("after the include") != std::string::npos;
+  }
+  EXPECT_TRUE(unterminated);
+  EXPECT_TRUE(after);
+}
+
+TEST(Diagnostics, ConstructsEndWithTheIncludedFile) {
+  // A comment a header leaves open ends with the header ("End of file in a
+  // comment"), like any construct: it does not run on into the includer.
+  // It used to -- and here it carried a dead-branch #define with it, which
+  // then finished as LIVE code in the includer and defined G.
+  std::string inc_path = std::string(TESTSUITE_DIR) + "/zz_diag_dead_define.h";
+  {
+    std::ofstream inc(inc_path);
+    inc << "#if 0\n#define G 7 /* dead\n";
+  }
+  pp("#include \"zz_diag_dead_define.h\"\n#ifdef G\n#error G leaked\n#endif\n"
+     "#error after the include\n");
+  unlink(inc_path.c_str());
+  bool eof_in_header = false, leaked = false, after = false;
+  for (const Diagnostic& d : compiler_diags) {
+    eof_in_header |= d.message.find("End of file in a comment") != std::string::npos &&
+                     d.file.find("zz_diag_dead_define.h") != std::string::npos;
+    leaked |= d.message.find("G leaked") != std::string::npos;
+    after |= d.message.find("after the include") != std::string::npos;
+  }
+  EXPECT_TRUE(eof_in_header);  // the comment ends with the header
+  EXPECT_FALSE(leaked);        // the dead #define stays dead
+  EXPECT_TRUE(after);          // and the includer is scanned normally
+}
+
 TEST(Diagnostics, ExpansionChainNote) {
   // A lexical error INSIDE spliced expansion text must carry the
   // "during expansion of macro 'X' (defined at ...)" note -- the frame
@@ -2905,6 +2971,33 @@ TEST(CompileEntry, TotalLinesAccumulatesOrdinarySource) {
   ASSERT_NE(prog, nullptr);
   EXPECT_GE(total_lines - before, 4);
   deallocate_program(prog);
+}
+
+// Bison error recovery discards productions whose mid-rule action had opened
+// a scope (a lambda's locals and function context, a block's locals, a
+// catch's context). grammar.y's %destructors close each one when that
+// happens; before them the scope stayed open and the locals count went
+// wrong, which pop_n_locals() and rule_block() then had to clamp (the fuzzer
+// found it as a crash before the clamps). The clamps stay as a backstop and
+// count every time they fire: these inputs must no longer need them.
+TEST(CompileEntry, ErrorRecoveryClosesOpenedScopes) {
+  ensure_compile_env();
+  const char* const inputs[] = {
+      "void f() { for (int i = 0; ; ) { function(); } }\n",
+      "void f() { int a; mixed g = function (int x, ) { return x; }; }\n",
+      "void f() { mixed e = catch { int y = ; }; int z; }\n",
+      "void f() { while (1) { int q = ; } int w; }\n",
+      "void f() { int k; mixed h = (: k + :); }\n",
+  };
+  for (const char* src : inputs) {
+    int const before = g_compile.locals_count_clamps;
+    program_t* prog = compile_file(src, "/scope_recovery");
+    EXPECT_EQ(prog, nullptr) << src;
+    if (prog) {
+      deallocate_program(prog);
+    }
+    EXPECT_EQ(g_compile.locals_count_clamps, before) << src;
+  }
 }
 
 TEST(CompileEntry, CompileFileFdBadFdThenViewStillWorks) {

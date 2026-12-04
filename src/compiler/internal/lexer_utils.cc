@@ -645,6 +645,17 @@ std::unordered_map<std::string, int> live_guard_counts;
 
 // Parallel to the stack of pushed buffers: LpcPushedBufferKind values.
 std::vector<char> pushed_kind_stack;
+
+// True while an aborted or reset compile force-pops its leftover buffers:
+// those pops are cleanup, not a file reaching its end, so they must not
+// report the file's unclosed conditionals.
+bool unwinding_buffers = false;
+
+struct UnwindingBuffersScope {
+  bool const outer = unwinding_buffers;  // nests: restore, don't clear
+  UnwindingBuffersScope() { unwinding_buffers = true; }
+  ~UnwindingBuffersScope() { unwinding_buffers = outer; }
+};
 }  // namespace
 
 static void pop_include_state(int ending_line);
@@ -688,6 +699,11 @@ void lpc_lex_note_buffer_pop(int ending_lineno) {
       }
     }
   } else if (kind == LPC_BUF_INCLUDE) {
+    if (!unwinding_buffers) {
+      // The included file genuinely ran dry. Checked before
+      // pop_include_state so the diagnostic still names that file.
+      lpc_lex_close_file_conditionals();
+    }
     if (!include_buffer_indices.empty()) {
       include_buffer_indices.pop_back();
     }
@@ -765,6 +781,8 @@ std::vector<LpcExpansionSite> lpc_lex_expansion_chain(void) {
   }
   return out;
 }
+
+int lpc_lex_include_depth(void) { return static_cast<int>(inc_stack.size()); }
 
 std::vector<std::pair<std::string, int>> lpc_lex_include_stack(void) {
   std::vector<std::pair<std::string, int>> out;
@@ -1210,7 +1228,8 @@ int lpc_lex_badlex(unsigned char c, void* yyscanner) {
 // ever reached). Returns -1, the compile loop's end-of-tokens signal.
 int parseMainEof(union YYSTYPE* yylval_param, void* yyscanner) {
   if (g_compile.pp_active && !g_compile.conds.empty()) {
-    yyerror("Missing #endif");
+    // Name the outermost level left open, as the end of an #include does.
+    yyerror("Missing #endif (for the conditional opened at line %d)", g_compile.conds.front().line);
     // Recover the session: leaving the conditional stack non-empty would
     // make lpc_lex_emitting() false forever, silently skipping ALL input
     // of any later chunk fed through the same (e.g. REPL) session.
@@ -1375,12 +1394,17 @@ void lpc_lex_pop_pushed_buffer(void* yyscanner) {
   yypop_buffer_state(yyscanner);
 }
 
-// The shared <<EOF>> decision for lexer.l's EOF rules: a drained pushed
-// buffer (splice or #include content -- NOT a #if expression, whose edge
-// is hard) is popped and scanning simply continues; returns 0 when this
-// is a genuine end-of-input the rule must handle itself.
+// The shared <<EOF>> decision for lexer.l's construct EOF rules (comment,
+// string, char literal, heredoc): a drained macro-expansion splice is popped
+// and the construct simply continues into the parent's bytes; returns 0 when
+// the construct must end here, which it handles itself (its "End of file in
+// ..." error). An #include'd file is such an edge, like a #if expression: a
+// construct cannot run past the end of the file it began in (as in C) --
+// letting it continue into the includer carried a header's dead-branch
+// directive, and its open comment, into live code.
 int lpc_lex_pop_splice_if_any(void* yyscanner) {
-  if (lpc_lex_pushed_depth() > 0 && lpc_lex_top_buffer_kind() != LPC_BUF_IF_EXPR) {
+  if (lpc_lex_pushed_depth() > 0 && lpc_lex_top_buffer_kind() != LPC_BUF_IF_EXPR &&
+      lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE) {
     lpc_lex_pop_pushed_buffer(yyscanner);
     return 1;
   }
@@ -1389,6 +1413,7 @@ int lpc_lex_pop_splice_if_any(void* yyscanner) {
 
 void lpc_lex_teardown_active(void) {
   if (active_scanner != nullptr) {
+    UnwindingBuffersScope unwinding;
     lpc_lex_teardown(active_scanner);
   }
   pushed_kind_stack.clear();
@@ -1466,7 +1491,10 @@ static void start_new_file_prepared(char* prepared_base, size_t prepared_body, v
   // point (end_new_file normally unwound it) only needs its shared
   // strings released -- current_file already holds the NEW compile's
   // identity and must not be touched.
-  lpc_lex_reset(yyscanner);
+  {
+    UnwindingBuffersScope unwinding;
+    lpc_lex_reset(yyscanner);
+  }
   pushed_kind_stack.clear();
   include_buffer_indices.clear();
   for (auto& is : inc_stack) {
