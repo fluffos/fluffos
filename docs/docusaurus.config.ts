@@ -195,6 +195,10 @@ const config: Config = {
             return items;
           },
         },
+        gtag: {
+          trackingID: 'G-DZL36HE5PY',
+          anonymizeIP: true,
+        },
         theme: {
           customCss: './src/css/custom.css',
         },
