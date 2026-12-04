@@ -328,7 +328,15 @@ void* getdirthread(struct Request* req) {
     // pointer, ~8 bytes) undersized it and memcpy of the ~280-byte dirent
     // overflowed the heap once a directory held enough entries.
     req->data.resize(static_cast<size_t>(i + 1) * sizeof(struct dirent));
-    memcpy(&((dirent*)(req->data.data()))[i], de, sizeof(*de));
+    // Copy the name only. readdir() packs its records as tightly as their
+    // names allow, so a record near the end of opendir()'s buffer is shorter
+    // than sizeof(struct dirent): copying a whole struct read past the end
+    // of that buffer (an ASan heap over-read on any large directory).
+    // handle_getdir() reads nothing but d_name.
+    dirent* slot = &((dirent*)(req->data.data()))[i];
+    memset(slot, 0, sizeof(*slot));
+    size_t const len = strnlen(de->d_name, sizeof(slot->d_name) - 1);
+    memcpy(slot->d_name, de->d_name, len);
     i++;
   }
 
@@ -444,7 +452,7 @@ int add_db_exec(int handle, uint32_t db_generation, const char* sql, function_to
    settles, so an error() in a cancel handler cannot leak it. */
 static void deliver_result(vm::Call& result, struct Request* req, int rejected) {
   if (req->prom) {
-    promise_settle(req->prom, result.arg(0).sv(), rejected);
+    promise_claim_settle(req->prom, result.arg(0).sv(), rejected);
     result.discard();
     return;
   }
@@ -597,12 +605,35 @@ void check_reqs() {
 }
 
 void complete_all_asyncio() {
+  /* Wait for every request a worker still has, not only the queued ones: a
+   * worker moves a request from `reqs` to `current_works` as it starts on
+   * it, so an empty `reqs` used to let shutdown carry on (closing databases,
+   * freeing promises, destructing objects) under a request still running,
+   * whose completion was then never delivered. Both containers change under
+   * reqs_lock.
+   *
+   * Bounded, though: a request can block for good (an async_read() of a
+   * FIFO nobody writes, a database that stops answering), and shutdown must
+   * still finish. Past the deadline the stragglers are reported and left
+   * running, which is what happened to every in-flight request before. */
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (true) {
-    std::lock_guard<std::mutex> const lock(reqs_lock);
-
-    if (reqs.empty()) {
+    size_t queued;
+    size_t running;
+    {
+      std::lock_guard<std::mutex> const lock(reqs_lock);
+      queued = reqs.size();
+      running = current_works.size();
+    }
+    if (queued == 0 && running == 0) {
       break;
     }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      debug_message("async: shutting down with %zu queued and %zu running request(s) unfinished.\n",
+                    queued, running);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   check_reqs();
 }
