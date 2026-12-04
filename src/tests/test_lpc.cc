@@ -1785,6 +1785,57 @@ TEST_F(DriverTest, GetCharDeliversTypedAheadKeystroke) {
   RunGuarded([&] { remove_destructed_objects(); });
 }
 
+// A line read in Escape mode goes to the pending get_char() whole; that ends
+// the escape. The callback arming another get_char() then enters plain Char
+// mode (the escape flag used to survive, leaving the connection in both
+// modes at once: a Debug fatal, and a later '!' line switched the client to
+// character mode with nothing pending). The real route into Escape with a
+// line left for the get_char() runs through an OLD_ED session ('!' typed
+// while ed owns the input); the flags are set directly here.
+TEST_F(DriverTest, LineInEscapeModeEndsTheEscape) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "mixed got;\n"
+        "void cb2(string c) { }\n"
+        "void cb(string c) { got = c; get_char(\"cb2\"); }\n"
+        "mixed process_input(string s) { get_char(\"cb\"); return 1; }\n"
+        "string query_got() { return got; }\n",
+        "get_char_escape_line", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  ip->iflags |= HAS_PROCESS_INPUT | CMD_IN_BUF;
+  std::string input = "x\n";
+  ip->text_end = static_cast<int>(input.copy(ip->text, input.size()));
+  RunGuarded([&] { process_user_command(ip); });  // process_input -> get_char
+  ASSERT_TRUE(ip->iflags & SINGLE_CHAR);
+
+  ip->iflags = (ip->iflags & ~SINGLE_CHAR) | WAS_SINGLE_CHAR;  // Escape
+  input = "hello\n";
+  ip->text_start = 0;
+  ip->text_end = static_cast<int>(input.copy(ip->text, input.size()));
+  ip->iflags |= CMD_IN_BUF;
+  RunGuarded([&] { process_user_command(ip); });  // to cb, which re-arms
+  EXPECT_TRUE(ip->iflags & SINGLE_CHAR);
+  EXPECT_FALSE(ip->iflags & WAS_SINGLE_CHAR);
+
+  svalue_t* ret = nullptr;
+  RunGuarded([&] { ret = safe_apply("query_got", body, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(ret, nullptr);
+  ASSERT_EQ(ret->type, T_STRING);
+  EXPECT_STREQ(ret->u.string, "hello");
+
+  RunGuarded([&] { remove_interactive(body, 0); });
+  RunGuarded([&] {
+    destruct_object(body);
+    free_object(&body, "LineInEscapeModeEndsTheEscape");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
 // write_prompt(), run after a command, destructs the user -- returning
 // normally (process_user_command() then sent a GA and rescheduled on the
 // gone connection) or erroring (print_prompt() fell back to the default

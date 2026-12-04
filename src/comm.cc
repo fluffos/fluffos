@@ -1115,6 +1115,12 @@ static int call_function_interactive(interactive_t* i, char* str) {
     i->iflags &= ~SINGLE_CHAR;
     was_single = 1;
   }
+  /* Escape -> Line: the get_char() an escape would return to is consumed
+   * here (a line read in Escape -- possible while an OLD_ED session also
+   * owns the input -- goes to it whole), so there is nothing to resume. A
+   * stale WAS_SINGLE_CHAR used to switch the client to character mode on a
+   * later '!' line with no get_char() pending. */
+  i->iflags &= ~WAS_SINGLE_CHAR;
   if (i->iflags & NOECHO) {
     was_noecho = 1;
     i->iflags &= ~NOECHO;
