@@ -1604,6 +1604,75 @@ std::string NawsThenMore() {
 
 }  // namespace
 
+// Telnet options follow what the client negotiated, and the config.
+namespace {
+constexpr char kDO = static_cast<char>(253);
+constexpr char kDONT = static_cast<char>(254);
+constexpr char kWONT = static_cast<char>(252);
+constexpr char kGMCP = static_cast<char>(201);
+constexpr char kCOMPRESS2 = 86;
+
+// Runs `body` against a fresh telnet user (created after `setup`, so the
+// option table reflects the config at connection time), then tears it down.
+template <typename Setup, typename Body>
+void WithTelnetUser(const char* name, Setup&& setup, Body&& body) {
+  object_t* ob = nullptr;
+  RunGuarded([&] { ob = load_object_from_source("int x;\n", name, 0); });
+  ASSERT_NE(ob, nullptr);
+  setup();
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(ob, &log);
+  body(ip, log);
+  RunGuarded([&] { remove_interactive(ob, 0); });
+  RunGuarded([&] {
+    destruct_object(ob);
+    free_object(&ob, name);
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+}  // namespace
+
+// `enable gmcp : 0` refuses a client's DO GMCP: answered WONT and never
+// enabled. (libtelnet's static option table offered WILL, and a release
+// build then enabled GMCP anyway.)
+TEST_F(DriverTest, TelnetDisabledOptionIsRefused) {
+  auto const saved = CONFIG_INT(__RC_ENABLE_GMCP__);
+  WithTelnetUser(
+      "telnet_gmcp_off", [] { CONFIG_INT(__RC_ENABLE_GMCP__) = 0; },
+      [](interactive_t* ip, TransportLog& log) {
+        log.written.clear();
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kDO, kGMCP}); });
+        EXPECT_FALSE(ip->iflags & USING_GMCP);
+        EXPECT_NE(log.written.find(std::string{kIAC, kWONT, kGMCP}), std::string::npos);
+      });
+  CONFIG_INT(__RC_ENABLE_GMCP__) = saved;
+}
+
+// A client that turns an option off (DONT) turns it off for the driver too.
+TEST_F(DriverTest, TelnetDontTurnsOptionOff) {
+  auto const saved = CONFIG_INT(__RC_ENABLE_GMCP__);
+  WithTelnetUser(
+      "telnet_gmcp_dont", [] { CONFIG_INT(__RC_ENABLE_GMCP__) = 1; },
+      [](interactive_t* ip, TransportLog&) {
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kDO, kGMCP}); });
+        EXPECT_TRUE(ip->iflags & USING_GMCP);
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kDONT, kGMCP}); });
+        EXPECT_FALSE(ip->iflags & USING_GMCP);
+      });
+  CONFIG_INT(__RC_ENABLE_GMCP__) = saved;
+}
+
+// The PEER starting compression (SB COMPRESS2, which any client can send)
+// does not mark the driver's own output as compressed.
+TEST_F(DriverTest, TelnetPeerCompressionIsNotOurs) {
+  WithTelnetUser(
+      "telnet_peer_compress", [] {},
+      [](interactive_t* ip, TransportLog&) {
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kSB, kCOMPRESS2, kIAC, kSE}); });
+        EXPECT_FALSE(ip->iflags & USING_COMPRESS);
+      });
+}
+
 // An apply run for a telnet event (window_size) destructs the user.
 TEST_F(DriverTest, TelnetApplyDestructsUserMidBuffer) {
   ExpectUserDestructedMidway("void window_size(int w, int h) { destruct(this_object()); }\n",
