@@ -132,9 +132,9 @@ void handle_connection(int sock) {
 
 ### SEE ALSO
 
-- [socket_set_option](socket_set_option) - Set socket options
-- [socket_create](socket_create) - Create a socket
-- [socket_status](socket_status) - Get socket status
+- [socket_set_option](/efun/sockets/socket_set_option) - Set socket options
+- [socket_create](/efun/sockets/socket_create) - Create a socket
+- [socket_status](/efun/sockets/socket_status) - Get socket status
 
 ### NOTES
 

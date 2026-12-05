@@ -54,7 +54,7 @@ foreach (int score in scores) {
 
 A string iterates characters (codepoint-oriented; a multi-codepoint
 grapheme cluster can error if you treat it as a single indexed char — see
-[ref](ref)). A buffer iterates bytes as `int` values 0–255.
+[ref](/lpc/constructs/ref)). A buffer iterates bytes as `int` values 0–255.
 
 ```c
 foreach (int b in buf) {
@@ -74,10 +74,10 @@ foreach (int ref n in nums)
 // nums is ({ 2, 4, 6 })
 ```
 
-Details and restrictions: [ref](ref).
+Details and restrictions: [ref](/lpc/constructs/ref).
 
 ## `await` inside `foreach`
 
 An `async` function may `await` inside a `foreach` over a **local**
-aggregate. See [async](async) and the
-[async concept guide](../../concepts/general/async).
+aggregate. See [async](/lpc/constructs/async) and the
+[async concept guide](/concepts/general/async).

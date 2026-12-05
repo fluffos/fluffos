@@ -6,8 +6,8 @@ title: constructs / operators
 
 LPC is C-like. This page lists the extensions you will not find in K&R C.
 Indexing, ranges, and lvalues are covered in depth under
-[substructures](../types/substructures). Nullish coalescing is also on
-[if](if).
+[substructures](/lpc/types/substructures). Nullish coalescing is also on
+[if](/lpc/constructs/if).
 
 ## Arithmetic, logic, bitwise
 
@@ -19,7 +19,7 @@ Indexing, ranges, and lvalues are covered in depth under
 `?:` is the ternary operator.
 
 Compound assignment: `+=` `-=` `*=` `/=` `%=` `&=` `|=` `^=` `<<=` `>>=`
-plus the logical forms `||=` `&&=` `??=` (short-circuit; see [if](if)).
+plus the logical forms `||=` `&&=` `??=` (short-circuit; see [if](/lpc/constructs/if)).
 
 ## Nullish coalescing (`??`)
 
@@ -56,7 +56,7 @@ str[<2..<1]     // last two characters
 ```
 
 Slices are lvalues: `arr[1..2] = ({ 9 });` splices. Full rules:
-[substructures](../types/substructures).
+[substructures](/lpc/types/substructures).
 
 ## Spread (`...`)
 
@@ -70,20 +70,20 @@ mixed *more = ({ 0, args... });
 ```
 
 A parameter list may end with `...` on a `varargs` function; see
-[modifiers](modifiers).
+[modifiers](/lpc/constructs/modifiers).
 
 ## Member access
 
 `obj->fn(args)` calls a function on another object (`call_other`).
 `class_value.member` and `class_value->member` read class fields
-([classes](../types/classes)).
+([classes](/lpc/types/classes)).
 
 `efun::name(...)` calls the driver efun even if a simul_efun wrapped it.
 `parent::name(...)` / `::name(...)` reach inherited implementations.
-See [shadowing](shadowing).
+See [shadowing](/lpc/constructs/shadowing).
 
 ## Function pointers
 
 `(: fn, extra :)` and `(: $1 + $2 :)` build function values.
 `(*fp)(...)` and `evaluate(fp, ...)` call them. See
-[function type](../types/function).
+[function type](/lpc/types/function).

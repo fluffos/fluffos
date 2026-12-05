@@ -10,14 +10,14 @@ FluffOS is the **engine**. A **mudlib** is the game. Pick a lib first, then
 build the driver and point a config at it.
 
 Paste-into-an-assistant version: **[https://www.fluffos.info/llm](https://www.fluffos.info/llm)**.
-After the lib is chosen, drop [Mudlib AGENTS.md](mudlib-agents) into that
+After the lib is chosen, drop [Mudlib AGENTS.md](/mudlib-agents) into that
 tree so the next session keeps ports and the master path.
 
 ## The three layers
 
 | Layer | What it is |
 |---|---|
-| **LPC** | Language for rooms, NPCs, commands — [reference](lpc/). Glossary: [MudOS, LPMUD, LPC](lpmud) |
+| **LPC** | Language for rooms, NPCs, commands — [reference](/lpc/). Glossary: [MudOS, LPMUD, LPC](/lpmud) |
 | **Driver** | Compiler, VM, efuns, Telnet / WebSocket / TLS — this repo’s `src/` |
 | **Mudlib** | The game. You choose it. The driver does not ship one you would play. |
 
@@ -53,7 +53,7 @@ You need a path on disk or a git URL.
 - Then clone [fluffos/mudlibs](https://github.com/fluffos/mudlibs) and `cd libs/<slug>`
 - Or a single snapshot: [泥潭 7](https://github.com/fluffos/nt7), [侠客行 100](https://github.com/fluffos/xkx100), [三国志](https://github.com/fluffos/sanguozhi)
 
-More: [ecosystem](ecosystem).
+More: [ecosystem](/ecosystem).
 
 ## 2. Build the driver
 
@@ -75,7 +75,7 @@ cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo ..
 make -j"$(nproc)" install
 ```
 
-Binary: `build/bin/driver`. Other platforms: [build guide](build).
+Binary: `build/bin/driver`. Other platforms: [build guide](/build).
 Or `docker pull ghcr.io/fluffos/fluffos:master`.
 
 ## 3. Config and boot
@@ -101,13 +101,13 @@ account is lib-specific — read *that* README.
 
 ## 4. Leave a trail
 
-Copy [Mudlib AGENTS.md](mudlib-agents) into the mudlib root and fill the
+Copy [Mudlib AGENTS.md](/mudlib-agents) into the mudlib root and fill the
 TODOs (ports, master path, how to wiz).
 
 ## 5. Where to go next
 
-1. [Dev environment](lpc/dev-environment) — VS Code / Cursor plugin, LPC highlighting, formatter
-2. [LPC](lpc/) · [Applies](/apply/) · [Efuns](/efun/)
-3. [Concepts](/concepts/) — objects, simul_efuns, [hot reload](concepts/general/hot_reload), [async](concepts/general/async)
-4. [Runtime config](driver/config)
-5. [Troubleshooting](bug)
+1. [Dev environment](/lpc/dev-environment) — VS Code / Cursor plugin, LPC highlighting, formatter
+2. [LPC](/lpc/) · [Applies](/apply/) · [Efuns](/efun/)
+3. [Concepts](/concepts/) — objects, simul_efuns, [hot reload](/concepts/general/hot_reload), [async](/concepts/general/async)
+4. [Runtime config](/driver/config)
+5. [Troubleshooting](/bug)

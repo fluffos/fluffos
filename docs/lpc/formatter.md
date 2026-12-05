@@ -9,7 +9,7 @@ FluffOS ships a dependency-free LPC code formatter in
 VS Code extension's *Format Document* and the testsuite's CI format
 check. It needs only Node.js (≥ 18); there is no `npm install`.
 
-It enforces the layout half of the [LPC style guide](style-guide):
+It enforces the layout half of the [LPC style guide](/lpc/style-guide):
 spacing, indentation, brace placement, and wrapping — while treating
 your line-break decisions, blank lines, and comments as meaningful and
 leaving them where you put them.
@@ -46,7 +46,7 @@ repo, which builds it from this engine via a pinned fluffos submodule)
 provides *Format Document* and format-on-save with the same engine,
 configured
 by `lpc.format.printWidth` (default 100) and `lpc.format.indentSize`
-(default 2). Install steps: [development environment](dev-environment).
+(default 2). Install steps: [development environment](/lpc/dev-environment).
 
 ## Options
 
@@ -59,7 +59,7 @@ by `lpc.format.printWidth` (default 100) and `lpc.format.indentSize`
 
 * Indentation (brace depth, `case` labels, wrapped continuations) and
   trailing whitespace.
-* Token spacing per the [style guide's spacing table](style-guide#spaces):
+* Token spacing per the [style guide's spacing table](/lpc/style-guide#spaces):
   control-flow vs call parens, operators, casts, unary tightness,
   literal padding — `({ 1, 2 })`, `([ "a": 1 ])`, `(: f :)` — index
   and mapping colons, label colons, and the rest.

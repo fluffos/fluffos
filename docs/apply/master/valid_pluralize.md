@@ -14,8 +14,8 @@ title: master / valid_pluralize
 ### DESCRIPTION
 
 The driver calls this apply on the master object every time
-[update_pluralize()](../../efun/contrib/update_pluralize) is called, before it
-changes the exception table that [pluralize()](../../efun/contrib/pluralize)
+[update_pluralize()](/efun/contrib/update_pluralize) is called, before it
+changes the exception table that [pluralize()](/efun/contrib/pluralize)
 uses.
 
 - `caller` - the object that called update_pluralize().

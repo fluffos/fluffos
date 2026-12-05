@@ -196,10 +196,10 @@ void client_read(int sock, string data) {
 
 ### SEE ALSO
 
-- [socket_get_option](socket_get_option) - Get socket options
-- [socket_create](socket_create) - Create a socket
-- [socket_connect](socket_connect) - Connect a socket
-- [socket_accept](socket_accept) - Accept connections
+- [socket_get_option](/efun/sockets/socket_get_option) - Get socket options
+- [socket_create](/efun/sockets/socket_create) - Create a socket
+- [socket_connect](/efun/sockets/socket_connect) - Connect a socket
+- [socket_accept](/efun/sockets/socket_accept) - Accept connections
 
 ### NOTES
 

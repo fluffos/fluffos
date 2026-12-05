@@ -25,4 +25,4 @@ do {
 ```
 
 Use `while` when the body should not run on a false first test. Use
-[foreach](foreach) when you are walking an aggregate.
+[foreach](/lpc/constructs/foreach) when you are walking an aggregate.

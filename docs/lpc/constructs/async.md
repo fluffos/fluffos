@@ -5,7 +5,7 @@ title: constructs / async, await, acatch
 
 `async` is a function modifier. `await` and `acatch` are expressions usable
 only inside an `async` function body. Together they let a function wait for a
-[`promise`](../types/promise) without blocking the driver.
+[`promise`](/lpc/types/promise) without blocking the driver.
 
 ```c
 async int transfer(string from, string to, int amount) {
@@ -114,6 +114,6 @@ async void run() {
 
 ## See also
 
-* [the `promise` type](../types/promise)
-* [The async/await execution model](../../concepts/general/async) — delivery,
+* [the `promise` type](/lpc/types/promise)
+* [The async/await execution model](/concepts/general/async) — delivery,
   scheduling, hot reload and resource limits

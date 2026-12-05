@@ -5,7 +5,7 @@ title: constructs / catch
 # catch and throw
 
 `catch` is a **compiler keyword**, not an efun, even though a man page
-also lives under [efun/calls/catch](../../efun/calls/catch). It evaluates
+also lives under [efun/calls/catch](/efun/calls/catch). It evaluates
 a body and returns `0` on success or the error value on failure.
 
 Two forms share the grammar of `time_expression`:
@@ -41,8 +41,8 @@ mixed err = catch {
 around every line.
 
 `await` is illegal inside `catch(...)`. In an `async` function use
-`acatch` instead; see [async](async).
+`acatch` instead; see [async](/lpc/constructs/async).
 
-Related efuns: [error](../../efun/system/error),
-[throw](../../efun/calls/throw). Master apply:
-[error_handler](../../apply/master/error_handler).
+Related efuns: [error](/efun/system/error),
+[throw](/efun/calls/throw). Master apply:
+[error_handler](/apply/master/error_handler).

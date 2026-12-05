@@ -240,7 +240,7 @@ The flip side is that a plain `await` is **not** a way to hand the event
 loop a turn: the resume is re-queued into the same drain turn, so the loop
 does not run in between. When that is what you want — a long computation
 that should let players be served around it — use
-[`async_yield()`](../../efun/promises/async_yield), whose promise settles
+[`async_yield()`](/efun/promises/async_yield), whose promise settles
 from the event loop's own post-poll queue:
 
 ```c

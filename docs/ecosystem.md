@@ -24,7 +24,6 @@ Companion sites (not git repos):
 - Docs: [https://www.fluffos.info](https://www.fluffos.info)
 - Mudlib Museum (play in browser): [https://mudlibs.fluffos.info](https://mudlibs.fluffos.info)
 - Forum: [https://forum.fluffos.info](https://forum.fluffos.info)
-- Intermud listing: [https://imud.fluffos.info](https://imud.fluffos.info) ([source](https://github.com/fluffos/imud))
 - Container image: `ghcr.io/fluffos/fluffos:master`
 - Discord: `#fluffos` on the [LPC Discord](https://discord.gg/E5ycwE8NCc)
 - QQ: 451819151
@@ -36,10 +35,10 @@ Companion sites (not git repos):
 | **[fluffos/fluffos-vscode](https://github.com/fluffos/fluffos-vscode)** | VS Code (and compatible) extension. It pins a fluffos commit and packages the grammar / highlighter / formatter from `tools/lpc-syntax/` in the driver repo. Language-engine changes go in **fluffos/fluffos**; extension UI and packaging go here. |
 
 Setup (VS Code / Cursor `.vsix`, docs-site highlighter, formatter):
-[LPC development environment](lpc/dev-environment).
+[LPC development environment](/lpc/dev-environment).
 
 The in-tree formatter (Node ≥ 18, no `npm install`) is
-[documented with the language](lpc/formatter). There is no separate
+[documented with the language](/lpc/formatter). There is no separate
 formatter product you need to install to format `testsuite/` LPC.
 
 ## Mudlibs (game frameworks)
@@ -62,7 +61,7 @@ tree. Check each repo's README for which FluffOS version it last targeted
 | **[fluffos/lpc-test](https://github.com/fluffos/lpc-test)** | Extra LPC test lib for the driver, not a playable game. |
 
 **Do not start with `testsuite/`.** That tree is the driver’s LPC test
-harness. Pick a real lib: [onboarding](start) / [LLM contract](llm).
+harness. Pick a real lib: [onboarding](/start) / [LLM contract](/llm).
 
 **Mudlib Museum (play in the browser):** [https://mudlibs.fluffos.info/](https://mudlibs.fluffos.info/)
 — 285+ English and Chinese classic mudlibs in [fluffos/mudlibs](https://github.com/fluffos/mudlibs).
@@ -72,7 +71,7 @@ Ask for a **slug** (`libs/<slug>`), not the collection root.
 [limalib/lima](https://github.com/limalib/lima) (play [lima.lostsouls.org](https://lima.lostsouls.org)),
 [Discworld](https://dwwiki.mooo.com/).
 
-After you pick a tree, copy the [mudlib AGENTS.md template](mudlib-agents).
+After you pick a tree, copy the [mudlib AGENTS.md template](/mudlib-agents).
 
 ## Libraries and conversion tools
 
@@ -81,7 +80,7 @@ After you pick a tree, copy the [mudlib AGENTS.md template](mudlib-agents).
 | **[fluffos/gbk2utf8](https://github.com/fluffos/gbk2utf8)** | GB2312 / GBK / GB18030 ↔ UTF-8. Typical first step when importing a legacy Chinese mudlib. |
 | **[fluffos/libtelnet](https://github.com/fluffos/libtelnet)** | RFC-oriented Telnet C library. A copy is vendored in `src/thirdparty/` of the driver. |
 | **[fluffos/widecharwidth](https://github.com/fluffos/widecharwidth)** | Public-domain `wcwidth` implementation. Also vendored in the driver. |
-| **[fluffos/imud](https://github.com/fluffos/imud)** | Code behind imud.fluffos.info. |
+| **[fluffos/imud](https://github.com/fluffos/imud)** | Intermud server listing tool. |
 
 ## How the pieces fit
 
@@ -105,4 +104,4 @@ matches that mudlib path. Do not reuse `testsuite/etc/config.test` as-is.
 - Image: `ghcr.io/fluffos/fluffos:master` (also version tags as published)
 
 v2017 is unsupported. Historical notes live in the repo `Copyright` file
-and [the license page](license).
+and [the license page](/license).

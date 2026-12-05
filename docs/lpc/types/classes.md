@@ -59,4 +59,4 @@ same.
 
 `new(class Person, name: "Ada", level: 15)` is the usual constructor.
 `new("/obj/sword")` is unrelated: that form clones an **object**. See
-[objects](../../concepts/general/objects).
+[objects](/concepts/general/objects).

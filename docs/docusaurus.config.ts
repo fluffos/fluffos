@@ -20,7 +20,6 @@ const jsonLd = {
       sameAs: [
         'https://github.com/fluffos',
         'https://github.com/fluffos/fluffos',
-        'https://forum.fluffos.info',
         'https://mudlibs.fluffos.info',
       ],
     },
@@ -52,8 +51,8 @@ const jsonLd = {
       programmingLanguage: ['LPC', 'C++'],
       url: siteUrl,
       downloadUrl: 'https://github.com/fluffos/fluffos',
-      softwareHelp: `${siteUrl}/lpmud`,
-      license: `${siteUrl}/license`,
+      softwareHelp: `${siteUrl}/lpmud/`,
+      license: `${siteUrl}/license/`,
       isAccessibleForFree: true,
       offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
       description:
@@ -61,8 +60,8 @@ const jsonLd = {
     },
     {
       '@type': 'FAQPage',
-      '@id': `${siteUrl}/lpmud#faq`,
-      url: `${siteUrl}/lpmud`,
+      '@id': `${siteUrl}/lpmud/#faq`,
+      url: `${siteUrl}/lpmud/`,
       mainEntity: [
         {
           '@type': 'Question',
@@ -107,6 +106,7 @@ const config: Config = {
   favicon: 'img/favicon.svg',
   url: siteUrl,
   baseUrl: '/',
+  trailingSlash: true,
   organizationName: 'fluffos',
   projectName: 'fluffos',
   onBrokenLinks: 'throw',
@@ -115,6 +115,15 @@ const config: Config = {
       tagName: 'script',
       attributes: { type: 'application/ld+json' },
       innerHTML: JSON.stringify(jsonLd),
+    },
+    {
+      tagName: 'link',
+      attributes: {
+        rel: 'alternate',
+        type: 'text/plain',
+        title: 'llms.txt',
+        href: `${siteUrl}/llms.txt`,
+      },
     },
   ],
 
@@ -177,7 +186,10 @@ const config: Config = {
           filename: 'sitemap.xml',
           createSitemapItems: async (params) => {
             const { defaultCreateSitemapItems, ...rest } = params;
-            const items = await defaultCreateSitemapItems(rest);
+            const items = (await defaultCreateSitemapItems(rest)).filter((item) => {
+              const u = item.url.replace(/\/$/, '') || siteUrl;
+              return u !== `${siteUrl}/search` && u !== `${siteUrl}/zh-CN/search`;
+            });
             const bump = (path: string, priority: number) => {
               for (const item of items) {
                 const u = item.url.replace(/\/$/, '') || siteUrl;
@@ -235,9 +247,10 @@ const config: Config = {
           const localePrefix = existingPath.startsWith('/zh-CN/')
             ? '/zh-CN'
             : '';
-          const unprefixed = localePrefix
+          const rawUnprefixed = localePrefix
             ? existingPath.slice(localePrefix.length)
             : existingPath;
+          const unprefixed = rawUnprefixed.replace(/\/$/, '') || '/';
           const extra = aliases[unprefixed];
           return extra ? extra.map((from) => localePrefix + from) : undefined;
         },

@@ -4,7 +4,7 @@ title: stdlib / ffi_util
 # FFI utilities (/std/ffi_util)
 
 A pure-LPC helper library for code that calls native functions through
-[package_ffi](../driver/ffi). It packages the recurring idioms at the C
+[package_ffi](/driver/ffi). It packages the recurring idioms at the C
 boundary — NUL-terminated strings, returned `char*` pointers,
 out-parameters, argv arrays, struct fields — so binding code doesn't
 re-derive them. It lives in `testsuite/std/ffi_util.lpc` and is portable
@@ -15,9 +15,9 @@ inherit "/std/ffi_util";
 ```
 
 :::warning[Inherit it into the privileged object — don't simul-efun it]
-`c_string()`/`c_string_enc()` call [ffi_peek](../efun/ffi/ffi_peek),
+`c_string()`/`c_string_enc()` call [ffi_peek](/efun/ffi/ffi_peek),
 which the master gates via
-[valid_ffi](../apply/master/valid_ffi)`("peek", addr, caller)` — and the
+[valid_ffi](/apply/master/valid_ffi)`("peek", addr, caller)` — and the
 caller the master sees is the object this library is inherited into.
 Exposed as a simul-efun, every peek in the mud would run with the
 simul_efun object as its security principal. Inherit the library
@@ -34,7 +34,7 @@ buffer cstr_enc(string s, string encoding);
 `cstr()` returns the string's raw UTF-8 bytes plus a NUL terminator —
 exactly what a `const char*` parameter (an `FFI_POINTER` argument)
 wants. `cstr_enc()` converts through
-[string_encode](../efun/strings/string_encode) first, for C functions
+[string_encode](/efun/strings/string_encode) first, for C functions
 that expect Latin-1 or another byte-oriented encoding. (The terminator
 is a single NUL byte; wide encodings like UTF-16 need a wider
 terminator — build those by hand.)
@@ -107,9 +107,9 @@ void  c_field_set(buffer data, mixed *layout, int idx, int type_code, mixed valu
 ```
 
 Read/write field `idx` of a C struct held in `data`, using a layout
-from [ffi_struct_layout](../efun/ffi/ffi_struct_layout) (the offset is
+from [ffi_struct_layout](/efun/ffi/ffi_struct_layout) (the offset is
 `layout[1][idx]`). With the symbolic indexes the
-[tools/ffi generator](../driver/ffi#8-toolsffi--the-bindings-generator)
+[tools/ffi generator](/driver/ffi#8-toolsffi--the-bindings-generator)
 emits, field access reads by name:
 
 ```c
@@ -119,6 +119,6 @@ int year = 1900 + c_field(tm, lay, STRUCT_TM_tm_year, FFI_INT);
 
 ## See also
 
-- [The FFI package reference](../driver/ffi) — worked libc examples
-- [valid_ffi](../apply/master/valid_ffi) — the security gate
+- [The FFI package reference](/driver/ffi) — worked libc examples
+- [valid_ffi](/apply/master/valid_ffi) — the security gate
 - Tests: `testsuite/single/tests/std/ffi_util.lpc`

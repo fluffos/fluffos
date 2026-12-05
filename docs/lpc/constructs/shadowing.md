@@ -386,7 +386,7 @@ scarier.
 
 ## See also
 
-* [inherit](inherit) — how inheritance brings names into your object
-* [function types](../types/function) — function pointers and `(: :)` syntax
-* [simul_efun](../../concepts/general/simul_efun) — mudlib-wide function overrides
-* [pragma](../preprocessor/pragma) — including `#pragma warnings`
+* [inherit](/lpc/constructs/inherit) — how inheritance brings names into your object
+* [function types](/lpc/types/function) — function pointers and `(: :)` syntax
+* [simul_efun](/concepts/general/simul_efun) — mudlib-wide function overrides
+* [pragma](/lpc/preprocessor/pragma) — including `#pragma warnings`
