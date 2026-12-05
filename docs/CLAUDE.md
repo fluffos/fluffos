@@ -200,7 +200,7 @@ Brief description.
     ```
 
 ## See Also
-    - [related_tool](related.md)
+    - [related_tool](/cli/related_tool)
 ```
 
 ### 4. Driver Documentation (`/docs/driver/`)
@@ -382,7 +382,7 @@ title: category / name
 **Cross-References:**
 - Apply references: `apply_name(4)`
 - Efun references: `efun_name(3)`
-- Format as: `[name](../path/name.md)` or just `name(3)`
+- Format as: `[name](/efun/category/name)` (root-relative, extension-less; see Markdown Compatibility below) or just `name(3)`
 
 **Code Examples:**
 - Always provide practical examples
@@ -435,7 +435,7 @@ title: category / name
 **Fix:**
 - Use `grep -r "old_name" docs/` to find references
 - Update or remove obsolete references
-- Verify links: `[name](path.md)` format
+- Use root-relative, extension-less links (`[name](/apply/master/name)`); `npm run build` fails on any broken one (`onBrokenLinks: 'throw'`)
 
 ## Testing Documentation Changes
 
@@ -449,7 +449,7 @@ npm run dev
 
 **Check for Broken Links:**
 ```bash
-# Find all markdown links
+# Find leftover .md-file links (should be root-relative and extension-less)
 grep -r "\[.*\](.*\.md)" docs/ --include="*.md"
 
 # Verify referenced files exist
