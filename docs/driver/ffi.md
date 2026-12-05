@@ -106,7 +106,7 @@ every existing efun untouched:
 
 - **library handle**, **function handle** → `int` (index into a
   driver-side handle table, exactly like `db_connect`'s int handle).
-- **native pointer / allocation** → [`buffer`](../lpc/types/buffer). A
+- **native pointer / allocation** → [`buffer`](/lpc/types/buffer). A
   `buffer` is already a ref-counted byte blob with a size; an FFI
   allocation is a `buffer` whose bytes *are* the native memory. Reading
   an out-param is then just indexing the buffer.
@@ -120,7 +120,7 @@ every existing efun untouched:
 
 ### The buffer type does the heavy lifting
 
-The [`buffer`](../lpc/types/buffer) language features are exactly the
+The [`buffer`](/lpc/types/buffer) language features are exactly the
 toolkit an FFI needs, and the API leans on all of them:
 
 - **Byte lvalues** — `buf[i]` reads a byte as an int 0..255, and `=`,
@@ -136,7 +136,7 @@ toolkit an FFI needs, and the API leans on all of them:
   in declarations, assignments, `+` and `+=` (`buffer b = "abc"`,
   `b += ({ 0 })`). This is what makes the explicit
   string-to-C-string idiom below a two-liner. The explicit spelling is
-  the [to_buffer](../efun/buffers/to_buffer) efun.
+  the [to_buffer](/efun/buffers/to_buffer) efun.
 - **Concatenation** — `buf1 + buf2` / `buf += part` assemble larger
   native payloads from pieces.
 - **foreach** — buffers iterate like arrays (each byte an int 0..255),
@@ -364,7 +364,7 @@ buffer cstr(string s) {
 
 (`cstr()` and the rest of the boundary boilerplate — reading returned
 `char*`s, out-parameter blocks, argv arrays, struct-field access — ship
-as the pure-LPC library [`/std/ffi_util`](../stdlib/ffi_util) in the
+as the pure-LPC library [`/std/ffi_util`](/stdlib/ffi_util) in the
 testsuite mudlib, portable to any mudlib.)
 
 ### Scalars: `sqrt`, `pow`, `abs`

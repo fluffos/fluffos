@@ -9,7 +9,7 @@ description: 先选一份 mudlib，再编译 FluffOS，启动这份 lib 并连�
 FluffOS 是**引擎**。**Mudlib** 才是游戏。先选 lib，再编译驱动、指向它。
 
 给助手：[https://www.fluffos.info/llm](https://www.fluffos.info/llm)。
-选定后把 [Mudlib AGENTS.md](mudlib-agents) 放进该树。
+选定后把 [Mudlib AGENTS.md](/mudlib-agents) 放进该树。
 
 ```mermaid
 flowchart LR
@@ -19,7 +19,7 @@ flowchart LR
 ```
 
 驱动仓库里的 `testsuite/` 是 LPC **测试套件**，不是给你玩的新手村。
-术语：[MudOS、LPMUD、LPC](lpmud)。
+术语：[MudOS、LPMUD、LPC](/lpmud)。
 
 ## 1. 选一份 mudlib
 
@@ -38,7 +38,7 @@ flowchart LR
 - 再克隆 [fluffos/mudlibs](https://github.com/fluffos/mudlibs)，`cd libs/<slug>`
 - 或单库：[泥潭 7](https://github.com/fluffos/nt7)、[侠客行 100](https://github.com/fluffos/xkx100)、[三国志](https://github.com/fluffos/sanguozhi)
 
-更多：[生态](ecosystem)。
+更多：[生态](/ecosystem)。
 
 ## 2. 编译驱动
 
@@ -59,7 +59,7 @@ cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo ..
 make -j"$(nproc)" install
 ```
 
-二进制：`build/bin/driver`。其他平台见 [构建指南](build)。
+二进制：`build/bin/driver`。其他平台见 [构建指南](/build)。
 也可 `docker pull ghcr.io/fluffos/fluffos:master`。
 
 ## 3. 配置并启动
@@ -82,10 +82,10 @@ cd /path/to/mudlib
 
 ## 4. 留下 AGENTS.md
 
-把 [模板](mudlib-agents) 拷进 mudlib 根目录并填好 TODO。
+把 [模板](/mudlib-agents) 拷进 mudlib 根目录并填好 TODO。
 
 ## 5. 接下来
 
-1. [开发环境](lpc/dev-environment) — VS Code / Cursor 插件、LPC 高亮、格式化
-2. [LPC](lpc/) · [Apply](apply/) · [Efun](efun/)
-3. [排障](bug)
+1. [开发环境](/lpc/dev-environment) — VS Code / Cursor 插件、LPC 高亮、格式化
+2. [LPC](/lpc/) · [Apply](/apply/) · [Efun](/efun/)
+3. [排障](/bug)

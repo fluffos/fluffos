@@ -535,7 +535,7 @@ Sidebar entries use Docusaurus doc IDs (relative file path without extension), n
 
 `.md` files use standard CommonMark (not MDX). However, bare `{...}` in prose text is still parsed as a JSX expression and will fail the SSG build. Escape it as `\{...\}` when it appears outside a fenced code block.
 
-Prefer **extension-less relative links** (`[clone_object](../objects/clone_object)`) over `.md`-file links: a `.md` link on an English page breaks the `zh-CN` locale build whenever the target page has a Chinese translation.
+Prefer **extension-less root-relative links** (`[clone_object](/efun/objects/clone_object)`) over unanchored relative links or `.md`-file links: the site builds with `trailingSlash: true` (matching GitHub Pages directory paths) where unanchored relative links resolve one directory deeper, and `.md` links on an English page break the `zh-CN` locale build whenever the target page has a Chinese translation. Docusaurus automatically prefixes `/...` doc links with `/zh-CN/` in the `zh-CN` build.
 
 ### Chinese Docs (i18n)
 

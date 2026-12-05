@@ -6,13 +6,13 @@ title: Troubleshooting
 
 This page covers build and boot failures, then how to file a useful crash
 report. To get a mud running, pick a mudlib first:
-[From zero to a running mud](start) or the [LLM contract](llm).
+[From zero to a running mud](/start) or the [LLM contract](/llm).
 
 ## Build failures
 
 **CMake cannot find ICU, OpenSSL, PCRE, jemalloc, MySQL, SQLite, or PostgreSQL.**
 Install the matching `-dev` / Homebrew / MSYS2 packages from the
-[build guide](build). Re-run CMake from a clean `build/` after installing.
+[build guide](/build). Re-run CMake from a clean `build/` after installing.
 
 **CMake is too old.** FluffOS needs CMake 3.22+. Ubuntu 22.04+ is fine.
 
@@ -124,6 +124,6 @@ thousand-line sanitizer report — include the first `ERROR` block and the
 
 ## Related
 
-- [Build from Source](build)
-- [CLI `driver`](cli/driver)
-- [Runtime configuration](driver/config)
+- [Build from Source](/build)
+- [CLI `driver`](/cli/driver)
+- [Runtime configuration](/driver/config)

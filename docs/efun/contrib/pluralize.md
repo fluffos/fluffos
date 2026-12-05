@@ -22,7 +22,7 @@ title: contrib / pluralize.pre
 Only the last word before any " of " is pluralized. It is checked against a
 table of exceptions (child -> children, sheep -> sheep, ...) before the
 general suffix rules apply. The mudlib can add to or override that table with
-[update_pluralize()](update_pluralize).
+[update_pluralize()](/efun/contrib/update_pluralize).
 
 A last word of one letter is treated as a letter or a label and takes 's,
 whatever its case: "rune f" -> "rune f's", "vitamin C" -> "vitamin C's".

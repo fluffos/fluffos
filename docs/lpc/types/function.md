@@ -153,7 +153,7 @@ int b = f2(3, 4);              // works
 ## Comparing Function Pointers
 
 Function values compare by identity: `==`, `!=`, array subtraction and
-intersection, [`member_array()`](../../efun/arrays/member_array), and mapping
+intersection, [`member_array()`](/efun/arrays/member_array), and mapping
 keys all ask whether two values are the *same* function pointer, not whether
 they would call the same code.
 
@@ -188,10 +188,10 @@ runs. Store it if you need to compare it later:
 
 The object that makes a pointer is part of its value. The same function named
 in two different objects gives two different pointers, and so does
-[`bind()`](../../efun/functions/bind), which copies a pointer to a new owner.
+[`bind()`](/efun/functions/bind), which copies a pointer to a new owner.
 
 A named function also keeps its identity across
-[`recompile_object()`](../../efun/objects/recompile_object). A pointer to a
+[`recompile_object()`](/efun/objects/recompile_object). A pointer to a
 local function is re-resolved by name against the new program, just as the
 object's variables are carried over, so it runs the new code and is still equal
 to a fresh reference. That includes a pointer held in a variable that the

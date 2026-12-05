@@ -13,8 +13,8 @@ description: 把这个 URL 交给助手。先问用户用哪份 mudlib，再编�
 不要把驱动仓库里的 `testsuite/` 当成「第一份 MUD」——那是给改引擎的人用的 LPC 测试套件。
 
 完整原文以 [英文 /llm](https://www.fluffos.info/llm) 为准。
-站点地图：[llms.txt](/llms.txt)。人类版：[入门](start)。
-Mudlib 助手文件：[Mudlib AGENTS.md](mudlib-agents)。生态：[ecosystem](ecosystem)。
+站点地图：[llms.txt](/llms.txt)。人类版：[入门](/start)。
+Mudlib 助手文件：[Mudlib AGENTS.md](/mudlib-agents)。生态：[ecosystem](/ecosystem)。
 
 ## 必须先问：用哪份 lib
 
@@ -70,14 +70,14 @@ flowchart TD
 2. 有驱动二进制（`build/bin/driver`、增量树的 `build/src/driver`，或 lib 自带的 `./build.sh` / Lima 的 `cd adm/dist && ./rebuild`）
 3. 跑的是**这份 lib 的配置**，不是 `testsuite/etc/config.test`
 4. 客户端在文档写明的端口上看到登录/欢迎
-5. mudlib 根目录有按 [模板](mudlib-agents) 填好的 `AGENTS.md`（合集里若已有长篇 AGENTS.md，只补端口和启动行，不要覆盖）
+5. mudlib 根目录有按 [模板](/mudlib-agents) 填好的 `AGENTS.md`（合集里若已有长篇 AGENTS.md，只补端口和启动行，不要覆盖）
 
 ## 选定之后
 
 1. 需要的话按英文页编译驱动（Ubuntu 依赖与 `cmake && make install`）。
 2. 克隆用户选的树（Dead Souls / Lima 用 `--recurse-submodules`）。
 3. 优先用 lib 自带配置；否则在**驱动仓库根**运行 `./build/bin/driver --generate-config > /path/to/mudlib/config.cfg`，改 `name`、绝对 `mudlib directory`、`master file`、`include directories`、`external_port_1`（不要再加 `port number`）。
-4. 写入 [Mudlib AGENTS.md](mudlib-agents)。
+4. 写入 [Mudlib AGENTS.md](/mudlib-agents)。
 5. 在 mudlib 目录启动：`/path/to/fluffos/build/bin/driver CONFIG_FILE`。
 
 硬性规则、失败表、何时才用 `testsuite/`：见英文 [/llm](https://www.fluffos.info/llm)。

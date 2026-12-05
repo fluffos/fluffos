@@ -15,7 +15,7 @@ title: contrib / update_pluralize
 
 ### DESCRIPTION
 
-[pluralize()](pluralize) checks the last word of its argument against a table
+[pluralize()](/efun/contrib/pluralize) checks the last word of its argument against a table
 of exceptions before it falls back to its suffix rules ("-y" -> "-ies", "-us"
 -> "-i", and so on). The table always holds the driver's built-in exceptions
 (child -> children, goose -> geese, sheep -> sheep, ...). update_pluralize()
@@ -56,7 +56,7 @@ pluralize("a large octopus of doom");  // "large octopodes of doom"
 ```
 
 Every call is first passed to the master apply
-[valid_pluralize()](../../apply/master/valid_pluralize). If it denies the
+[valid_pluralize()](/apply/master/valid_pluralize). If it denies the
 call, or the master does not define it, update_pluralize() raises an error
 and the table is unchanged. A mapping argument is read after
 valid_pluralize() returns, so changes the master makes to it are what get
