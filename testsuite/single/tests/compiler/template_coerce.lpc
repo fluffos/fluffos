@@ -1,0 +1,541 @@
+// Template literal interpolation of values that are not a string, an int or
+// a float. Those take the "LPC literal representation" path, which is the
+// text sprintf("%O") produces (docs/lpc/types/strings.md, "Type Coercion").
+//
+// Every check compares against sprintf("%O") of the same value, and the
+// file as a whole is a memory-safety regression: the coercion used to free
+// its scratch buffer through a pointer into the middle of the allocation,
+// which corrupted the heap on every non-scalar interpolation.
+
+#define NAMED "/clone/template_coerce_named"
+
+class point {
+  int x;
+  int y;
+  string label;
+}
+
+int counter;
+
+// A coercion in a global initializer, which runs from __INIT.
+string from_init = `init ${({ 1, 2 })} ${([ "k": "v" ])}`;
+
+// A coercion in a default-argument expression.
+string with_default(string s: (: `default ${({ 3 })}` :)) {
+  return s;
+}
+
+string local_fn(string s) {
+  return s;
+}
+
+// What a template literal is documented to produce for a value.
+string expected(mixed v) {
+  if (stringp(v)) {
+    return v;
+  }
+  if (intp(v)) {
+    return sprintf("%d", v);
+  }
+  if (floatp(v)) {
+    return sprintf("%g", v);
+  }
+  return sprintf("%O", v);
+}
+
+// One value: alone, with text on either side, and twice in one literal.
+void check(mixed v) {
+  string o = sprintf("%O", v);
+
+  ASSERT_EQ(o, `${v}`);
+  ASSERT_EQ("<" + o, `<${v}`);
+  ASSERT_EQ(o + ">", `${v}>`);
+  ASSERT_EQ("<" + o + ">", `<${v}>`);
+  ASSERT_EQ(o + " " + o, `${v} ${v}`);
+  ASSERT_EQ(o + o, `${v}${v}`);
+}
+
+// Two values in one literal, in both orders, and in two literals joined.
+void check_pair(mixed a, mixed b) {
+  string oa = expected(a);
+  string ob = expected(b);
+
+  ASSERT_EQ(oa + " " + ob, `${a} ${b}`);
+  ASSERT_EQ(ob + " " + oa, `${b} ${a}`);
+  ASSERT_EQ(oa + ob + oa, `${a}${b}${a}`);
+  ASSERT_EQ(oa + ob, `${a}` + `${b}`);
+}
+
+mixed *sample_values() {
+  class point p = new(class point);
+  object named = new(NAMED);
+  mapping big = ([]);
+  int i;
+
+  p->x = 3;
+  p->y = -4;
+  p->label = "origin";
+
+  for (i = 0; i < 40; i++) {
+    big[i] = ({ i, "v" + i });
+  }
+
+  return ({
+    this_object(),
+    named,
+    ({}),
+    ({ 1 }),
+    ({ 1, "a", 2.5, ({ "nested", ({ "deeper" }) }) }),
+    allocate(300, (: $1 :)),
+    ([]),
+    ([ "k": 1 ]),
+    ([ "outer": ([ "inner": ({ 1, 2 }) ]) ]),
+    big,
+    p,
+    new(class point),
+    allocate_buffer(0),
+    allocate_buffer(3),
+    allocate_buffer(200),
+    (: local_fn :),
+    (: sprintf :),
+    (: $1 + counter :),
+    (: local_fn, "bound" :),
+    function(int n) { return n * 2; },
+  });
+}
+
+void test_each_type() {
+  mixed *values = sample_values();
+
+  foreach (mixed v in values) {
+    check(v);
+  }
+}
+
+void test_pairs() {
+  mixed *values = sample_values();
+  mixed *scalars = ({ "s", "", 5, -1, 0, 2.5 });
+
+  foreach (mixed a in values) {
+    foreach (mixed b in values) {
+      check_pair(a, b);
+    }
+    foreach (mixed s in scalars) {
+      check_pair(a, s);
+    }
+  }
+}
+
+// The cases from the original report, spelled as they were found.
+void test_reported_shapes() {
+  object ob = this_object();
+  object other = new(NAMED);
+  mapping m = ([ "key": "value" ]);
+  string oo = sprintf("%O", ob);
+  string result;
+  int i;
+
+  for (i = 0; i < 3; i++) {
+    ASSERT_EQ(oo, `${this_object()}`);
+    ASSERT_EQ(oo + " " + oo, `${this_object()} ${this_object()}`);
+    ASSERT_EQ(oo + " " + sprintf("%O", other), `${this_object()} ${other}`);
+    ASSERT_EQ(oo + " s", `${this_object()} ${"s"}`);
+    ASSERT_EQ(oo + " 5", `${this_object()} ${5}`);
+    ASSERT_EQ("s " + oo, `${"s"} ${this_object()}`);
+    ASSERT_EQ(oo + oo, `${this_object()}` + `${this_object()}`);
+    ASSERT_EQ(oo + " " + sprintf("%O", ({ 1 })), `${this_object()} ${({ 1 })}`);
+  }
+
+  result = `${({ 1, "a" })} ${m} ${this_object()} ${0} ${m["absent"]}`;
+  ASSERT_EQ(
+    sprintf("%O %O %O 0 0", ({ 1, "a" }), m, ob),
+    result
+  );
+
+  // The report's driver died inside an unrelated sort_array() a few
+  // statements after the interpolation.
+  ASSERT_EQ(({ 1, 2, 3, 4, 5 }), sort_array(({ 5, 3, 1, 4, 2 }), 1));
+}
+
+// The interpolated value itself must come through untouched.
+void test_value_survives() {
+  mixed *arr = ({ 1, ({ 2, 3 }), "x" });
+  mapping m = ([ "a": ({ 1 }), "b": 2 ]);
+  object ob = new(NAMED);
+  buffer buf = allocate_buffer(4);
+  class point p = new(class point);
+  string s;
+
+  buf[0] = 0x41;
+  buf[3] = 0xff;
+  p->x = 7;
+  p->label = "kept";
+
+  s = `${arr}${m}${ob}${buf}${p}`;
+  ASSERT(sizeof(s) > 0);
+
+  ASSERT_EQ(({ 1, ({ 2, 3 }), "x" }), arr);
+  ASSERT_EQ(([ "a": ({ 1 }), "b": 2 ]), m);
+  ASSERT(objectp(ob));
+  ASSERT_EQ("named", ob->name());
+  ASSERT_EQ(4, sizeof(buf));
+  ASSERT_EQ(0x41, buf[0]);
+  ASSERT_EQ(0xff, buf[3]);
+  ASSERT_EQ(7, p->x);
+  ASSERT_EQ("kept", p->label);
+}
+
+// Results of very different sizes, so the scratch buffer and the result
+// land in every allocator size class.
+void test_sizes() {
+  int n;
+
+  for (n = 0; n <= 2048; n = n ? n * 2 : 1) {
+    mixed *arr = allocate(n, (: $1 :));
+    string *strs = allocate(n, (: "element number " + $1 :));
+    buffer buf = allocate_buffer(n);
+
+    ASSERT_EQ(sprintf("%O", arr), `${arr}`);
+    ASSERT_EQ(sprintf("%O", strs), `${strs}`);
+    ASSERT_EQ(sprintf("%O", buf), `${buf}`);
+    ASSERT_EQ(sprintf("[%O|%O]", strs, arr), `[${strs}|${arr}]`);
+  }
+}
+
+// Many coercions in a row, keeping every result alive, then checking them
+// all: a result overwritten by a later coercion would show up here.
+void test_churn() {
+  object ob = this_object();
+  string oo = sprintf("%O", ob);
+  string oa = sprintf("%O", ({ 1, 2, 3 }));
+  string *kept = allocate(500);
+  int i;
+
+  for (i = 0; i < 500; i++) {
+    kept[i] = `${i}:${ob}:${({ 1, 2, 3 })}`;
+  }
+  for (i = 0; i < 500; i++) {
+    ASSERT_EQ(i + ":" + oo + ":" + oa, kept[i]);
+  }
+}
+
+// A template inside an interpolation, and a non-scalar inside that.
+void test_nested() {
+  mixed *arr = ({ "a", "b" });
+  string oa = sprintf("%O", arr);
+  string oo = sprintf("%O", this_object());
+
+  ASSERT_EQ("[" + oa + "]", `[${`${arr}`}]`);
+  ASSERT_EQ("x(" + oo + "/" + oa + ")y", `x${`(${this_object()}/${arr})`}y`);
+  ASSERT_EQ(oa + oa, `${`${arr}` + `${arr}`}`);
+}
+
+// 0 and undefined are ints, and a destructed object reads as 0.
+void test_zero_like() {
+  object gone = new(NAMED);
+  mapping m = ([]);
+
+  destruct(gone);
+
+  ASSERT_EQ("0", `${0}`);
+  ASSERT_EQ("0", `${m["missing"]}`);
+  ASSERT_EQ("0", `${gone}`);
+  ASSERT_EQ("<0|0>", `<${gone}|${gone}>`);
+  ASSERT_EQ(sprintf("%O", ({ 0, 0 })), `${({ gone, m["missing"] })}`);
+}
+
+// object_name() runs LPC in the middle of the coercion.
+void test_object_name_apply() {
+  object ob = new(NAMED);
+  string path = file_name(ob);
+  string result;
+
+  ASSERT_EQ(path + " (\"named\")", `${ob}`);
+
+  ob->set_label("with \"quotes\" and ${dollars}");
+  ASSERT_EQ(sprintf("%O", ob), `${ob}`);
+
+  ob->set_label(repeat_string("long", 500));
+  ASSERT_EQ(sprintf("%O", ob), `${ob}`);
+  ASSERT_EQ(path + " (\"" + repeat_string("long", 500) + "\")", `${ob}`);
+
+  // That LPC destructs the object being interpolated.
+  ob->set_label("doomed");
+  ob->set_suicide(1);
+  result = `[${ob}]`;
+  ASSERT_EQ("[" + path + " (\"doomed\")]", result);
+  ASSERT(!ob);
+
+  // And again with the doomed object between two live values.
+  ob = new(NAMED);
+  path = file_name(ob);
+  ob->set_suicide(1);
+  result = `${({ 1 })}|${ob}|${this_object()}`;
+  ASSERT_EQ(
+    sprintf("%O|%s (\"named\")|%O", ({ 1 }), path, this_object()),
+    result
+  );
+  ASSERT(!ob);
+}
+
+// A coercion whose value comes from a call, an index or an operator, so
+// the value on the stack is a temporary nothing else holds.
+void test_temporaries() {
+  mapping m = ([ "list": ({ 1, 2 }), "obj": this_object() ]);
+
+  ASSERT_EQ(sprintf("%O", ({ 1, 2 })), `${m["list"]}`);
+  ASSERT_EQ(sprintf("%O", this_object()), `${m["obj"]}`);
+  ASSERT_EQ(sprintf("%O", ({ 1, 2, 3 })), `${({ 1 }) + ({ 2, 3 })}`);
+  ASSERT_EQ(sprintf("%O", ({ "k" })), `${keys(([ "k": 1 ]))}`);
+  ASSERT_EQ(sprintf("%O", ([ "a": 1 ])), `${([ "a": 1 ])}`);
+  ASSERT_EQ(sprintf("%O", allocate_buffer(2)), `${allocate_buffer(2)}`);
+  ASSERT_EQ(sprintf("%O", explode("a b c", " ")), `${explode("a b c", " ")}`);
+}
+
+// An error raised from inside a literal that has already coerced a value.
+void test_error_after_coerce() {
+  mixed err;
+  string result;
+
+  err = catch(result = `${({ 1, 2 })} ${this_object()} ${error("boom\n")}`);
+  ASSERT_EQ("*boom\n", err);
+  ASSERT(!result);
+
+  // And the interpreter is still fine afterwards.
+  ASSERT_EQ(sprintf("%O", ({ 1, 2 })), `${({ 1, 2 })}`);
+}
+
+// Scalars keep their own formats, at the edges of their ranges too.
+void test_scalar_edges() {
+  int max = 0x7fffffffffffffff;
+  int min = -0x7fffffffffffffff - 1;
+  string shared = "shared";
+  string built = "bu" + "ilt" + sprintf("%d", 1);
+
+  ASSERT_EQ("9223372036854775807", `${max}`);
+  ASSERT_EQ("-9223372036854775808", `${min}`);
+  ASSERT_EQ("-1", `${- 1}`);
+  ASSERT_EQ("1e+300", `${1e300}`);
+  ASSERT_EQ("0.333333", `${1.0 / 3}`);
+  ASSERT_EQ("1e+08", `${100000000.0}`);
+  ASSERT_EQ("-2.5", `${- 2.5}`);
+  ASSERT_EQ("0", `${0.0}`);
+
+  // Strings are used as they are: no quotes, no escaping, any encoding.
+  ASSERT_EQ("", `${""}`);
+  ASSERT_EQ("é☃", `${"é☃"}`);
+  ASSERT_EQ("a\"b\\c\nd", `${"a\"b\\c\nd"}`);
+  ASSERT_EQ("shared", `${shared}`);
+  ASSERT_EQ("built1", `${built}`);
+  ASSERT_EQ("shared/built1/shared", `${shared}/${built}/${shared}`);
+
+  // But a string inside a container is printed the way %O prints it.
+  ASSERT_EQ(sprintf("%O", ({ "é☃", "a\"b" })), `${({ "é☃", "a\"b" })}`);
+}
+
+// Promises in each state print through the same path.
+void test_promises() {
+  promise pending = promise_create();
+  promise fulfilled = promise_create();
+  promise with_array = promise_create();
+  promise with_object = promise_create();
+  promise rejected = promise_create();
+
+  promise_resolve(fulfilled, 42);
+  promise_resolve(with_array, ({ 1, "two", ({ 3 }) }));
+  promise_resolve(with_object, this_object());
+  promise_reject(rejected, "reason");
+  promise_catch(rejected, (: 0 :));
+
+  ASSERT_EQ("PROMISE( pending )", `${pending}`);
+
+  foreach (promise p in ({ pending, fulfilled, with_array, with_object, rejected })) {
+    check(p);
+    check_pair(p, this_object());
+    check_pair(p, ({ 1 }));
+  }
+
+  ASSERT_EQ(
+    sprintf("%O", ({ pending, fulfilled, rejected })),
+    `${({ pending, fulfilled, rejected })}`
+  );
+
+  promise_resolve(pending);
+}
+
+// The object being printed destructs itself from object_name() while it is
+// an element of the array or mapping being interpolated.
+void test_destruct_inside_container() {
+  object ob = new(NAMED);
+  mixed *arr = ({ "before", ob, "after", this_object() });
+  string want = sprintf("%O", arr);
+  string result;
+  mapping m;
+
+  ob->set_suicide(1);
+  result = `${arr}`;
+  ASSERT_EQ(want, result);
+  ASSERT(!ob);
+  ASSERT_EQ(4, sizeof(arr));
+  ASSERT(!arr[1]);
+  ASSERT_EQ("after", arr[2]);
+
+  // The same array again: the slot now reads as 0.
+  ASSERT_EQ(sprintf("%O", arr), `${arr}`);
+  ASSERT_EQ(sprintf("%O", ({ "before", 0, "after", this_object() })), `${arr}`);
+
+  ob = new(NAMED);
+  m = ([ "victim": ob ]);
+  want = sprintf("%O", m);
+  ob->set_suicide(1);
+  result = `[${m}]`;
+  ASSERT_EQ("[" + want + "]", result);
+  ASSERT(!ob);
+  ASSERT_EQ(sprintf("%O", ([ "victim": 0 ])), `${m}`);
+
+  // Nested two deep, and twice in one literal: the second interpolation
+  // sees the object already gone.
+  ob = new(NAMED);
+  arr = ({ ({ ([ "deep": ob ]) }) });
+  want = sprintf("%O", arr);
+  ob->set_suicide(1);
+  result = `${arr}|${arr}`;
+  ASSERT_EQ(want + "|" + sprintf("%O", ({ ({ ([ "deep": 0 ]) }) })), result);
+  ASSERT(!ob);
+}
+
+// A result too long for a string is cut off at the maximum string length,
+// as sprintf("%O") is, and is still a usable string.
+void test_maximum_length() {
+  mixed *big = allocate(60000, (: $1 :));
+  string full = sprintf("%O", big);
+  string result = `${big}`;
+  mixed err;
+
+  ASSERT(sizeof(full) > 100000);
+  ASSERT_EQ(sizeof(full), sizeof(result));
+  ASSERT_EQ(full[0..49999], result[0..49999]);
+  ASSERT_EQ(result, `${big}`);
+  ASSERT_EQ(sizeof(result), sizeof(result + ""));
+
+  // One byte more does not fit.
+  err = catch(result = `x${big}`);
+  ASSERT(stringp(err));
+  err = catch(result = `${big}${big}`);
+  ASSERT(stringp(err));
+
+  // And smaller values still work afterwards.
+  ASSERT_EQ(sprintf("%O", ({ 1 })), `${({ 1 })}`);
+}
+
+// A structure that contains itself is cut off with "..." rather than
+// printed for ever. The loop is taken apart again before returning.
+void test_self_reference() {
+  mixed *loop = ({ "head", 0 });
+  mapping mloop = ([ "name": "m" ]);
+  string result, want;
+
+  loop[1] = loop;
+  result = `${loop}`;
+  want = sprintf("%O", loop);
+  loop[1] = 0;
+
+  ASSERT_EQ(want, result);
+  ASSERT(strsrch(result, "...") != -1);
+
+  mloop["self"] = mloop;
+  result = `<${mloop}>`;
+  want = sprintf("%O", mloop);
+  map_delete(mloop, "self");
+
+  ASSERT_EQ("<" + want + ">", result);
+  ASSERT(strsrch(result, "...") != -1);
+}
+
+// Function values whose owner has been destructed.
+void test_dead_function_owner() {
+  object ob = new(NAMED);
+  function named = ob->get_fn();
+  function functional = ob->get_functional();
+  function bound = (: call_other, ob, "name" :);
+
+  ASSERT_EQ("(: name :)", `${named}`);
+  check(named);
+  check(functional);
+  check(bound);
+
+  destruct(ob);
+
+  ASSERT_EQ("(: 0 :)", `${named}`);
+  check(named);
+  check(functional);
+  check(bound);
+  check_pair(named, functional);
+  check_pair(bound, this_object());
+  ASSERT_EQ(sprintf("%O", ({ named, functional, bound })), `${({ named, functional, bound })}`);
+}
+
+// The places a template literal can be evaluated from.
+void test_contexts() {
+  object other = new(NAMED);
+  mixed *arr = ({ 1, ({ 2 }) });
+  string oa = sprintf("%O", arr);
+  function f = (: `[${$1}]` :);
+  function g = function(mixed v) {
+    return `{${v}|${v}}`;
+  };
+  string *mapped;
+
+  ASSERT_EQ(sprintf("init %O %O", ({ 1, 2 }), ([ "k": "v" ])), from_init);
+  ASSERT_EQ(sprintf("default %O", ({ 3 })), with_default());
+  ASSERT_EQ("given", with_default("given"));
+
+  ASSERT_EQ("[" + oa + "]", evaluate(f, arr));
+  ASSERT_EQ("{" + oa + "|" + oa + "}", evaluate(g, arr));
+  ASSERT_EQ("<" + oa + ">", other->describe(arr));
+  ASSERT_EQ("<" + sprintf("%O", other) + ">", other->describe(other));
+  ASSERT_EQ("<" + sprintf("%O", this_object()) + ">", other->describe(this_object()));
+
+  mapped = map(({ ({ 1 }), ([]), this_object() }), (: `${$1}` :));
+  ASSERT_EQ(
+    ({ sprintf("%O", ({ 1 })), sprintf("%O", ([])), sprintf("%O", this_object()) }),
+    mapped
+  );
+
+  // As an efun argument, a mapping key, and an operand.
+  ASSERT_EQ(sizeof(oa), strlen(`${arr}`));
+  ASSERT_EQ(1, ([ oa: 1 ])[`${arr}`]);
+  ASSERT(`${arr}` == oa);
+  ASSERT_EQ(oa + oa, `${arr}` + `${arr}`);
+  ASSERT_EQ(explode(oa, "\n"), explode(`${arr}`, "\n"));
+
+  switch (`${({})}`) {
+    case "({ })":
+      break;
+    default:
+      ASSERT2(0, "an empty array did not switch on its %O text");
+  }
+
+  destruct(other);
+}
+
+void do_tests() {
+  test_each_type();
+  test_pairs();
+  test_reported_shapes();
+  test_value_survives();
+  test_sizes();
+  test_churn();
+  test_nested();
+  test_zero_like();
+  test_object_name_apply();
+  test_temporaries();
+  test_error_after_coerce();
+  test_scalar_edges();
+  test_promises();
+  test_destruct_inside_container();
+  test_maximum_length();
+  test_self_reference();
+  test_dead_function_owner();
+  test_contexts();
+}

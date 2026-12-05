@@ -1,0 +1,38 @@
+// Fixture for tests/compiler/template_coerce.lpc.
+//
+// The test master's object_name() apply calls name() on the object being
+// printed, so interpolating a clone of this file runs LPC in the middle of
+// the coercion. With suicide set, that LPC destructs the very object being
+// interpolated.
+
+string label = "named";
+int suicide;
+
+void set_label(string s) {
+  label = s;
+}
+
+void set_suicide(int i) {
+  suicide = i;
+}
+
+string name() {
+  if (suicide) {
+    destruct(this_object());
+  }
+  return label;
+}
+
+// Function values that outlive this object.
+function get_fn() {
+  return (: name :);
+}
+
+function get_functional() {
+  return (: label + $1 :);
+}
+
+// A template literal evaluated in another object's program.
+string describe(mixed v) {
+  return `<${v}>`;
+}
