@@ -578,8 +578,6 @@ array_t* get_all_call_outs() {
       outbuffer_t tmpbuf;
       svalue_t tmpval;
 
-      tmpbuf.real_size = 0;
-      tmpbuf.buffer = nullptr;
 
       tmpval.type = T_FUNCTION;
       tmpval.u.fp = cop->function.f;
@@ -591,8 +589,7 @@ array_t* get_all_call_outs() {
       add_ref(cop->function.f->hdr.owner, "get_all_call_outs");
       vv->item[1].type = T_STRING;
       vv->item[1].subtype = STRING_SHARED;
-      vv->item[1].u.string = make_shared_string(tmpbuf.buffer);
-      FREE_MSTR(tmpbuf.buffer);
+      vv->item[1].u.string = make_shared_string(tmpbuf.c_str());
     }
     vv->item[2].type = T_NUMBER;
     vv->item[2].u.number = time_left(cop);
