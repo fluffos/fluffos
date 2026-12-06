@@ -892,8 +892,13 @@ vm::Value check_all_blocks(int flag) {
               if (prog->function_table[i].funcname) {
                 EXTRA_REF(BLOCK(prog->function_table[i].funcname))++;
               }
-              if (prog->function_table[i].local_names) {
-                DO_MARK(prog->function_table[i].local_names, TAG_LOCAL_NAMES);
+            }
+            if (prog->local_names) {
+              DO_MARK(prog->local_names, TAG_LOCAL_NAMES);
+              for (i = 0; i < prog->num_functions_defined; i++) {
+                if (prog->local_names[i]) {
+                  DO_MARK(prog->local_names[i], TAG_LOCAL_NAMES);
+                }
               }
             }
 

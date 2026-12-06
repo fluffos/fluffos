@@ -20,14 +20,21 @@ void deallocate_program(program_t* progp) {
   total_prog_block_size -= progp->total_size;
   total_num_prog_blocks -= 1;
 
-  /* Free all function names (and any debugger local-name table). */
+  /* Free all function names. */
   for (i = 0; i < progp->num_functions_defined; i++) {
     if (progp->function_table[i].funcname) {
       free_string(progp->function_table[i].funcname);
     }
-    if (progp->function_table[i].local_names) {
-      FREE(progp->function_table[i].local_names);
+  }
+  /* And the debugger's local-name tables, if this program has them. */
+  if (progp->local_names) {
+    for (i = 0; i < progp->num_functions_defined; i++) {
+      if (progp->local_names[i]) {
+        FREE(progp->local_names[i]);
+      }
     }
+    FREE(progp->local_names);
+    progp->local_names = nullptr;
   }
   /* Free all strings */
   for (i = 0; i < progp->num_strings; i++) {

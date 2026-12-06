@@ -34,6 +34,8 @@ void lpc_debugger_shutdown();
 
 // Called at the top of the eval_instruction() dispatch loop when
 // g_lpc_debug_flags != 0.  pc points at the opcode about to be fetched.
+// Reached only through the loop's existing debug_level test (DBG_debugger_hook,
+// base/internal/log.h), so the loop pays nothing extra while detached.
 void lpc_debugger_instruction_hook();
 
 // Called from the top of error_handler() while the control stack is still

@@ -2904,17 +2904,21 @@ void eval_instruction(char* p) {
   const bool trace_instr = CONFIG_INT(__RC_TRACE_INSTR__) != 0;
 
   while (true) {
-    if (debug_level & DBG_LPC) {
-      char* f;
-      int l;
-      /* this could be much more efficient ... */
-      get_line_number_info((const char**)&f, &l);
-      show_lpc_line(f, l);
-    }
-    // Source-level debugger (src/debugger/): breakpoints, stepping, pause.
-    // One load+test+branch when no client is attached (flags == 0).
-    if (g_lpc_debug_flags) {
-      lpc_debugger_instruction_hook();
+    // One test covers both the DBG_LPC line tracer and the source debugger
+    // (DBG_debugger_hook is set only while a client is attached), so the
+    // debugger adds nothing to this loop when it is not in use.
+    if (debug_level & (DBG_LPC | DBG_debugger_hook)) {
+      if (debug_level & DBG_LPC) {
+        char* f;
+        int l;
+        /* this could be much more efficient ... */
+        get_line_number_info((const char**)&f, &l);
+        show_lpc_line(f, l);
+      }
+      // Source-level debugger (src/debugger/): breakpoints, stepping, pause.
+      if (g_lpc_debug_flags) {
+        lpc_debugger_instruction_hook();
+      }
     }
     instruction = EXTRACT_UCHAR(pc++);
     if (trace_code) {

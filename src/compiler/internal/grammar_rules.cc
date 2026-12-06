@@ -296,8 +296,7 @@ void rule_func(parse_node_t** function, LPC_INT type, LPC_INT optional_star, con
       // captured here) without giving its slot back to max_num_locals -- the
       // slot number stays permanently reserved for this function. Those
       // slots are left as -1 (falls back to argN/localN in the debugger).
-      if (max_num_locals > 0 && lpc_debugger_wants_local_names()) {
-        function_t* debug_def = FUNCTION_DEF(fun);
+      if (max_num_locals > 0 && !FUNCTION_PROG(fun) && lpc_debugger_wants_local_names()) {
         int total = max_num_locals;
         auto* names = reinterpret_cast<short*>(
             DMALLOC(total * sizeof(short), TAG_LOCAL_NAMES, "rule_func: local_names"));
@@ -310,7 +309,11 @@ void rule_func(parse_node_t** function, LPC_INT type, LPC_INT optional_star, con
             names[slot] = store_prog_string(locals_ptr[li].ihe->name);
           }
         }
-        debug_def->local_names = names;
+        short*& slot_names = FUNC_LOCAL_NAMES(FUNCTION_TEMP(fun)->u.index);
+        if (slot_names) {
+          FREE(slot_names);  // a redefinition replaces an earlier capture
+        }
+        slot_names = names;
       }
 
       *function = new_node_no_line();

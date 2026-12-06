@@ -402,8 +402,14 @@ function_t* find_function(program_t* prog, const char* name) {
   return nullptr;
 }
 
+// The debugger's local-name table for `fn` (program_t::local_names, indexed
+// like function_table), or nullptr when none was captured.
+const short* names_of(program_t* prog, function_t* fn) {
+  return prog->local_names ? prog->local_names[fn - prog->function_table] : nullptr;
+}
+
 std::string local_name_str(program_t* prog, function_t* fn, int slot) {
-  short idx = fn->local_names[slot];
+  short idx = names_of(prog, fn)[slot];
   if (idx < 0 || idx >= prog->num_strings) {
     return "";
   }
@@ -414,7 +420,7 @@ std::string local_name_str(program_t* prog, function_t* fn, int slot) {
 // Regression coverage for the compiler-emitted local/argument name table
 // (DESIGN.md §9): captured in rule_func() (grammar_rules.cc) whenever
 // "debugger port" is set, consumed by inspect.cc's local_name_for().
-// Exercised at the compiler level (program_t::function_table[i].local_names)
+// Exercised at the compiler level (program_t::local_names)
 // rather than through a live stopped-VM session -- inspect.cc's own logic
 // for resolving it at a real breakpoint is a thin, separately-reviewed
 // lookup over this same table.
@@ -437,7 +443,7 @@ TEST_F(DebuggerTest, LocalNamesAreCapturedWhenEnabled) {
   ASSERT_NE(fn, nullptr);
   ASSERT_EQ(fn->num_arg, 2);
   ASSERT_EQ(fn->num_local, 1);
-  ASSERT_NE(fn->local_names, nullptr);
+  ASSERT_NE(names_of(prog, fn), nullptr);
 
   EXPECT_EQ(local_name_str(prog, fn, 0), "first");
   EXPECT_EQ(local_name_str(prog, fn, 1), "second");
@@ -461,7 +467,7 @@ TEST_F(DebuggerTest, LocalNamesNotCapturedWhenDebuggerPortIsZero) {
   ASSERT_NE(prog, nullptr);
   ASSERT_GT(prog->num_functions_defined, 0);
   for (int i = 0; i < prog->num_functions_defined; i++) {
-    EXPECT_EQ(prog->function_table[i].local_names, nullptr);
+    EXPECT_EQ(names_of(prog, &prog->function_table[i]), nullptr);
   }
   deallocate_program(prog);
 }
@@ -496,7 +502,7 @@ TEST_F(DebuggerTest, LocalNamesLeaveGapForScopedOutLoopVariable) {
   ASSERT_NE(prog, nullptr);
   function_t* fn = find_function(prog, "scoped");
   ASSERT_NE(fn, nullptr);
-  ASSERT_NE(fn->local_names, nullptr);
+  ASSERT_NE(names_of(prog, fn), nullptr);
 
   EXPECT_EQ(local_name_str(prog, fn, 0), "total");
 

@@ -356,6 +356,12 @@ void update_flags() {
     }
   }
   g_lpc_debug_flags = f;
+  // Route the eval loop's existing debug_level test to the hook (log.h).
+  if (f) {
+    debug_level |= DBG_debugger_hook;
+  } else {
+    debug_level &= ~DBG_debugger_hook;
+  }
 }
 
 void dispatch_message(const std::string& text) {

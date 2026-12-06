@@ -1,13 +1,15 @@
 # FluffOS WebSocket LPC Debugger — Design & Implementation Plan
 
-Status: **Phases 0-2 IMPLEMENTED.** Listener, breakpoints (incl. pending-until-loaded), stepping,
-stack/scope/variable inspection with real local/argument names, `setVariable`, object and file
-browsing, exception filters, and the `debug_break()`/`debugger_attached()` efuns all ship today.
-Phase 3 (expression evaluation, conditional breakpoints/logpoints, `disassemble`, edit-and-continue,
-raw-TCP/wasm transports) remains open. This document is kept as the planning/rationale record —
-resolved open questions are struck through in [§17](#17-open-questions--clarifying-questions) rather
-than deleted, and phase/status markers are added inline at the sections they affect, but for exact
-current behavior the code (and `AGENTS.md` §15, the day-to-day facts) is the source of truth.
+Status: **Phases 0-2 IMPLEMENTED; completion plan in [§18](#18-completion-plan-2026-12).**
+Listener, breakpoints (incl. pending-until-loaded), stepping, stack/scope/variable inspection with
+real local/argument names, `setVariable`, object and file browsing, exception filters, and the
+`debug_break()`/`debugger_attached()` efuns all ship today. §18 is the plan to finish the debugger:
+correctness gaps found when the branch was merged onto a driver that had since gained async/await
+and hot reload, then evaluate/conditions/logpoints, function breakpoints, async visibility, and the
+editor/transport extras. This document is kept as the planning/rationale record — resolved open
+questions are struck through in [§17](#17-open-questions--clarifying-questions) rather than
+deleted, and phase/status markers are added inline at the sections they affect, but for exact
+current behavior the code is the source of truth.
 
 ---
 
@@ -160,7 +162,7 @@ anchors, not guarantees against drift).
 | Reflection efun templates | `functions()`, `variables()`, `fetch_variable/store_variable` (packages/contrib), `debug_info`, `dump_prog` (packages/develop) |
 | Error interception point | top of `error_handler()` (simulate.cc:2350), caught-vs-uncaught decided at :2367 via `FRAME_CATCH` |
 | Expression evaluation (phase 3) | lpcshell's `load_object_from_source()` + `compiler_diags` machinery (src/main_lpcshell.cc) |
-| Config plumbing | `INT_FLAGS[]`/`STR_FLAGS[]` tables in rc.cc + `runtime_config.h` slots (this feature took `CFG_INT(69)` and `CFG_STR(19)`/`(20)`; numbers are never reused, and another branch may have claimed the next ones -- re-read the header at merge time, a textually clean merge can still hand two options one slot); regen `docs/driver/config.md` via `docs/gen_config_docs.py` |
+| Config plumbing | `INT_FLAGS[]`/`STR_FLAGS[]` tables in rc.cc + `runtime_config.h` slots (this feature holds `CFG_INT(76)` and `CFG_STR(19)`/`(20)` -- it first took `CFG_INT(69)`, which master's hook options claimed while the branch was open, so the merge moved it; re-read the header at every merge, a textually clean merge can still hand two options one slot); regen `docs/driver/config.md` via `docs/gen_config_docs.py` |
 | JSON | vendored `nlohmann/json` (src/thirdparty) |
 | ws e2e test harness | `tools/ws-smoke.js` (zero-dep node RFC6455 client, already in CI: ci.yml ubuntu clang Debug) |
 | Bytecode swap invalidation | `object_t::prog_generation` (object.h:87), bumped by `recompile_object()` (simulate.cc:815, which also *refuses* while the old program is on the control stack) |
@@ -236,7 +238,7 @@ ranges; regenerate `docs/driver/config.md` with `docs/gen_config_docs.py`; add t
 
 | Option | Type/slot | Default | Meaning |
 |---|---|---|---|
-| `debugger port` | `CFG_INT(69)`, 0–65535 | `0` | 0 = feature fully disabled; otherwise ws listen port |
+| `debugger port` | `CFG_INT(76)`, 0–65535 | `0` | 0 = feature fully disabled; otherwise ws listen port |
 | `debugger address` | `CFG_STR(19)` | `127.0.0.1` | bind address for the listener |
 | `debugger password` | `CFG_STR(20)` | empty | shared secret checked at attach; **required if `debugger address` is non-loopback** (driver refuses to boot the listener otherwise) |
 
@@ -801,3 +803,108 @@ step, or inspect an arbitrary paused frame interactively. gdb on the driver sees
 LPC ones. The debugger endpoint composes the two: driver-level access with source-level LPC
 semantics, over a protocol editors already speak — and every piece of it reuses the introspection
 machinery those existing tools already proved out (§2.7).
+
+---
+
+## 18. Completion plan (2026-12)
+
+Written when the branch was brought onto current master (which by then had async/await, hot reload
+via `recompile_object()`, typed efun signatures and `vm::Call`) and reviewed against the code, not
+just this document. Ordered: each step is its own commit, validated (Debug+ASan and RelWithDebInfo,
+LPC suite 2x, GTest, `dap-smoke.js`) before the next.
+
+### 18.1 Already done in the merge
+
+- Ported to master's APIs: typed efuns (`vm::EfunArgs&`), `vm::Call(...).safe_apply_master()` +
+  `master_approved()` for `valid_debugger()`, `frame_kind()` for frame tests (#1486).
+- **`valid_debugger()` no longer fails open on error.** The old raw-pointer API could not tell "not
+  defined" from "threw", and both allowed the attach. Now only `CallResult::kNotFound` is
+  permissive (the documented upgrade-safety rule, §11); an apply that errors denies, like every
+  other master gate.
+
+### 18.2 Must-fix before "finished"
+
+| # | Item | Plan |
+|---|---|---|
+| M1 | **Hot reload re-verification** | `recompile_object()` already re-binds (it calls `lpc_debugger_on_program_loaded(new_prog)` after the swap). Missing: the client only hears about breakpoints that went unverified→verified. Emit a DAP `breakpoint` `changed` event whenever a breakpoint's `(verified, line)` changes in a rebind, so edits that move code under a breakpoint are reflected in the editor. |
+| M2 | **Async/await-aware stepping** | `await` parks the frame off the control stack (`coroutine_await_pending()`), so today a `next` over an `await` sees the depth drop and stops in whatever LPC runs next -- usually the synchronous caller that received the promise. New hooks `lpc_debugger_on_coroutine_parked(coro)` / `_resumed(coro)` / `_freed(coro)`: a step whose frame parks becomes "stop when *this* coroutine resumes", at the first instruction after the `await`, with reason `step`. If the coroutine is freed instead (cancelled, owner destructed or recompiled), the step is dropped and the client gets a `continued`-consistent no-op (no phantom stop). `stepOut` from an async body keeps today's rule (stop where the depth first drops). |
+| M3 | **Measured disabled cost** | §12 calls any disabled-state regression a blocker, but the numbers were never recorded. Measure master vs branch with `debugger port : 0`, and the branch attached-idle, on RelWithDebInfo: full LPC suite wall time (median of 5) and an LPC hot-loop microbenchmark. Record the numbers here. |
+| M4 | **Code-review findings** | Fix every blocker/should-fix from the independent review of the merged branch (tracked in the PR). |
+
+### 18.3 Function breakpoints (new)
+
+DAP `setFunctionBreakpoints`, capability `supportsFunctionBreakpoints`. Names: `fn` (every program
+that defines `fn`) or `path::fn` (`/std/room::init`, extension-blind like source breakpoints).
+Resolution walks the same live-program set as source breakpoints and binds the function's entry
+address in each program that *defines* it (not `FUNC_INHERITED`/`FUNC_ALIAS` slots, so an inherited
+function is broken once, in its defining program). Pending until loaded, re-bound on load and hot
+reload exactly like source breakpoints -- the two kinds share one address store tagged by kind.
+`hitCondition` and `condition` (18.5) apply; stop reason `function breakpoint`. This is the natural
+way to debug event-driven mudlib code (`init`, `heart_beat`, `receive_message`) without knowing
+which file implements it.
+
+### 18.4 Async visibility (new)
+
+Each parked async function becomes a DAP thread (`threads` returns thread 1 "LPC" plus one per
+parked coroutine, named `async fn() @ /obj#N`, ids stable for the coroutine's lifetime). For those
+threads, `stackTrace` returns the single parked frame (file:line from the saved resume point),
+`scopes`/`variables` show its saved arguments/locals (real names via the same local-name table) and
+its owner's globals. `setVariable` on a parked frame writes the saved copy, which takes effect when
+it resumes. `pause`/`continue`/step requests on a coroutine thread act on the whole VM (there is
+one real thread). Lets you see what a suspended `await` chain is holding.
+
+### 18.5 Evaluate, conditional breakpoints, logpoints
+
+**Design (improves §8.4).** Compile the expression into a throwaway *program* (`compile_file()`,
+no object created) that **inherits the stopped frame's object program** and defines
+`mixed *__dbg_eval(<args and locals by real name>) { return ({ (EXPR), <args and locals> }); }`.
+Execute that function with `current_object` = the stopped object, the way a functional closure runs
+its program's code against its owner. Consequences:
+
+- the object's globals resolve by name, live (no copies), and its functions and efuns/simul_efuns
+  are callable exactly as in its own source;
+- locals are parameters; the returned array carries their final values, and changed ones are
+  written back to the frame slots, so `i = 5` in the debug console works;
+- private globals/functions of the object's own program need a compile-time flag that keeps
+  inherited `private` names visible for this one compile (`g_compile` member, set only by the
+  debugger). If inheriting would resolve to a different program than the object's (virtual objects,
+  `replace_program()`), fall back to locals-only mode and say so in the result.
+
+Execution: nested in the stop loop (the VM is re-entrant, §2.1), inside a catch boundary with its
+own eval budget (`debugger eval cost`, default 100 ms), `this_player()`/`command_giver` preserved,
+debugger stops suppressed while evaluating, `invalidated` event after any write. Compiled programs
+are cached per (frame program, function, expression) and freed on program free, hot reload and
+detach.
+
+Contexts: `hover` evaluates only plain identifiers/member paths through the inspector (no
+compilation, no side effects); `watch`, `repl` and `clipboard` compile. Results render through the
+existing variable tree (`variablesReference` for compounds).
+
+**Conditional breakpoints** (`condition`): compiled once per (breakpoint, program) through the same
+path; truthy = stop. A condition that fails to compile marks the breakpoint unverified with the
+diagnostic as its `message`; one that errors at run time stops with reason `exception` and the
+error text (DAP practice: a broken condition should not silently skip or silently stop).
+**Logpoints** (`logMessage`): `{expr}` segments become an LPC template literal and the result is sent
+as a DAP `output` event (category `console`); no stop.
+
+**Security.** Evaluate is arbitrary code execution. It is available to an attached client because
+the attach is already root-equivalent (`setVariable`, unrestricted file reads, §11), but a new
+`debugger eval : 0` option disables `evaluate`, conditions and logpoints outright for deployments
+that want inspection without code execution.
+
+### 18.6 Editor and transport extras
+
+| Item | Plan |
+|---|---|
+| Disassembly | `supportsDisassembleRequest`; stack frames carry `instructionPointerReference` (`prog#offset`); `disassemble` renders instructions through the existing disassembler (refactored to emit per-instruction records instead of only writing a file). Instruction-granularity `stepIn` (`granularity: "instruction"`) comes for free from the hook. |
+| Objects TreeView | The VS Code extension gains the "LPC Objects" view (§10) over the existing `fluffos_objects`/`fluffos_object` requests, with filter and pin-to-refresh. |
+| Raw-TCP DAP | `debugger tcp port`: the same session core behind a second transport speaking standard `Content-Length` framing, so VS Code (`debugServer`), nvim-dap and others attach with no extension. Single-client rule spans both transports. |
+| TLS | `debugger tls : cert=... key=...` (mirrors `external_port_N_tls`) for the websocket listener; makes a non-loopback bind usable without an SSH tunnel. |
+
+### 18.7 Testing additions
+
+Every item above lands with GTests in `test_debugger.cc` and/or `dap-smoke.js` checks that fail
+without it: a hot-reload line move, `next` over an `await` landing after it, a function breakpoint
+in a not-yet-loaded file, a coroutine thread listing, `evaluate` reading a private global and
+writing a local, a conditional breakpoint that compiles but errors, a logpoint's output, a
+disassemble round-trip, and a TCP-transport attach. WASM stays out of scope (stub transport).

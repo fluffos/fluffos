@@ -83,6 +83,13 @@ void debug_level_clear(const char*);
 #define DBG_telnet 1u << 13
 #define DBG_websocket 1u << 14
 #define DBG_external_start 1u << 15
+// Internal, not a user-settable level: set while the source debugger has work
+// for the eval loop (a client is attached). It rides in debug_level so the
+// loop's existing per-instruction `debug_level & DBG_LPC` test covers the
+// debugger too, at zero added cost when no client is attached
+// (src/debugger/DESIGN.md section 18.2). Only update_flags() in
+// src/debugger/debug_server.cc changes it; every other writer preserves it.
+#define DBG_debugger_hook (1u << 31)
 // remember to add new entry to levels in log.cc!
 
 #define DBG_DEFAULT (DBG_connections | DBG_telnet)

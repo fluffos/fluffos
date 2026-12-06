@@ -59,7 +59,11 @@ struct mem_block_t {
 #define A_FUNCTIONALS 17
 #define A_FUNCTION_DEFS 18
 #define A_VAR_TEMP 19 /* table of variables */
-#define NUMAREAS 20
+/* Debugger local-name tables (DESIGN.md section 9): one short* per A_FUNCTIONS
+ * entry, kept in step with it. Moved into program_t::local_names by epilog().
+ * Kept out of function_t so the per-call record stays small (section 18.2). */
+#define A_LOCAL_NAMES 20
+#define NUMAREAS 21
 
 #define TREE_MAIN 0
 #define TREE_INIT 1
@@ -241,6 +245,8 @@ typedef struct compiler_temp_t {
 #define FUNCTION_NEXT(n) (FUNCTION_TEMP(n)->next)
 /* function_t from A_FUNCTIONS index */
 #define FUNC(n) ((function_t*)mem_block[A_FUNCTIONS].block + (n))
+/* debugger local-name table for an A_FUNCTIONS index (nullptr: none) */
+#define FUNC_LOCAL_NAMES(n) (reinterpret_cast<short**>(mem_block[A_LOCAL_NAMES].block)[n])
 /* program for inherited entry from full function index */
 #define FUNCTION_PROG(n) (FUNCTION_TEMP(n)->prog)
 #define FUNCTION_ALIAS(n) (FUNCTION_TEMP(n)->alias_for)

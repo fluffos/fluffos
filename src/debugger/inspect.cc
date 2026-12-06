@@ -241,11 +241,13 @@ const char* local_name_for(const FrameRegs& f, int slot) {
   if (frame_kind(f.entry->framekind) != FRAME_FUNCTION) {
     return nullptr;
   }
-  function_t* fn = &f.prog->function_table[f.entry->fr.table_index];
-  if (!fn->local_names || slot < 0 || slot >= fn->num_arg + fn->num_local) {
+  int const findex = f.entry->fr.table_index;
+  function_t* fn = &f.prog->function_table[findex];
+  const short* names = f.prog->local_names ? f.prog->local_names[findex] : nullptr;
+  if (!names || slot < 0 || slot >= fn->num_arg + fn->num_local) {
     return nullptr;
   }
-  short idx = fn->local_names[slot];
+  short idx = names[slot];
   if (idx < 0 || idx >= f.prog->num_strings) {
     return nullptr;
   }
