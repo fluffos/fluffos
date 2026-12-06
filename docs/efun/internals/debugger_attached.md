@@ -18,7 +18,7 @@ title: internals / debugger_attached
     diagnostics (e.g. before calling `debug_break()`, or before building an
     expensive debug value) without cost when no debugger is attached.
 
-    See the [WebSocket LPC Debugger](../../concepts/general/debugger.md)
+    See the [WebSocket LPC Debugger](/concepts/general/debugger)
     guide for how to enable the debugger (`debugger port` in the config
     file).
 

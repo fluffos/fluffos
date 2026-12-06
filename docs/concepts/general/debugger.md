@@ -16,13 +16,25 @@ design rationale.
 
 ## Enabling the debugger
 
-The debugger is disabled — no listener, no session, and nothing but one
-never-taken flag test per interpreted instruction — unless `debugger port` is
-set in your config file:
+The debugger is disabled unless `debugger port` is set in your config file.
+Disabled, it costs nothing: no listener, no session, and the interpreter runs
+exactly the same loop and data structures as a driver without it (it switches
+to a debugger-aware copy of the loop only while a client is attached).
+
+Two things turn it on: the port, and your master object agreeing to it.
 
 ```
 debugger port : 4711
 ```
+
+```c
+// in your master object
+int valid_debugger(string remote_ip) { return 1; }
+```
+
+The master must define [valid_debugger](/apply/master/valid_debugger): without
+it every attach is refused, and the driver's log says so. Use it to restrict
+who may attach (see [Security](#security)).
 
 By default the listener binds to `127.0.0.1` only. To accept connections
 from another host, set `debugger password` (required for any non-loopback
@@ -34,7 +46,7 @@ debugger address : 0.0.0.0
 debugger password : change-me
 ```
 
-See [Configuration](../../driver/config.md) for the full option reference
+See [Configuration](/driver/config) for the full option reference
 (category "Debugger").
 
 ## How it works
@@ -115,19 +127,22 @@ mudlib:
 - Prefer loopback-only binding plus an SSH tunnel over exposing it
   directly, even with a password set.
 - Rotate `debugger password` like any other credential.
-- Optionally define `master::valid_debugger(remote_ip)` to add mudlib-side
-  policy (an IP allowlist, logging, rate-limiting) on top of the password
-  check — see [valid_debugger](../../apply/master/valid_debugger). It's
-  consulted once per attach and, if undefined, doesn't change behavior at
-  all — the password/loopback gates above already apply either way.
+- Your master object decides who may attach:
+  [valid_debugger](/apply/master/valid_debugger) is required, and is the
+  place for an IP allowlist, logging or rate-limiting on top of the password
+  check. Without it, nobody can attach.
+- Web pages cannot attach: the debugger refuses any websocket handshake that
+  carries an `Origin` header, which browsers always send and DAP clients never
+  do. Without this, any page open in your browser could reach a loopback
+  debugger port.
 
 ## See Also
 
-- [Configuration](../../driver/config.md) — the `debugger port` /
+- [Configuration](/driver/config) — the `debugger port` /
   `debugger address` / `debugger password` options
-- [valid_debugger](../../apply/master/valid_debugger) — optional
-  mudlib-side veto over attachment
-- [Tracing and Performance Profiling](tracing.md) — a complementary,
-  non-interactive profiling tool
-- [dump_trace](../../efun/internals/dump_trace) — one-shot LPC call stack
+- [valid_debugger](/apply/master/valid_debugger) — the master's say over who
+  may attach
+- [Tracing and Performance Profiling](/concepts/general/tracing) — a
+  complementary, non-interactive profiling tool
+- [dump_trace](/efun/internals/dump_trace) — one-shot LPC call stack
   dump, usable without a debugger attached

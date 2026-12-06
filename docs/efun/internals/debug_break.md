@@ -23,7 +23,7 @@ title: internals / debug_break
     to leave in shipped mudlib code, the same way JavaScript's `debugger;`
     statement is safe in shipped browser code.
 
-    See the [WebSocket LPC Debugger](../../concepts/general/debugger.md)
+    See the [WebSocket LPC Debugger](/concepts/general/debugger)
     guide for how to enable the debugger (`debugger port` in the config
     file).
 

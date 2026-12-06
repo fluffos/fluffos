@@ -165,12 +165,11 @@ void handle_request(const djson& msg) try {
         return;
       }
     }
-    // Optional mudlib-side veto, layered on top of the password/loopback
-    // gates above (DESIGN.md's security model, D8). Permissive when
-    // master::valid_debugger() isn't defined -- same convention as
-    // valid_object() -- so upgrading the driver never silently locks out a
-    // mudlib that already configured "debugger port"/"debugger password"
-    // without expecting a new master apply to exist. Gated on !s.attached:
+    // The mudlib's say, layered on top of the password/loopback gates above
+    // (DESIGN.md's security model, D8). Default DENY, like every other
+    // sensitive master gate (valid_ffi): an attached debugger reads any file
+    // and any object's variables, so a mudlib must opt in by defining
+    // master::valid_debugger(). Gated on !s.attached:
     // handle_request() doesn't otherwise reject a redundant second `attach`
     // on an already-attached session, and that path can run from inside the
     // stop loop (a nested eval_instruction(), safe per DESIGN.md §2.1) --
@@ -179,10 +178,19 @@ void handle_request(const djson& msg) try {
       vm::CallResult mret =
           vm::Call(vm::Value::str_constant(s.client_addr.c_str())).safe_apply_master(
               APPLY_VALID_DEBUGGER);
-      // Permissive only when valid_debugger() is not defined; an apply that
-      // errors denies, like every other master gate.
-      if (mret.status() != vm::CallResult::kNotFound &&
-          !master_approved(mret, "valid_debugger")) {
+      if (mret.status() == vm::CallResult::kNotFound) {
+        debug_message(
+            "Debugger: attach from %s denied: the master object does not define "
+            "valid_debugger(string remote_ip). Define it (returning 1 to allow) to use "
+            "the debugger.\n",
+            s.client_addr.c_str());
+        send_response(msg, false, nullptr,
+                      "attach denied: the mud's master object must define valid_debugger()");
+        transport_kill_client(true);
+        return;
+      }
+      // An apply that errors, or returns 0 (or a promise), denies.
+      if (!master_approved(mret, "valid_debugger")) {
         debug_message("Debugger: attach denied by master::valid_debugger() for %s.\n",
                       s.client_addr.c_str());
         send_response(msg, false, nullptr, "attach denied");
