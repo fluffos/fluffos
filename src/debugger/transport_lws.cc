@@ -30,6 +30,22 @@ int dap_callback(struct lws* wsi, enum lws_callback_reasons reason, void* /*user
                  size_t len) {
   auto& s = g_session;
   switch (reason) {
+    case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION:
+      // Refuse any handshake carrying an Origin header before the upgrade
+      // completes. Browsers always send one, DAP clients (the VS Code
+      // extension, tools/dap-ws-bridge.js, nvim-dap) never do -- and without
+      // this, any web page the developer opened could
+      // `new WebSocket("ws://127.0.0.1:PORT", "dap")`, attach under the
+      // default loopback/no-password config, read any mudlib file and freeze
+      // the mud. The peer address can't tell them apart: it is 127.0.0.1 for
+      // both (DNS rebinding included).
+      if (lws_hdr_total_length(wsi, WSI_TOKEN_ORIGIN) > 0) {
+        char origin[128] = {0};
+        lws_hdr_copy(wsi, origin, sizeof(origin), WSI_TOKEN_ORIGIN);
+        debug_message("Debugger: refused a connection from a web page (Origin: %s).\n", origin);
+        return -1;
+      }
+      break;
     case LWS_CALLBACK_ESTABLISHED:
       if (s.client) {
         // Single-client policy: reject the newcomer, keep the session.

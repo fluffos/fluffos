@@ -147,6 +147,31 @@ function connectWS(port, subprotocol) {
   });
 }
 
+// A raw websocket upgrade with extra headers; resolves to the response head
+// ('' if the server closed without answering). Used for handshakes the
+// driver must refuse, where WSClient would throw.
+function rawUpgrade(port, subprotocol, extraHeaders) {
+  return new Promise((resolve) => {
+    const sock = net.connect(port, '127.0.0.1', () => {
+      const key = crypto.randomBytes(16).toString('base64');
+      sock.write(
+        `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\n` +
+        `Connection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\n` +
+        `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: ${subprotocol}\r\n` +
+        `${extraHeaders}\r\n`);
+    });
+    let head = '';
+    const done = () => { try { sock.destroy(); } catch (_) {} resolve(head); };
+    sock.on('data', (d) => {
+      head += d.toString('latin1');
+      if (head.includes('\r\n\r\n')) done();
+    });
+    sock.on('close', done);
+    sock.on('error', done);
+    setTimeout(done, 5000);
+  });
+}
+
 // ---- minimal DAP request/response/event client --------------------------
 
 class DapClient {
@@ -245,6 +270,15 @@ async function main() {
     process.exit(2);
   }
   check('debugger listener came up', driverLog.includes(`Debugger: listening on 127.0.0.1:${DEBUGGER_PORT}`));
+
+  // 0. a browser-originated handshake (any Origin header) is refused before
+  // the upgrade: otherwise any web page could attach under the default
+  // loopback/no-password config.
+  {
+    const head = await rawUpgrade(DEBUGGER_PORT, 'dap', 'Origin: http://evil.example\r\n');
+    check('a handshake from a web page (Origin header) is refused', !/HTTP\/1\.1 101/.test(head));
+    check('the refusal is logged', await waitFor(() => driverLog.includes('Debugger: refused a connection from a web page'), 5000));
+  }
 
   // 1. bad token is rejected, and the connection is actually closed (not
   // just told "no") -- this is the exact race tools/dap-smoke.js's driver
