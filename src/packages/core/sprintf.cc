@@ -55,6 +55,7 @@
 
 #include "packages/core/sprintf.h"
 
+#include <new>  // for placement new (sprintf_state_t)
 #include <unicode/brkiter.h>
 
 #if defined(F_SPRINTF) || defined(F_PRINTF)
@@ -133,9 +134,8 @@ using format_info = unsigned int;
 
 #define ADD_CHAR(x)                                                                            \
   {                                                                                            \
-    const auto max_string_length = CONFIG_INT(__MAX_STRING_LENGTH__);                          \
-    if (sprintf_state->obuff.real_size == max_string_length) SPRINTF_ERROR(ERR_BUFF_OVERFLOW); \
-    outbuf_addchar(&(sprintf_state->obuff), x);                                                \
+    if (sprintf_state->obuff.full()) SPRINTF_ERROR(ERR_BUFF_OVERFLOW);                        \
+    sprintf_state->obuff.append(static_cast<char>(x));                                         \
   }
 
 #define GET_NEXT_ARG                                                       \
@@ -215,9 +215,6 @@ static void pop_sprintf_state() {
   state = sprintf_state;
   sprintf_state = sprintf_state->next;
 
-  if (state->obuff.buffer) {
-    FREE_MSTR(state->obuff.buffer);
-  }
   while (state->csts) {
     cst* next = state->csts->next;
     if (!(state->csts->info & INFO_COLS) && state->csts->d.tab) {
@@ -238,15 +235,15 @@ static void pop_sprintf_state() {
     free_svalue(&(state->clean), "pop_sprintf_state");
   }
 
+  state->~sprintf_state_t();  // frees the output still held (an error unwind)
   FREE(state);
 }
 
 static void push_sprintf_state() {
   sprintf_state_t* state;
 
-  state = reinterpret_cast<sprintf_state_t*>(
-      DMALLOC(sizeof(sprintf_state_t), TAG_TEMPORARY, "push_sprintf_state"));
-  outbuf_zero(&(state->obuff));
+  state = new (DMALLOC(sizeof(sprintf_state_t), TAG_TEMPORARY, "push_sprintf_state"))
+      sprintf_state_t();
   state->csts = nullptr;
   state->cur_arg = -1;
   state->clean.type = T_NUMBER;
@@ -320,10 +317,10 @@ static void sprintf_error(int which, const char* premade) {
 static void add_space(outbuffer_t* outbuf, int indent) {
   int l;
 
-  if ((l = outbuf_extend(outbuf, indent))) {
-    memset(outbuf->buffer + outbuf->real_size, ' ', l);
-    *(outbuf->buffer + outbuf->real_size + l) = 0;
-    outbuf->real_size += l;
+  char* p = outbuf->reserve_tail(indent, &l);
+  if (l) {
+    memset(p, ' ', l);
+    outbuf->commit(l);
   }
 }
 
@@ -561,17 +558,13 @@ static void add_pad(pad_info_t* pad, int width, bool start_from_right) {
 
   // Use whitespace by default.
   if (!pad || !pad->len) {
-    char* p;
-
-    if (outbuf_extend(&(sprintf_state->obuff), output_len) < output_len) {
+    int got;
+    char* p = sprintf_state->obuff.reserve_tail(output_len, &got);
+    if (got < output_len) {
       SPRINTF_ERROR(ERR_BUFF_OVERFLOW);
     }
-
-    p = sprintf_state->obuff.buffer + sprintf_state->obuff.real_size;
-    sprintf_state->obuff.real_size += output_len;
-    p[output_len] = 0;
-
     memset(p, ' ', output_len);
+    sprintf_state->obuff.commit(output_len);
     return;
   }
 
@@ -626,24 +619,23 @@ static void add_pad(pad_info_t* pad, int width, bool start_from_right) {
   }
   output_len = pad_result.length();
 
-  if (outbuf_extend(&(sprintf_state->obuff), output_len) < output_len) {
+  int got;
+  char* p = sprintf_state->obuff.reserve_tail(output_len, &got);
+  if (got < output_len) {
     SPRINTF_ERROR(ERR_BUFF_OVERFLOW);
   }
-
-  auto* p = sprintf_state->obuff.buffer + sprintf_state->obuff.real_size;
-  sprintf_state->obuff.real_size += output_len;
-  p[output_len] = 0;
-
   memcpy(p, pad_result.c_str(), output_len);
+  sprintf_state->obuff.commit(output_len);
 }
 
 static void add_nstr(const char* str, int len) {
-  if (outbuf_extend(&(sprintf_state->obuff), len) < len) {
+  int got;
+  char* p = sprintf_state->obuff.reserve_tail(len, &got);
+  if (got < len) {
     SPRINTF_ERROR(ERR_BUFF_OVERFLOW);
   }
-  memcpy(sprintf_state->obuff.buffer + sprintf_state->obuff.real_size, str, len);
-  sprintf_state->obuff.real_size += len;
-  sprintf_state->obuff.buffer[sprintf_state->obuff.real_size] = 0;
+  memcpy(p, str, len);
+  sprintf_state->obuff.commit(len);
 }
 
 /*
@@ -804,13 +796,14 @@ static int add_table(cst** table) {
 } /* end of add_table() */
 
 static int get_curpos() {
-  char *p1, *p2;
-  if (!sprintf_state->obuff.buffer) {
+  const char *p1, *p2;
+  const char* const start = sprintf_state->obuff.data();
+  if (!start) {
     return 0;
   }
-  p1 = sprintf_state->obuff.buffer + sprintf_state->obuff.real_size - 1;
+  p1 = start + sprintf_state->obuff.size() - 1;
   p2 = p1;
-  while (p2 > sprintf_state->obuff.buffer && *p2 != '\n') {
+  while (p2 > start && *p2 != '\n') {
     p2--;
   }
 
@@ -1116,13 +1109,12 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
         if ((finfo & INFO_T) == INFO_T_LPC) {
           outbuffer_t outbuf;
 
-          outbuf_zero(&outbuf);
           svalue_to_string(carg, &outbuf, 0, 0, 0);
-          outbuf_fix(&outbuf);
+          char* const text = outbuf.release();
 
           sprintf_state->clean.type = T_STRING;
           sprintf_state->clean.subtype = STRING_MALLOC;
-          sprintf_state->clean.u.string = outbuf.buffer;
+          sprintf_state->clean.u.string = text ? text : string_copy("", "sprintf %O");
           carg = &(sprintf_state->clean);
           finfo ^= INFO_T_LPC;
           finfo |= INFO_T_STRING;
@@ -1443,9 +1435,7 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
     }
   } /* end of for (fpos=0; 1; fpos++) */
 
-  outbuf_fix(&sprintf_state->obuff);
-  retvalue = sprintf_state->obuff.buffer;
-  sprintf_state->obuff.buffer = nullptr;
+  retvalue = sprintf_state->obuff.release();
   return retvalue; /* the DEFER above calls pop_sprintf_state */
 } /* end of string_print_formatted() */
 

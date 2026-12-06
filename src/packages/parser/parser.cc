@@ -3798,7 +3798,6 @@ vm::Value f_parse_dump(vm::EfunArgs&) {
   int i;
   outbuffer_t ob;
 
-  outbuf_zero(&ob);
   for (i = 0; i < VERB_HASH_SIZE; i++) {
     verb_t* v;
 

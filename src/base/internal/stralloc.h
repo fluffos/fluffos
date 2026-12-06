@@ -32,7 +32,8 @@ char* int_alloc_cstring(const char*);
 #define alloc_cstring(x, y) int_alloc_cstring(x)
 #endif
 
-struct outbuffer_t;
+class LPCStringBuilder;
+using outbuffer_t = LPCStringBuilder;
 
 /* ref-count debugging code */
 #undef NOISY_DEBUG
