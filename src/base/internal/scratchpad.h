@@ -171,8 +171,9 @@ ScratchStats scratch_stats();
 
 // mud_status() reporting line(s); returns retained heap bytes.
 #include <cstdint>
-struct outbuffer_t;
-uint64_t scratchpad_status(struct outbuffer_t* out, int verbose);
+class LPCStringBuilder;
+using outbuffer_t = LPCStringBuilder;
+uint64_t scratchpad_status(outbuffer_t* out, int verbose);
 
 // Test/bench knob: force a chunk payload size (e.g. 400 bytes) to observe
 // worst-case behavior; drops retained chunks and resets the arena.

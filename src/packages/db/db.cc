@@ -535,7 +535,6 @@ vm::Value f_db_status(vm::EfunArgs&) {
   int i;
   outbuffer_t out;
 
-  outbuf_zero(&out);
 
   // Reads every live connection's db->c (via type->status) while the async
   // worker may be mid-execute on one of them. Lock the same way

@@ -1565,7 +1565,6 @@ static void add_svalue_type_name(outbuffer_t* buf, svalue_t* val) {
 
 [[noreturn]] void bad_argument_multiple_types(svalue_t* val, int* types, int arg, int instr) {
   outbuffer_t outbuf;
-  outbuf_zero(&outbuf);
   outbuf_addv(&outbuf, "Bad argument %d to EFUN %s%s\nExpected: ", arg, query_instr_name(instr),
               (instr < EFUN_BASE ? "" : "()"));
 
@@ -1581,14 +1580,12 @@ static void add_svalue_type_name(outbuffer_t* buf, svalue_t* val) {
   outbuf_add(&outbuf, "(");
   svalue_to_string(val, &outbuf, 0, 0, 0);
   outbuf_add(&outbuf, ").\n");
-  outbuf_fix(&outbuf);
-  error_needs_free(outbuf.buffer);
+  error_needs_free(outbuf.release());
 }
 
 [[noreturn]] void bad_argument(svalue_t* val, int type, int arg, int instr) {
   outbuffer_t outbuf;
 
-  outbuf_zero(&outbuf);
   outbuf_addv(&outbuf, "Bad argument %d to %s%s\nExpected: ", arg, query_instr_name(instr),
               (instr < EFUN_BASE ? "" : "()"));
 
@@ -1597,8 +1594,7 @@ static void add_svalue_type_name(outbuffer_t* buf, svalue_t* val) {
   outbuf_add(&outbuf, " Got: ");
   svalue_to_string(val, &outbuf, 0, 0, 0);
   outbuf_add(&outbuf, ".\n");
-  outbuf_fix(&outbuf);
-  error_needs_free(outbuf.buffer);
+  error_needs_free(outbuf.release());
 }
 
 void push_control_stack(int frkind) {
@@ -4897,17 +4893,14 @@ void eval_instruction(char* p) {
           }
           default: {
             outbuffer_t outbuf;
-            outbuf_zero(&outbuf);
             svalue_to_string(sp, &outbuf, 0, 0, 1);
-            outbuf_fix(&outbuf);
+            /* release() hands over a malloced LPC string of exactly the right
+             * size, which becomes the result as is (#1517). */
+            char* const text = outbuf.release();
             free_svalue(sp, "F_TEMPLATE_COERCE");
             sp->type = T_STRING;
             sp->subtype = STRING_MALLOC;
-            /* outbuf_fix() left a malloced LPC string of exactly the right
-             * size (block header in front of the chars), so it becomes the
-             * result as is. Releasing it instead would take FREE_MSTR, never
-             * a plain FREE of the char pointer. */
-            sp->u.string = outbuf.buffer ? outbuf.buffer : string_copy("", "F_TEMPLATE_COERCE");
+            sp->u.string = text ? text : string_copy("", "F_TEMPLATE_COERCE");
             break;
           }
         }

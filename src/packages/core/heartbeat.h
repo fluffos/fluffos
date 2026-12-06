@@ -13,7 +13,9 @@ extern struct object_t* g_current_heartbeat_obj;
 
 int set_heart_beat(struct object_t*, int);
 int query_heart_beat(struct object_t*);
-int heart_beat_status(struct outbuffer_t*, int);
+class LPCStringBuilder;
+using outbuffer_t = LPCStringBuilder;
+int heart_beat_status(outbuffer_t*, int);
 struct array_t* get_heart_beats();
 
 // Used by backend.cc

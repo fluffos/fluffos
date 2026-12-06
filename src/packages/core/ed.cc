@@ -3186,9 +3186,7 @@ static void print_help2() {
 static char* object_ed_results() {
   char* ret;
 
-  outbuf_fix(&current_ed_results);
-  ret = current_ed_results.buffer;
-  outbuf_zero(&current_ed_results);
+  ret = current_ed_results.release();
 
   return ret;
 }
@@ -3235,8 +3233,9 @@ static void object_free_ed_buffer() {
 }
 
 char* object_ed_start(object_t* ob, const char* fname, int restricted, int scroll_lines) {
-  /* ensure that the result buffer is initialized */
-  outbuf_zero(&current_ed_results);
+  /* drop anything left by a command that errored before its results were
+   * collected */
+  current_ed_results.clear();
 
   regexp_user = ED_REGEXP;
   current_ed_buffer = add_ed_buffer(ob);
@@ -3304,11 +3303,7 @@ void object_save_ed_buffer(object_t* ob) {
     }
   }
   free_ed_buffer(current_editor);
-  outbuf_fix(&current_ed_results);
-  if (current_ed_results.buffer) {
-    FREE_MSTR(current_ed_results.buffer);
-  }
-  outbuf_zero(&current_ed_results);
+  current_ed_results.clear();
 }
 
 int object_ed_mode(object_t* ob) {

@@ -8,7 +8,6 @@
 vm::Value f_debug_info(vm::EfunArgs&, LPC_INT flag, object_t* target) {
   outbuffer_t out;
 
-  outbuf_zero(&out);
   switch (flag) {
     case 0: {
       int i, flags;
@@ -193,13 +192,10 @@ vm::Value f_dump_stralloc(vm::EfunArgs&, vm::StringArg file) {
   }
 
   outbuffer_t out;
-  outbuf_zero(&out);
 
   dump_stralloc(&out);
 
-  outbuf_fix(&out);
-
-  fputs(out.buffer, fp);
+  fputs(out.c_str(), fp);
   fclose(fp);
 
   return outbuf_value(&out);

@@ -4,10 +4,16 @@
 #include "base/internal/file.h"
 #include "base/internal/port.h"
 #include "base/internal/strput.h"
+#include "base/internal/outbuf.h"
+#include "base/internal/rc.h"
+#include "base/internal/stats.h"
+#include "base/internal/stralloc.h"
 
 #include <ctime>
 #include <set>
+#include <cstring>
 #include <string>
+#include <utility>
 
 // legal_path() is the driver's path sanitizer: everything reachable from LPC
 // file efuns goes through it, but only its happy path was exercised.
@@ -177,4 +183,128 @@ TEST(PortDir, CurrentDirIsAnAbsolutePath) {
   // a buffer that cannot hold the path fails instead of overflowing
   char tiny[2] = {};
   EXPECT_EQ(nullptr, get_current_dir(tiny, sizeof(tiny)));
+}
+
+// ---------------------------------------------------------------------------
+// LPCStringBuilder (base/internal/outbuf.h): text built straight into a
+// malloced LPC string, handed over without a copy, freed by its destructor.
+
+class LPCStringBuilderTest : public ::testing::Test {
+ protected:
+  static void SetUpTestSuite() {
+    static bool initialized = false;
+    if (!initialized) {
+      config_init();
+      init_strings();
+      initialized = true;
+    }
+  }
+  void SetUp() override {
+    saved_max_ = CONFIG_INT(__MAX_STRING_LENGTH__);
+    strings_before_ = allocd_strings;
+  }
+  void TearDown() override {
+    CONFIG_INT(__MAX_STRING_LENGTH__) = saved_max_;
+    // Every builder in the test has been destroyed or released and freed:
+    // no LPC string outlives it.
+    EXPECT_EQ(strings_before_, allocd_strings);
+  }
+  int saved_max_ = 0;
+  uint64_t strings_before_ = 0;
+};
+
+TEST_F(LPCStringBuilderTest, EmptyBuilderHasNoText) {
+  LPCStringBuilder sb;
+  EXPECT_TRUE(sb.empty());
+  EXPECT_EQ(0, sb.size());
+  EXPECT_STREQ("", sb.c_str());
+  EXPECT_EQ(nullptr, sb.data());
+  EXPECT_EQ("", sb.view());
+  EXPECT_EQ(nullptr, sb.release());  // nothing written: no string
+}
+
+TEST_F(LPCStringBuilderTest, ReleaseHandsOverAnExactlySizedLPCString) {
+  LPCStringBuilder sb;
+  sb.append("abc");
+  sb.append('-');
+  sb.appendf("%d/%s", 42, "x");
+  outbuf_add(&sb, "!");
+  outbuf_addv(&sb, "[%02d]", 7);
+  EXPECT_EQ("abc-42/x![07]", sb.view());
+
+  char* s = sb.release();
+  ASSERT_NE(nullptr, s);
+  EXPECT_STREQ("abc-42/x![07]", s);
+  EXPECT_EQ(sizeof("abc-42/x![07]") - 1, MSTR_SIZE(s));  // trimmed to the text
+  EXPECT_TRUE(sb.empty());             // the builder no longer owns it
+  EXPECT_EQ(nullptr, sb.release());
+  FREE_MSTR(s);
+}
+
+TEST_F(LPCStringBuilderTest, DestructorAndClearFreeTheText) {
+  uint64_t const before = allocd_strings;
+  {
+    LPCStringBuilder sb;
+    sb.append("owned");
+    EXPECT_EQ(before + 1, allocd_strings);
+  }
+  EXPECT_EQ(before, allocd_strings);
+
+  LPCStringBuilder sb;
+  sb.append("cleared");
+  sb.clear();
+  EXPECT_EQ(before, allocd_strings);
+  EXPECT_TRUE(sb.empty());
+  sb.append("again");  // usable after clear()
+  EXPECT_EQ("again", sb.view());
+}
+
+TEST_F(LPCStringBuilderTest, MovingTransfersOwnership) {
+  LPCStringBuilder a;
+  a.append("one");
+  LPCStringBuilder b(std::move(a));
+  EXPECT_TRUE(a.empty());  // NOLINT(bugprone-use-after-move): defined empty
+  EXPECT_EQ("one", b.view());
+
+  LPCStringBuilder c;
+  c.append("two");
+  c = std::move(b);  // c's old text is freed (checked in TearDown)
+  EXPECT_EQ("one", c.view());
+  EXPECT_TRUE(b.empty());  // NOLINT(bugprone-use-after-move)
+}
+
+TEST_F(LPCStringBuilderTest, StopsAtTheMaximumStringLength) {
+  CONFIG_INT(__MAX_STRING_LENGTH__) = 10;
+  LPCStringBuilder sb;
+  sb.append("0123456");
+  EXPECT_FALSE(sb.full());
+  sb.append("789abc");  // only "789" fits
+  EXPECT_EQ("0123456789", sb.view());
+  EXPECT_TRUE(sb.full());
+  sb.append('z');
+  sb.appendf("%s", "more");
+  EXPECT_EQ("0123456789", sb.view());
+
+  int got = -1;
+  sb.reserve_tail(5, &got);
+  EXPECT_EQ(0, got);
+}
+
+TEST_F(LPCStringBuilderTest, ReserveTailAndCommitWriteInPlace) {
+  LPCStringBuilder sb;
+  sb.append("ab");
+  int got = 0;
+  char* p = sb.reserve_tail(3, &got);
+  ASSERT_EQ(3, got);
+  memcpy(p, "cde", 3);
+  sb.commit(3);
+  EXPECT_EQ("abcde", sb.view());
+  EXPECT_STREQ("abcde", sb.c_str());  // commit keeps it NUL-terminated
+
+  CONFIG_INT(__MAX_STRING_LENGTH__) = 8;
+  p = sb.reserve_tail(10, &got);  // only 3 more fit
+  EXPECT_EQ(3, got);
+  memset(p, 'x', got);
+  sb.commit(got);
+  EXPECT_EQ("abcdexxx", sb.view());
 }

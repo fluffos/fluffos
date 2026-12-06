@@ -167,7 +167,6 @@ static int print_cache_stats(outbuffer_t* ob, int verbose) {
 vm::Value f_cache_stats(vm::EfunArgs&) {
   outbuffer_t ob;
 
-  outbuf_zero(&ob);
   print_cache_stats(&ob, 1);
   return outbuf_value(&ob);
 }
@@ -846,7 +845,6 @@ vm::Value f_lower_case(vm::EfunArgs& f, vm::StringArg arg) {
 vm::Value f_malloc_status(vm::EfunArgs&) {
   outbuffer_t ob;
 
-  outbuf_zero(&ob);
   outbuf_add(&ob, "Using system malloc");
 #ifdef DEBUGMALLOC
   outbuf_add(&ob, ", wrapped with debugmalloc");
@@ -1395,7 +1393,6 @@ vm::Value f_mud_status(vm::EfunArgs&, LPC_INT verbose_arg) {
   int verbose = 0;
   outbuffer_t ob;
 
-  outbuf_zero(&ob);
   verbose = verbose_arg;
 
   if (verbose) {
@@ -3059,7 +3056,6 @@ vm::Value f_write_file(vm::EfunArgs&, vm::StringArg file, vm::StringArg str, LPC
 vm::Value f_dump_file_descriptors(vm::EfunArgs&) {
   outbuffer_t out;
 
-  outbuf_zero(&out);
   outbuf_add(&out, "ERROR: dump_file_descriptors is no longer supported.");
   return outbuf_value(&out);
 }

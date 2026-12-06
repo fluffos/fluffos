@@ -49,7 +49,7 @@
 #if (defined(DEBUGMALLOC) && defined(DEBUGMALLOC_EXTENSIONS))
 
 void mark_svalue(struct svalue_t*);
-void check_string_stats(struct outbuffer_t*);
+void check_string_stats(outbuffer_t*);
 
 outbuffer_t out;
 
@@ -123,7 +123,7 @@ char* dump_debugmalloc(const char* tfn, int mask) {
   md_node_t* entry;
   FILE* fp;
 
-  outbuf_zero(&out);
+  out.clear();
   vm::Value fnv = check_valid_path(tfn, current_object, "debugmalloc", 1);
   if (!fnv.is(T_STRING)) {
     error("Invalid path '%s' for writing.\n", tfn);
@@ -161,8 +161,7 @@ char* dump_debugmalloc(const char* tfn, int mask) {
   if (chunks) {
     outbuf_addv(&out, "ave. bytes per chunk = %7.2f\n", (double)total / chunks);
   }
-  outbuf_fix(&out);
-  return out.buffer;
+  return out.release();
 }
 #endif
 
@@ -504,7 +503,7 @@ vm::Value check_all_blocks(int flag) {
   malloc_block_t* msbl;
   extern svalue_t apply_ret_value;
 
-  outbuf_zero(&out);
+  out.clear();
   if (!(flag & 2)) {
     outbuf_add(&out, "Performing memory tests ...\n");
   }
@@ -543,7 +542,7 @@ vm::Value check_all_blocks(int flag) {
           msbl = NODET_TO_PTR(entry, malloc_block_t*);
           /* don't give an error for the return value we are
              constructing :) */
-          if (msbl == MSTR_BLOCK(out.buffer)) {
+          if (msbl == MSTR_BLOCK(out.data())) {
             break;
           }
 
@@ -1050,7 +1049,7 @@ vm::Value check_all_blocks(int flag) {
             msbl = NODET_TO_PTR(entry, malloc_block_t*);
             /* don't give an error for the return value we are
                constructing :) */
-            if (msbl == MSTR_BLOCK(out.buffer)) {
+            if (msbl == MSTR_BLOCK(out.data())) {
               break;
             }
 
@@ -1149,9 +1148,7 @@ vm::Value check_all_blocks(int flag) {
     }
     return outbuf_value(&out);
   }
-  if (out.buffer) { /* nothing is added with flag 2 and no flag 1 */
-    FREE_MSTR(out.buffer);
-  }
+  out.clear(); /* nothing is added with flag 2 and no flag 1 */
   return 0;
 }
 

@@ -26,7 +26,9 @@ void* debugcalloc(int, int, int, const char*);
 void debugfree(void*);
 
 void debugmalloc_init(void);
-void dump_malloc_data(struct outbuffer_t*);
+class LPCStringBuilder;
+using outbuffer_t = LPCStringBuilder;
+void dump_malloc_data(outbuffer_t*);
 
 void set_malloc_mask(int);
 char* dump_debugmalloc(const char*, int);
