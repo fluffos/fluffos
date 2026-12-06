@@ -306,6 +306,11 @@ async function main() {
       setTimeout(() => resolve(false), 5000);
     });
     check('rejected client connection is closed', closed);
+    // A password can't be guessed at connection rate: a retry within a
+    // second of a bad token is refused before the upgrade.
+    const retry = await rawUpgrade(DEBUGGER_PORT, 'dap', '');
+    check('a retry right after a bad token is refused', !/HTTP\/1\.1 101/.test(retry));
+    await new Promise((r) => setTimeout(r, 1200));
   }
 
   // 2. real session

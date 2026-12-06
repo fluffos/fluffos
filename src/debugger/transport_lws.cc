@@ -17,6 +17,7 @@
 #include <libwebsockets.h>
 
 #include <cstring>
+#include <ctime>
 
 #include "debugger/debugger.h"
 
@@ -43,6 +44,11 @@ int dap_callback(struct lws* wsi, enum lws_callback_reasons reason, void* /*user
         char origin[128] = {0};
         lws_hdr_copy(wsi, origin, sizeof(origin), WSI_TOKEN_ORIGIN);
         debug_message("Debugger: refused a connection from a web page (Origin: %s).\n", origin);
+        return -1;
+      }
+      if (time(nullptr) - s.last_bad_token < 1) {
+        // A wrong token in the last second: refuse before the upgrade, so a
+        // password can't be guessed at connection rate.
         return -1;
       }
       break;

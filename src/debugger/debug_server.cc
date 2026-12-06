@@ -35,6 +35,18 @@ std::unordered_map<const program_t*, lpc_local_names_t**>& g_local_names =
 
 namespace {
 
+// Compares a client token with the configured secret in time independent of
+// where they first differ, so response timing doesn't leak the password.
+bool token_matches(const std::string& token, const char* secret) {
+  size_t const n = strlen(secret);
+  unsigned char diff = token.size() == n ? 0 : 1;
+  for (size_t i = 0; i < n; i++) {
+    diff |= static_cast<unsigned char>(secret[i]) ^
+            static_cast<unsigned char>(i < token.size() ? token[i] : 0);
+  }
+  return diff == 0;
+}
+
 bool is_loopback(const char* addr) {
   return !strcmp(addr, "127.0.0.1") || !strcmp(addr, "::1") || !strcmp(addr, "localhost");
 }
@@ -158,8 +170,9 @@ void handle_request(const djson& msg) try {
     const char* pw = CONFIG_STR(__RC_DEBUGGER_PASSWORD__);
     if (pw && *pw) {
       std::string token = args.value("token", "");
-      if (token != pw) {
+      if (!token_matches(token, pw)) {
         debug_message("Debugger: attach rejected (bad token).\n");
+        s.last_bad_token = time(nullptr);  // throttles the next attempt
         send_response(msg, false, nullptr, "authentication failed");
         transport_kill_client(true);
         return;

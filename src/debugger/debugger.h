@@ -135,6 +135,7 @@ struct Session {
   size_t outq_bytes = 0;            // bytes queued in outq (capped: kMaxOutqBytes)
   int pre_auth_msgs = 0;            // messages received before a successful attach
   int bad_msgs_logged = 0;          // unparseable-message log lines this connection
+  int64_t last_bad_token = 0;       // time of the last failed token: throttles retries
   bool pending_close = false;       // close once outq drains (see transport_kill_client)
 
   // ---- session ----
