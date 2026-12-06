@@ -280,6 +280,18 @@ async function main() {
     check('the refusal is logged', await waitFor(() => driverLog.includes('Debugger: refused a connection from a web page'), 5000));
   }
 
+  // 0b. an unauthenticated connection cannot keep the driver busy: past a
+  // small number of messages without a successful attach it is closed.
+  {
+    const flood = new DapClient(await connectWS(DEBUGGER_PORT, 'dap'));
+    const closed = new Promise((resolve) => {
+      flood.ws.onClose = () => resolve(true);
+      setTimeout(() => resolve(false), 5000);
+    });
+    for (let i = 0; i < 40; i++) flood.send('initialize', {});
+    check('a client flooding requests without attaching is closed', await closed);
+  }
+
   // 1. bad token is rejected, and the connection is actually closed (not
   // just told "no") -- this is the exact race tools/dap-smoke.js's driver
   // counterpart (src/debugger/transport_lws.cc) must get right: the reject

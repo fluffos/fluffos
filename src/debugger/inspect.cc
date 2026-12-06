@@ -584,9 +584,12 @@ bool sanitize_mudlib_path(const std::string& in, std::string& rel) {
   return true;
 }
 
+// The driver chdir()s into "mudlib directory" at boot (mainlib.cc), so the
+// mudlib root is the current directory -- exactly how the file efuns resolve
+// paths. (Prefixing the configured directory again broke a relative one such
+// as "../lib", which resolved to "../lib/../lib/...".)
 std::string mudlib_real_path(const std::string& rel) {
-  const char* root = CONFIG_STR(__MUD_LIB_DIR__);
-  std::string real = root ? root : ".";
+  std::string real = ".";
   if (!rel.empty()) {
     real += "/";
     real += rel;
@@ -935,7 +938,19 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
     err = "invalid path";
     return false;
   }
-  std::ifstream f(mudlib_real_path(rel), std::ios::binary);
+  std::string const real = mudlib_real_path(rel);
+  // Size check BEFORE reading: this runs on the main thread, and reading a
+  // huge file just to reject it would stall the mud.
+  struct stat st;
+  if (stat(real.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    err = "cannot open file";
+    return false;
+  }
+  if (static_cast<uint64_t>(st.st_size) > kMaxSourceBytes) {
+    err = "file too large";
+    return false;
+  }
+  std::ifstream f(real, std::ios::binary);
   if (!f) {
     err = "cannot open file";
     return false;
@@ -943,7 +958,7 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
   std::ostringstream ss;
   ss << f.rdbuf();
   out = ss.str();
-  if (out.size() > kMaxSourceBytes) {
+  if (out.size() > kMaxSourceBytes) {  // grew between the stat and the read
     err = "file too large";
     return false;
   }

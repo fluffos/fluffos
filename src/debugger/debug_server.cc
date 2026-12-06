@@ -373,9 +373,18 @@ void update_flags() {
 }
 
 void dispatch_message(const std::string& text) {
+  auto& s = g_session;
+  if (!s.authed && ++s.pre_auth_msgs > kMaxPreAuthMsgs) {
+    debug_message("Debugger: closing client that sent %d messages without attaching.\n",
+                  s.pre_auth_msgs);
+    transport_kill_client(false);
+    return;
+  }
   djson msg = djson::parse(text, nullptr, false);
   if (msg.is_discarded() || !msg.is_object()) {
-    debug_message("Debugger: ignoring unparseable message.\n");
+    if (s.bad_msgs_logged++ < kMaxBadMsgLogs) {
+      debug_message("Debugger: ignoring unparseable message.\n");
+    }
     return;
   }
   if (json_str(msg, "type", "") == "request") {
@@ -390,6 +399,9 @@ void on_client_established(struct lws* wsi) {
   s.connect_time = time(nullptr);
   s.inbuf.clear();
   s.outq.clear();
+  s.outq_bytes = 0;
+  s.pre_auth_msgs = 0;
+  s.bad_msgs_logged = 0;
   s.pending_close = false;
   char addr[64] = {0};
   lws_get_peer_simple(wsi, addr, sizeof(addr));

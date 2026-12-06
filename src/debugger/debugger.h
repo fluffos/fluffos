@@ -112,6 +112,13 @@ struct VarHandle {
 constexpr int kHandleBase = 1000;
 constexpr int kPollEvery = 65536;     // instructions between transport polls
 constexpr int kAuthTimeoutSecs = 10;  // ws connect -> successful attach
+// A client that stops reading its responses must not grow the driver without
+// bound; one variables page or source file is far below this.
+constexpr size_t kMaxOutqBytes = 64u << 20;
+// Before attach a client may only initialize and attach; a handful covers any
+// real client, and caps what an unauthenticated connection can make us do.
+constexpr int kMaxPreAuthMsgs = 16;
+constexpr int kMaxBadMsgLogs = 3;  // per connection
 
 struct Session {
   // ---- transport ----
@@ -125,6 +132,9 @@ struct Session {
   int64_t connect_time = 0;
   std::string inbuf;                // ws fragment reassembly
   std::deque<std::string> outq;     // complete outbound DAP messages
+  size_t outq_bytes = 0;            // bytes queued in outq (capped: kMaxOutqBytes)
+  int pre_auth_msgs = 0;            // messages received before a successful attach
+  int bad_msgs_logged = 0;          // unparseable-message log lines this connection
   bool pending_close = false;       // close once outq drains (see transport_kill_client)
 
   // ---- session ----

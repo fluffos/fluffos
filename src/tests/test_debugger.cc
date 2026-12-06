@@ -741,6 +741,20 @@ TEST_F(DebuggerTest, SetVariableKeepsDisplacedValueAliveForAPausedStore) {
   dbg::g_session.handles.clear();
 }
 
+// Review finding: the driver chdir()s into "mudlib directory" at boot, so
+// the mudlib root is the current directory. Prefixing the configured
+// directory again broke any relative one ("../lib" -> "../lib/../lib/...").
+TEST_F(DebuggerTest, SourceRequestResolvesAgainstTheMudlibRootNotTheConfigString) {
+  char* saved = CONFIG_STR(__MUD_LIB_DIR__);
+  static char relative[] = "../no-such-dir-relative-to-the-mudlib";
+  CONFIG_STR(__MUD_LIB_DIR__) = relative;
+  std::string content, err;
+  bool const ok = dbg::read_mudlib_file("/single/master.lpc", content, err);
+  CONFIG_STR(__MUD_LIB_DIR__) = saved;
+  EXPECT_TRUE(ok) << err;
+  EXPECT_NE(content.find("valid_debugger"), std::string::npos);
+}
+
 // Regression: a client-supplied array element name whose digits overflow an
 // int ("[99999999999]") must be rejected cleanly, not throw. parse_index_name
 // used std::stoi, which throws std::out_of_range here; that exception would

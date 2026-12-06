@@ -75,6 +75,7 @@ int dap_callback(struct lws* wsi, enum lws_callback_reasons reason, void* /*user
           lwsl_warn("debugger: ws write failed (%d)\n", m);
           return -1;
         }
+        s.outq_bytes -= msg.size();
         s.outq.pop_front();
       }
       if (!s.outq.empty()) {
@@ -203,6 +204,15 @@ void transport_send(const djson& msg) {
   auto& s = g_session;
   // `replace` keeps invalid UTF-8 from mudlib strings from throwing.
   s.outq.push_back(msg.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+  s.outq_bytes += s.outq.back().size();
+  if (s.outq_bytes > kMaxOutqBytes) {
+    debug_message("Debugger: client is not reading its responses (%zu bytes queued); closing.\n",
+                  s.outq_bytes);
+    s.outq.clear();
+    s.outq_bytes = 0;
+    transport_kill_client(false);
+    return;
+  }
   if (s.client) {
     lws_callback_on_writable(s.client);
   }
