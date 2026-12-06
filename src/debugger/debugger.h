@@ -15,6 +15,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "vm/internal/base/svalue.h"
+
 struct program_t;
 struct object_t;
 struct lpc_local_names_t;
@@ -167,6 +169,17 @@ struct Session {
   // ---- stopped-state handles ----
   std::vector<VarHandle> handles;
 
+  // Compound values setVariable displaced, each holding one reference. A
+  // pause can stop between two instructions while the eval stack holds an
+  // lvalue pointing INTO a container (e.g. &a->item[0] during
+  // `a[0][1] = k`); freeing that container on the write would let the resumed
+  // instruction store into freed memory. So nothing setVariable displaces is
+  // freed while the session lasts: an in-flight store lands in the orphaned
+  // old container, safely. Released by release_displaced() once detached and
+  // idle (never from inside the stop loop); marked for the Debug ref-count
+  // checker via lpc_debugger_held_values().
+  std::vector<svalue_t> displaced;
+
   uint64_t saved_eval = 0;
 };
 
@@ -191,6 +204,7 @@ void update_flags();
 void send_event(const char* event, djson body);
 void enter_stopped(const char* reason, int hit_bp_id, const char* desc, const char* text);
 void detach_client(bool close_socket);
+void release_displaced();  // idle main loop / shutdown only
 
 // ---- breakpoints.cc ----
 std::string canonical_lpc_path(const char* path);

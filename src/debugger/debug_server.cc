@@ -422,6 +422,21 @@ void detach_client(bool close_socket) {
   }
 }
 
+// Release what setVariable displaced (Session::displaced). Only safe with no
+// LPC on the stack: a detach can happen inside the stop loop, and the paused
+// instruction then resumes into these. Called from the main-loop pump, which
+// fires from the idle event loop, and at shutdown.
+void release_displaced() {
+  auto& s = g_session;
+  if (s.attached) {
+    return;  // still in use by this session
+  }
+  for (auto& v : s.displaced) {
+    free_svalue(&v, "debugger displaced");
+  }
+  s.displaced.clear();
+}
+
 void debugger_tick() {
   auto& s = g_session;
   if (s.client && !s.authed && time(nullptr) - s.connect_time > kAuthTimeoutSecs) {
@@ -511,6 +526,8 @@ void lpc_debugger_init() {
   s.pump_ev = event_new(
       g_event_base, -1, EV_PERSIST,
       [](evutil_socket_t, short, void*) {
+        // Main loop, idle: no LPC is on the stack here.
+        dbg::release_displaced();
         dbg::transport_pump();
         dbg::debugger_tick();
       },
@@ -527,6 +544,7 @@ void lpc_debugger_shutdown() {
     return;
   }
   dbg::detach_client(true);
+  dbg::release_displaced();
   if (s.pump_ev) {
     event_free(s.pump_ev);
     s.pump_ev = nullptr;
@@ -650,6 +668,12 @@ lpc_local_names_t** lpc_debugger_local_names(const program_t* prog) {
 }
 
 int lpc_debugger_attached() { return dbg::g_session.attached ? 1 : 0; }
+
+int lpc_debugger_held_values(struct svalue_t** out) {
+  auto& d = dbg::g_session.displaced;
+  *out = d.empty() ? nullptr : d.data();
+  return static_cast<int>(d.size());
+}
 
 int lpc_debugger_wants_local_names() {
   // Deliberately keyed on the raw config value, not g_session.enabled: the

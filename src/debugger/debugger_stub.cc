@@ -16,6 +16,10 @@ void lpc_debugger_on_error(const char* /*err*/, int /*caught*/) {}
 void lpc_debugger_on_program_loaded(program_t* /*prog*/) {}
 void lpc_debugger_on_program_freed(program_t* /*prog*/) {}
 int lpc_debugger_attached() { return 0; }
+int lpc_debugger_held_values(struct svalue_t** out) {
+  *out = nullptr;
+  return 0;
+}
 void lpc_debugger_break() {}
 int lpc_debugger_wants_local_names() { return 0; }
 // Never called: nothing captures names when wants_local_names() is 0.

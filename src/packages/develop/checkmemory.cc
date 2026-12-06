@@ -741,6 +741,13 @@ vm::Value check_all_blocks(int flag) {
     mark_hooks();
     mark_dns_requests();
     mark_promise_queue();
+    {
+      svalue_t* held = nullptr;
+      int const n = lpc_debugger_held_values(&held);
+      for (int k = 0; k < n; k++) {
+        mark_svalue(&held[k]);
+      }
+    }
 #ifdef PACKAGE_FFI
     mark_ffi();
 #endif

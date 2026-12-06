@@ -28,6 +28,12 @@ class DebuggerTest : public ::testing::Test {
 
   void TearDown() override {
     dbg::breakpoints_clear_all();
+    // What a detach followed by the idle main-loop pump does: release the
+    // values setVariable displaced (kept alive for any paused store).
+    bool const was_attached = dbg::g_session.attached;
+    dbg::g_session.attached = false;
+    dbg::release_displaced();
+    dbg::g_session.attached = was_attached;
     clear_state();
   }
 
@@ -688,6 +694,50 @@ TEST_F(DebuggerTest, SetVariableOverCompoundInvalidatesAliasingHandles) {
       {{"variablesReference", inner_ref}, {"name", "[0]"}, {"value", "7"}}, err);
   EXPECT_TRUE(sv.is_null());
 
+  dbg::g_session.handles.clear();
+}
+
+// Review finding (heap use-after-free): a `pause` can stop BETWEEN two
+// instructions while the eval stack holds an lvalue pointing INTO a container
+// -- e.g. &a[0]->item[1] while `a[0][1] = k` is half executed. If setVariable
+// then displaced the container and freed it, the resumed store wrote freed
+// memory. Displaced compound values are now kept (Session::displaced) until
+// the client is gone and the VM is idle (release_displaced()).
+TEST_F(DebuggerTest, SetVariableKeepsDisplacedValueAliveForAPausedStore) {
+  object_t* ob = LoadFixture("mixed *arr = ({ ({9, 10}), 200 });\n",
+                             "dbgtest_setvar_inflight", /*callcreate=*/true);
+  ASSERT_NE(ob, nullptr);
+  svalue_t* arr_sv = fixture_global(ob, "arr");
+  ASSERT_NE(arr_sv, nullptr);
+  array_t* inner = arr_sv->u.arr->item[0].u.arr;
+  svalue_t* in_flight = &inner->item[1];  // what a paused index lvalue holds
+
+  dbg::g_session.handles.push_back({dbg::VarHandle::kArray, 0, arr_sv->u.arr});
+  int outer_ref = dbg::kHandleBase + static_cast<int>(dbg::g_session.handles.size()) - 1;
+  std::string err;
+  dbg::djson body = dbg::set_variable_request(
+      {{"variablesReference", outer_ref}, {"name", "[0]"}, {"value", "42"}}, err);
+  ASSERT_FALSE(body.is_null()) << "err: " << err;
+  EXPECT_EQ(arr_sv->u.arr->item[0].u.number, 42);
+  ASSERT_EQ(dbg::g_session.displaced.size(), 1u);
+
+  // The paused instruction resumes and stores through its lvalue. Without
+  // the fix `inner` is freed here and ASan reports a heap-use-after-free.
+  svalue_t five{};
+  five.type = T_NUMBER;
+  five.u.number = 5;
+  assign_svalue(in_flight, &five);
+  EXPECT_EQ(inner->item[1].u.number, 5);
+
+  // Released only once detached and idle.
+  bool const was_attached = dbg::g_session.attached;
+  dbg::g_session.attached = true;
+  dbg::release_displaced();
+  EXPECT_EQ(dbg::g_session.displaced.size(), 1u) << "kept while a client is attached";
+  dbg::g_session.attached = false;
+  dbg::release_displaced();
+  EXPECT_TRUE(dbg::g_session.displaced.empty());
+  dbg::g_session.attached = was_attached;
   dbg::g_session.handles.clear();
 }
 

@@ -48,6 +48,13 @@ void lpc_debugger_on_error(const char* err, int caught);
 void lpc_debugger_on_program_loaded(program_t* prog);
 void lpc_debugger_on_program_freed(program_t* prog);
 
+// Values the debugger holds references to outside the object graph (the
+// compound values setVariable displaced; see Session::displaced), for the
+// Debug-build ref-count checker's mark phase (packages/develop/checkmemory.cc).
+// Returns how many; *out points at them.
+struct svalue_t;
+int lpc_debugger_held_values(struct svalue_t** out);
+
 // Efun backing (packages/debugger).
 int lpc_debugger_attached();
 void lpc_debugger_break();

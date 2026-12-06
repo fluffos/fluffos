@@ -792,6 +792,13 @@ djson set_variable_request(const djson& args, std::string& err) {
   // write can dangle nothing and must NOT disturb sibling handles (the common
   // "edit several variables in one scope" workflow relies on them surviving).
   bool old_owned_storage = (target->type != T_NUMBER && target->type != T_REAL);
+  if (old_owned_storage) {
+    // Keep the displaced value alive until detach (Session::displaced): the
+    // paused VM may hold an lvalue into it.
+    svalue_t keep;
+    assign_svalue_no_free(&keep, target);
+    g_session.displaced.push_back(keep);
+  }
 
   assign_svalue(target, &new_val);
   free_svalue(&new_val, "dbg setVariable");
