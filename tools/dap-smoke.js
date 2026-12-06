@@ -457,6 +457,96 @@ async function main() {
 
   await c.request('continue', { threadId: 1 });
 
+  // 5c. Stepping, exception stops and pausing a runaway loop, driven through
+  // the first telnet session's `eval` command against
+  // testsuite/clone/dap_fixture.lpc (lines found by their marker comments).
+  {
+    const fixLines = fs.readFileSync(path.join(suiteDir, 'clone/dap_fixture.lpc'), 'utf8').split('\n');
+    const fixLine = (marker) => {
+      const i = fixLines.findIndex((l) => l.includes(marker));
+      if (i < 0) throw new Error('dap-smoke: marker ' + marker + ' not in dap_fixture.lpc');
+      return i + 1;
+    };
+    const topFrame = async () => {
+      const t = await c.request('stackTrace', {});
+      return (t.body && t.body.stackFrames && t.body.stackFrames[0]) || {};
+    };
+    const fixturePath = '/clone/dap_fixture.lpc';
+
+    // A breakpoint in a file nothing has loaded yet stays pending, then binds
+    // (with a `breakpoint` changed event) when the program compiles.
+    c.clearMsgs();
+    const pend = await c.request('setBreakpoints', {
+      source: { path: fixturePath }, breakpoints: [{ line: fixLine('DAP_CALLER_LINE') }],
+    });
+    check('a breakpoint in a not-yet-loaded file is pending (unverified)',
+          pend.success && pend.body.breakpoints[0].verified === false, JSON.stringify(pend.body));
+    telnet.write('eval return "/clone/dap_fixture"->caller()\r\n');
+    const atCaller = await c.event('stopped', 15000).catch(() => null);
+    const bound = c.msgs.find((m) => m.type === 'event' && m.event === 'breakpoint' &&
+                                     m.body.breakpoint.id === pend.body.breakpoints[0].id &&
+                                     m.body.breakpoint.verified === true);
+    check('the pending breakpoint binds when its program loads', !!bound);
+    const f1 = await topFrame();
+    check('it stops at the caller line', !!atCaller && f1.line === fixLine('DAP_CALLER_LINE') &&
+          String(f1.name).startsWith('caller ('), JSON.stringify(f1));
+
+    c.clearMsgs();
+    await c.request('stepIn', { threadId: 1 });
+    await c.event('stopped', 10000).catch(() => null);
+    const f2 = await topFrame();
+    check('stepIn enters the callee', String(f2.name).startsWith('add ('), JSON.stringify(f2));
+
+    c.clearMsgs();
+    await c.request('stepOut', { threadId: 1 });
+    await c.event('stopped', 10000).catch(() => null);
+    const f3 = await topFrame();
+    check('stepOut returns to the caller', String(f3.name).startsWith('caller ('), JSON.stringify(f3));
+
+    let out = '';
+    const onData = (d) => { out += d.toString('latin1'); };
+    telnet.on('data', onData);
+    await c.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [] });
+    await c.request('continue', { threadId: 1 });
+    check('the stepped call completes with the right result', await waitFor(() => out.includes('Result = 50'), 10000), out.slice(-200));
+
+    // Break on an uncaught LPC error.
+    c.clearMsgs();
+    await c.request('setExceptionBreakpoints', { filters: ['uncaught'] });
+    telnet.write('eval "/clone/dap_fixture"->boom()\r\n');
+    const exc = await c.event('stopped', 15000).catch(() => null);
+    check('an uncaught error stops with reason "exception"', !!exc && exc.body.reason === 'exception',
+          JSON.stringify(exc && exc.body));
+    const info = await c.request('exceptionInfo', { threadId: 1 });
+    check('exceptionInfo carries the error text',
+          info.success && String(info.body.description).includes('dap-smoke boom'), JSON.stringify(info.body));
+    await c.request('setExceptionBreakpoints', { filters: [] });
+    await c.request('continue', { threadId: 1 });
+
+    // Pause interrupts a runaway loop -- the case the main-loop pump alone can
+    // never reach -- and a global written at that pause ends the loop.
+    out = '';
+    c.clearMsgs();
+    telnet.write('eval return "/clone/dap_fixture"->spin()\r\n');
+    await sleep(500);
+    await c.request('pause', { threadId: 1 });
+    const paused = await c.event('stopped', 10000).catch(() => null);
+    const t = await c.request('stackTrace', {});
+    const frames = (t.body && t.body.stackFrames) || [];
+    const spinFrame = frames.find((f) => String(f.name).startsWith('spin ('));
+    check('pause stops a runaway loop inside it', !!paused && paused.body.reason === 'pause' && !!spinFrame,
+          JSON.stringify(frames.map((f) => f.name)));
+    if (spinFrame) {
+      const sc = await c.request('scopes', { frameId: spinFrame.id });
+      const g = (sc.body.scopes || []).find((x) => x.name === 'Object variables');
+      const w = await c.request('setVariable', { variablesReference: g.variablesReference, name: 'stop', value: '1' });
+      check('setVariable on a global at a pause point', w.success, JSON.stringify(w));
+    }
+    await c.request('continue', { threadId: 1 });
+    check('the loop ends once the global is set', await waitFor(() => /Result = [0-9]+/.test(out), 10000), out.slice(-200));
+    telnet.removeListener('data', onData);
+  }
+
   // 6. disconnect-while-stopped safety net: arm a pause, let it stop, then
   // kill the client's raw socket (no `disconnect` request) -- the driver
   // must notice via LWS_CALLBACK_CLOSED and resume on its own.

@@ -1,0 +1,29 @@
+// Fixture for tools/dap-smoke.js: code the DAP smoke test drives through the
+// telnet `eval` command so it can exercise stepping, exception stops and
+// pausing a runaway loop against a real driver. The smoke test finds lines by
+// the marker comments, so lines may move freely.
+
+int stop;  // spin() runs until a debugger sets this (dap-smoke: setVariable)
+
+int add(int a, int b) {
+  int sum = a + b;  // DAP_STEP_INTO_TARGET
+  return sum;
+}
+
+int caller() {
+  int x = add(2, 3);  // DAP_CALLER_LINE
+  return x * 10;
+}
+
+void boom() {
+  error("dap-smoke boom\n");  // DAP_BOOM_LINE
+}
+
+int spin() {
+  int i;
+  stop = 0;
+  while (!stop) {  // DAP_SPIN_LINE
+    i++;
+  }
+  return i;
+}
