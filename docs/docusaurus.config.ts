@@ -2,11 +2,90 @@ import { themes as prismThemes } from 'prism-react-renderer';
 import type { Config } from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
 import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const lpcSyntaxPlugin = require('../tools/lpc-syntax/docusaurus-plugin.cjs');
 
 const siteUrl = 'https://www.fluffos.info';
+const docsDir = path.dirname(fileURLToPath(import.meta.url));
+const zhDocsDir = path.join(
+  docsDir,
+  'i18n/zh-CN/docusaurus-plugin-content-docs/current',
+);
+
+function normalizeRoute(route: string): string {
+  if (!route || route === '/') return '/';
+  return `/${route.replace(/^\/+|\/+$/g, '')}/`;
+}
+
+function docRouteFromFile(rootDir: string, filePath: string): string {
+  const rel = path.relative(rootDir, filePath).split(path.sep).join('/');
+  const text = fs.readFileSync(filePath, 'utf8');
+  if (text.startsWith('---')) {
+    const endIdx = text.indexOf('\n---', 3);
+    if (endIdx !== -1) {
+      const fm = text.slice(3, endIdx);
+      const slugMatch = fm.match(/^slug:\s*(.+)$/m);
+      if (slugMatch) {
+        return normalizeRoute(slugMatch[1].trim().replace(/^['"]|['"]$/g, ''));
+      }
+    }
+  }
+  const noExt = rel.replace(/\.mdx?$/i, '');
+  const stripped = noExt.replace(/(^|\/)(index|README)$/i, '');
+  return normalizeRoute(stripped);
+}
+
+function collectMarkdownFiles(
+  rootDir: string,
+  skipTopDirs: Set<string>,
+  skipRootFiles: Set<string>,
+): string[] {
+  const out: string[] = [];
+  if (!fs.existsSync(rootDir)) return out;
+  const walk = (dir: string, isRoot: boolean) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.isDirectory()) {
+        if (isRoot && skipTopDirs.has(ent.name)) continue;
+        walk(path.join(dir, ent.name), false);
+      } else if (/\.(md|mdx)$/i.test(ent.name)) {
+        if (isRoot && skipRootFiles.has(ent.name)) continue;
+        out.push(path.join(dir, ent.name));
+      }
+    }
+  };
+  walk(rootDir, true);
+  return out;
+}
+
+const enDocFiles = collectMarkdownFiles(
+  docsDir,
+  new Set(['node_modules', 'build', '.docusaurus', 'i18n', 'archive', 'static', 'src']),
+  new Set(['CLAUDE.md', 'README.md']),
+);
+const allEnDocRoutes = new Set(
+  enDocFiles.map((f) => docRouteFromFile(docsDir, f)),
+);
+const translatedZhDocRoutes = new Set<string>();
+for (const f of collectMarkdownFiles(zhDocsDir, new Set(), new Set())) {
+  const text = fs.readFileSync(f, 'utf8');
+  const cjkCount = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+  if (cjkCount >= 5) {
+    translatedZhDocRoutes.add(docRouteFromFile(zhDocsDir, f));
+  }
+}
+const untranslatedZhDocRoutes = new Set(
+  [...allEnDocRoutes].filter((r) => !translatedZhDocRoutes.has(r)),
+);
+const efunCategories = new Set(
+  fs
+    .readdirSync(path.join(docsDir, 'efun'), { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name),
+);
 
 const jsonLd = {
   '@context': 'https://schema.org',
@@ -188,7 +267,18 @@ const config: Config = {
             const { defaultCreateSitemapItems, ...rest } = params;
             const items = (await defaultCreateSitemapItems(rest)).filter((item) => {
               const u = item.url.replace(/\/$/, '') || siteUrl;
-              return u !== `${siteUrl}/search` && u !== `${siteUrl}/zh-CN/search`;
+              if (u === `${siteUrl}/search` || u === `${siteUrl}/zh-CN/search`) {
+                return false;
+              }
+              if (item.url.startsWith(`${siteUrl}/zh-CN/`)) {
+                const rel = normalizeRoute(
+                  item.url.slice(`${siteUrl}/zh-CN/`.length),
+                );
+                if (untranslatedZhDocRoutes.has(rel)) {
+                  return false;
+                }
+              }
+              return true;
             });
             const bump = (path: string, priority: number) => {
               for (const item of items) {
@@ -232,7 +322,7 @@ const config: Config = {
             '/llm': ['/llms'],
             '/start': ['/getting-started'],
             '/mudlib-agents': ['/agents'],
-            '/build': ['/build_v2017'],
+            '/build': ['/build_v2017', '/build/build'],
             '/bug': ['/reporting-bugs'],
             '/lpc/dev-environment': ['/dev-environment', '/dev-setup'],
             '/lpmud': [
@@ -243,6 +333,24 @@ const config: Config = {
               '/what-is-lpc',
               '/what-is-mudos',
             ],
+            '/concepts/general/fluffos_driver': ['/concepts/general/MudOSdriver'],
+            '/stdlib/db/database': ['/stdlib/db/database_zh'],
+            '/driver/ffi': ['/driver/ffi-plan'],
+            '/lpc/preprocessor': ['/lpc/preprocessor/README'],
+            '/efun/internals/check_memory': ['/efun/general/check_memory'],
+            '/efun/interactive/act_mxp': ['/efun/general/act_mxp'],
+            '/efun/parsing/parse_add_synonym': ['/efun/general/parse_add_synonym'],
+            '/efun/parsing/parse_remove': ['/efun/general/parse_remove'],
+            '/efun/system/shallow_inherit_list': ['/efun/general/shallow_inherit_list'],
+            '/efun/interactive/start_request_term_type': [
+              '/efun/general/start_request_term_type',
+            ],
+            '/efun/internals': [
+              '/efun/internals/dump_socket_status',
+              '/efun/internals/opcprof',
+              '/efun/internals/swap',
+            ],
+            '/efun/system': ['/efun/system/errorp'],
           };
           const localePrefix = existingPath.startsWith('/zh-CN/')
             ? '/zh-CN'
@@ -251,11 +359,62 @@ const config: Config = {
             ? existingPath.slice(localePrefix.length)
             : existingPath;
           const unprefixed = rawUnprefixed.replace(/\/$/, '') || '/';
+          const redirects: string[] = [];
           const extra = aliases[unprefixed];
-          return extra ? extra.map((from) => localePrefix + from) : undefined;
+          if (extra) {
+            for (const from of extra) {
+              redirects.push(localePrefix + from, `${localePrefix}${from}.html`);
+            }
+          }
+          // Pre-categorized flat efun paths (/efun/<name>.html and
+          // /zh-CN/efun/<name>.html -> /.../efun/<category>/<name>/).
+          const efunMatch = unprefixed.match(/^\/efun\/([^/]+)\/([^/]+)$/);
+          if (efunMatch) {
+            const [, category, name] = efunMatch;
+            // `hash` exists in both crypto/ and strings/; keep crypto/ as target.
+            // Category names (ed, functions, interactive, objects) already own /efun/<name>{/,.html}.
+            if ((name !== 'hash' || category === 'crypto') && !efunCategories.has(name)) {
+              redirects.push(`${localePrefix}/efun/${name}`, `${localePrefix}/efun/${name}.html`);
+            }
+          }
+          return redirects.length > 0 ? redirects : undefined;
         },
       },
     ],
+    function zhUntranslatedCanonicalPlugin() {
+      return {
+        name: 'zh-untranslated-canonical',
+        async postBuild({ outDir, routesPaths }) {
+          const isZhBuild =
+            path.basename(outDir) === 'zh-CN' ||
+            routesPaths.some((r: string) => r.startsWith('/zh-CN/'));
+          if (!isZhBuild) return;
+          for (const rel of untranslatedZhDocRoutes) {
+            const htmlFile = path.join(
+              outDir,
+              rel.replace(/^\/+/, ''),
+              'index.html',
+            );
+            if (!fs.existsSync(htmlFile)) continue;
+            const zhUrl = `${siteUrl}/zh-CN${rel}`;
+            const enUrl = `${siteUrl}${rel}`;
+            const orig = fs.readFileSync(htmlFile, 'utf8');
+            const updated = orig.replace(/<link\b[^>]*>/gi, (tag) => {
+              if (/\bhreflang=["']?zh-CN["']?/i.test(tag)) {
+                return '';
+              }
+              if (/\brel=["']?canonical["']?/i.test(tag) && tag.includes(zhUrl)) {
+                return tag.replace(zhUrl, enUrl);
+              }
+              return tag;
+            });
+            if (updated !== orig) {
+              fs.writeFileSync(htmlFile, updated, 'utf8');
+            }
+          }
+        },
+      };
+    },
     'docusaurus-plugin-image-zoom',
   ],
 
@@ -373,7 +532,7 @@ const config: Config = {
             { label: 'GitHub org', href: 'https://github.com/fluffos' },
             { label: 'Driver repo', href: 'https://github.com/fluffos/fluffos' },
             { label: 'Releases', href: 'https://github.com/fluffos/fluffos/releases' },
-            { label: 'Forum', href: 'https://forum.fluffos.info' },
+            { label: 'Discussions', href: 'https://github.com/fluffos/fluffos/discussions' },
             { label: 'License', to: '/license' },
           ],
         },
