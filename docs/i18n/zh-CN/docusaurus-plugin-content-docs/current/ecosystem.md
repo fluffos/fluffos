@@ -21,7 +21,7 @@ FluffOS 是一个 GitHub **组织**，不是单个仓库。驱动是
 
 - 文档：[https://www.fluffos.info](https://www.fluffos.info)
 - Mudlib 博物馆（浏览器试玩）：[https://mudlibs.fluffos.info/zh/](https://mudlibs.fluffos.info/zh/)
-- 论坛：[https://forum.fluffos.info](https://forum.fluffos.info)
+- 讨论区：[GitHub Discussions](https://github.com/fluffos/fluffos/discussions)
 - 容器：`ghcr.io/fluffos/fluffos:master`
 - Discord：LPC 服务器的 `#fluffos`（[邀请](https://discord.gg/E5ycwE8NCc)）
 - QQ：451819151

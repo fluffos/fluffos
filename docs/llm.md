@@ -105,7 +105,7 @@ repo (change it before a public bind).
 | [fluffos/fluffos-vscode](https://github.com/fluffos/fluffos-vscode) | Editor extension — install: [dev environment](/lpc/dev-environment) |
 | [fluffos/gbk2utf8](https://github.com/fluffos/gbk2utf8) | GBK/GB18030 ↔ UTF-8 when importing a legacy tree |
 | [fluffos/lpc-test](https://github.com/fluffos/lpc-test) | Extra LPC tests — not a game |
-| [fluffos/imud](https://github.com/fluffos/imud) | imud.fluffos.info |
+| [fluffos/imud](https://github.com/fluffos/imud) | Intermud listing server |
 | [fluffos/libtelnet](https://github.com/fluffos/libtelnet), [widecharwidth](https://github.com/fluffos/widecharwidth) | Vendored C libs |
 
 Live games people mention (ThresholdRPG, SWmud, Merentha, Reinos de Leyenda,

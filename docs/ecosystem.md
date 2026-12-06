@@ -23,7 +23,7 @@ Companion sites (not git repos):
 
 - Docs: [https://www.fluffos.info](https://www.fluffos.info)
 - Mudlib Museum (play in browser): [https://mudlibs.fluffos.info](https://mudlibs.fluffos.info)
-- Forum: [https://forum.fluffos.info](https://forum.fluffos.info)
+- Discussions: [GitHub Discussions](https://github.com/fluffos/fluffos/discussions)
 - Container image: `ghcr.io/fluffos/fluffos:master`
 - Discord: `#fluffos` on the [LPC Discord](https://discord.gg/E5ycwE8NCc)
 - QQ: 451819151
