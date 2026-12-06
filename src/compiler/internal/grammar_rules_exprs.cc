@@ -2,6 +2,7 @@
 
 #include "vm/vm.h"
 #include "vm/internal/base/machine.h"
+#include "vm/internal/base/vm_stack.h"
 #include "compiler/internal/compiler.h"
 #include "packages_missing_efuns.autogen.h"
 #include "compiler/internal/lexer.h"
@@ -62,7 +63,11 @@ parse_node_t* rule_expr_or_block_block(decl_t decl_val) {
   return node;
 }
 
-parse_node_t* rule_expr_or_block_expr(parse_node_t* expr) { return insert_pop_value(expr); }
+/* The body of catch(expr), acatch(expr) and time_expression(expr) runs for
+ * its errors / its cost, so error-capable operations are kept. */
+parse_node_t* rule_expr_or_block_expr(parse_node_t* expr) {
+  return insert_pop_value_keep_errors(expr);
+}
 
 void rule_catch(parse_node_t** result, parse_node_t* expr_or_block, LPC_INT saved_context) {
   CREATE_CATCH(*result, expr_or_block);
@@ -72,7 +77,7 @@ void rule_catch(parse_node_t** result, parse_node_t* expr_or_block, LPC_INT save
 
 LPC_INT rule_acatch_context_open() {
   LPC_INT saved = PACK_SAVED_CONTEXT(context, current_type);
-  context = (context & NO_SUSPEND_CONTEXT) | ACATCH_CONTEXT;
+  context = (context & NO_SUSPEND_CONTEXT) | ACATCH_CONTEXT | KEEP_ERRORS_CONTEXT;
   return saved;
 }
 
@@ -200,7 +205,7 @@ LPC_INT rule_efun_override(const ScratchString* identifier) {
     share_and_push_string(identifier->c_str());
     push_malloced_string(add_slash(main_file_name()));
     svalue_t* ret = safe_apply_master_ob(APPLY_VALID_OVERRIDE, 3);
-    if (!MASTER_APPROVED(ret, "valid_override")) {
+    if (!master_approved(ret, "valid_override")) {
       yyerror("Invalid simulated efunction override");
       res = -1;
     }
@@ -213,7 +218,7 @@ LPC_INT rule_efun_override_new() {
   push_constant_string("new");
   push_malloced_string(add_slash(main_file_name()));
   svalue_t* res = safe_apply_master_ob(APPLY_VALID_OVERRIDE, 3);
-  if (!MASTER_APPROVED(res, "valid_override")) {
+  if (!master_approved(res, "valid_override")) {
     yyerror("Invalid simulated efunction override");
     return -1;
   } else {
@@ -457,6 +462,7 @@ void rule_expr_assign(parse_node_t** result, parse_node_t* lval, int opcode, par
         (*result)->l.expr = promote_to_float(rval);
         (*result)->type = TYPE_REAL;
       } else if (lval->type == TYPE_NUMBER && (rval->type == TYPE_REAL || unknown_rhs)) {
+        warn_float_truncated_to_int(rval);
         (*result)->l.expr = promote_to_int(rval);
         (*result)->type = TYPE_NUMBER;
       } else if (opcode == F_ADD_EQ && lval->type == TYPE_BUFFER &&
@@ -956,6 +962,19 @@ void rule_primary_expr_anon_func(parse_node_t** result, func_block_t* saved_bloc
   (*result)->r.expr = block->node;
   (*result)->v.number = arg->num_arg;
   if (current_function_context->bindable) (*result)->v.number |= 0x10000;
+  rule_lambda_scope_close(saved_block);
+}
+
+/* Undo rule_lambda_return_type(): leave the anonymous function's locals
+ * scope and function context. Runs when the anonymous function reduces, and
+ * from grammar.y's %destructor when Bison error recovery discards the
+ * lambda_return_type instead -- which used to leave the scope open and drive
+ * current_number_of_locals negative (pop_n_locals()'s clamp). */
+void rule_lambda_scope_close(func_block_t* saved_block) {
+  if (!saved_block->opened) {
+    return;
+  }
+  saved_block->opened = false;
   free_all_local_names(1);
 
   current_number_of_locals = saved_block->num_local;

@@ -1,0 +1,2 @@
+#define F(a b) ((a) + (b))
+int probe() { return F(1, 2); }

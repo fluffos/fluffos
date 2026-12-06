@@ -33,7 +33,7 @@ and `nosave` in new code.
 | Modifier | Meaning |
 |---|---|
 | `varargs` | Callers may pass fewer arguments than declared; omitted trailing args are `0`. The last declared parameter may be a catch-all with `...`. |
-| `async` | The function body may `await`. The **call site** yields a `promise`, not the declared return type. See [async](async). |
+| `async` | The function body may `await`. The **call site** yields a `promise`, not the declared return type. See [async](/lpc/constructs/async). |
 
 ```c
 public nomask varargs void log(string msg, mixed extra) {
@@ -51,10 +51,10 @@ private nosave object conn;
 `async` applies only to functions (including prototypes). It is not legal
 on variables or in a `modifier_change` block (`async:`). Applies such as
 `create` / `logon` must not be `async` — the driver reads the return
-value immediately. See [async](async).
+value immediately. See [async](/lpc/constructs/async).
 
 ## `ref` is not a storage class
 
 `ref` (and `&`) mark pass-by-reference **parameters**, call-site
 arguments, and `foreach` loop variables. They are not `private`-style
-modifiers. See [ref](ref).
+modifiers. See [ref](/lpc/constructs/ref).

@@ -1,6 +1,7 @@
 #include "base/std.h"
 
 #include "vm/internal/base/machine.h"
+#include "vm/internal/base/vm_stack.h"
 
 #include <stdlib.h>  // for qsort
 #include <cstring>
@@ -88,7 +89,9 @@ static array_t* int_allocate_empty_array(unsigned int n) {
   return p;
 }
 
-array_t* allocate_empty_array(int n) {
+/* The size is an LPC_INT so the check sees the caller's real value: an
+ * int parameter would wrap allocate(0x100000001) to a 1-element array. */
+array_t* allocate_empty_array(LPC_INT n) {
   auto max_array_size = CONFIG_INT(__MAX_ARRAY_SIZE__);
 
   if (n < 0 || n > max_array_size) {
@@ -111,7 +114,7 @@ static array_t* int_allocate_array(unsigned int n) {
   return p;
 }
 
-array_t* allocate_array(int n) {
+array_t* allocate_array(LPC_INT n) {
   array_t* p = allocate_empty_array(n);
 
   while (n--) {
@@ -121,7 +124,7 @@ array_t* allocate_array(int n) {
   return p;
 }
 
-array_t* allocate_array2(int n, svalue_t* svp) {
+array_t* allocate_array2(LPC_INT n, svalue_t* svp) {
   int i;
   array_t* ret;
 
@@ -424,14 +427,18 @@ void implode_array(funptr_t* fptr, array_t* arr, svalue_t* dest, int first_on_st
   int i = 0, n;
   svalue_t* v;
 
+  /* dest is the array's own slot: every path that overwrites it releases
+   * the reference that slot held. */
   if (first_on_stack) {
     if (!(n = arr->size)) {
       *dest = *sp--;
+      free_array(arr);
       return;
     }
   } else {
     if (!(n = arr->size)) {
       *dest = const0;
+      free_array(arr);
       return;
     } else if (n == 1) {
       assign_svalue_no_free(dest, &arr->item[0]);
@@ -449,6 +456,7 @@ void implode_array(funptr_t* fptr, array_t* arr, svalue_t* dest, int first_on_st
     v = call_function_pointer(fptr, 2);
     if (!v) {
       *dest = const0;
+      free_array(arr);
       return;
     }
     if (i < n) {
@@ -465,22 +473,27 @@ void implode_array(funptr_t* fptr, array_t* arr, svalue_t* dest, int first_on_st
  * Slice of an array.
  * It now frees the passed array
  */
-array_t* slice_array(array_t* p, int from, int to) {
+array_t* slice_array(array_t* p, LPC_INT from64, LPC_INT to64) {
   auto max_array_size = CONFIG_INT(__MAX_ARRAY_SIZE__);
 
   int cnt;
   svalue_t *sv1, *sv2;
 
-  if (from < 0) {
-    from = 0;
+  /* Clamp in LPC_INT: narrowing first would wrap a bound past 32 bits back
+   * inside the array. */
+  if (from64 < 0) {
+    from64 = 0;
   }
-  if (to >= p->size) {
-    to = p->size - 1;
+  if (to64 >= p->size) {
+    to64 = p->size - 1;
   }
-  if (from > to) {
+  if (from64 > to64) {
     free_array(p);
     return &the_null_array;
   }
+  /* 0 <= from <= to < p->size from here on */
+  int from = static_cast<int>(from64);
+  int to = static_cast<int>(to64);
 
   if (!(--p->ref)) {
     if (from) {
@@ -598,8 +611,7 @@ void filter_array(svalue_t* arg, int num_arg) {
     svalue_t* v;
     int res = 0, cnt;
     function_to_call_t ftc;
-
-    process_efun_callback(1, &ftc, F_FILTER);
+    process_efun_callback(1, &ftc, F_FILTER, num_arg);
 
     /* allocate a full size array and push it onto the stack so that if an
      * error occurs, it'll get cleaned up.  can't use empty array because
@@ -645,7 +657,7 @@ void filter_string(svalue_t* arg, int num_arg) {
     size = SVALUE_STRLEN(arg);
     str = const_cast<char*>(arg->u.string);
 
-    process_efun_callback(1, &ftc, F_FILTER);
+    process_efun_callback(1, &ftc, F_FILTER, num_arg);
 
     for (cnt = 0; cnt < size; cnt++) {
       push_number(str[cnt]);
@@ -750,40 +762,20 @@ static void unique_array_error_handler(void) {
   FREE((char*)unlist);
 }
 
-void f_unique_array(void) {
-  array_t *v, *ret;
-  long size, i, numkeys = 0, num_arg = st_num_arg;
+vm::Value f_unique_array(vm::EfunArgs&, array_t* v, vm::Arg separator,
+                         std::optional<vm::Arg> skip) {
+  array_t* ret;
+  long size, i, numkeys = 0;
   int* ind;
   svalue_t *skipval, *sv, *svp;
   unique_list_t* unlist;
   unique_t **head, *uptr, *nptr;
-  funptr_t* fptr = nullptr;
-  const char* func;
-
-  size = (v = (sp - num_arg + 1)->u.arr)->size;
+  size = v->size;
   if (!size) {
-    if (num_arg == 3) {
-      free_svalue(sp--, "f_unique_array");
-    }
-    free_svalue(sp--, "f_unique_array");
-    return;
+    return vm::Value::addref(v);
   }
 
-  if (num_arg == 3) {
-    skipval = sp;
-    if ((sp - 1)->type == T_FUNCTION) {
-      fptr = (sp - 1)->u.fp;
-    } else {
-      func = (sp - 1)->u.string;
-    }
-  } else {
-    skipval = &const0;
-    if (sp->type == T_FUNCTION) {
-      fptr = sp->u.fp;
-    } else {
-      func = sp->u.string;
-    }
-  }
+  skipval = skip ? skip->sv() : &const0;
 
   unlist = reinterpret_cast<unique_list_t*>(
       DMALLOC(sizeof(unique_list_t), TAG_TEMPORARY, "f_unique_array:1"));
@@ -797,11 +789,13 @@ void f_unique_array(void) {
   sp->u.error_handler = unique_array_error_handler;
 
   for (i = 0; i < size; i++) {
-    if (fptr) {
+    /* Spec is string | function: resolve the name/funptr at the call site so
+     * apply() is never handed a null (Coverity FORWARD_NULL). */
+    if (separator.is(T_FUNCTION)) {
       push_svalue(v->item + i);
-      sv = call_function_pointer(fptr, 1);
+      sv = call_function_pointer(separator.funptr(), 1);
     } else if (v->item[i].type == T_OBJECT) {
-      sv = apply(func, v->item[i].u.ob, 0, ORIGIN_EFUN);
+      sv = apply(separator.string().c_str(), v->item[i].u.ob, 0, ORIGIN_EFUN);
     } else {
       sv = nullptr;
     }
@@ -853,10 +847,8 @@ void f_unique_array(void) {
   unlist = g_u_list->next;
   FREE((char*)g_u_list);
   g_u_list = unlist;
-  sp--;
-  pop_n_elems(num_arg - 1);
-  free_array(v);
-  sp->u.arr = ret;
+  sp--; /* the error handler slot, without running it */
+  return vm::Value::refed(ret);
 }
 
 /*
@@ -1010,7 +1002,7 @@ void map_array(svalue_t* arg, int num_arg) {
     int cnt;
     svalue_t* v;
 
-    process_efun_callback(1, &ftc, F_MAP);
+    process_efun_callback(1, &ftc, F_MAP, num_arg);
 
     r = int_allocate_array(size);
 
@@ -1195,17 +1187,15 @@ static int sort_array_cmp(const void* vp1, const void* vp2) {
   }
 }
 
-void f_sort_array(void) {
-  svalue_t* arg = sp - st_num_arg + 1;
-  array_t* tmp = arg->u.arr;
-  int num_arg = st_num_arg;
+vm::Value f_sort_array(vm::EfunArgs& f, array_t* arr, vm::Arg how) {
+  check_for_destr(arr);
 
-  check_for_destr(tmp);
-
-  switch (arg[1].type) {
+  switch (how.type()) {
     case T_NUMBER: {
-      tmp = builtin_sort_array(copy_array(tmp), arg[1].u.number);
-      break;
+      /* held while the builtin comparator runs: it error()s on a mixed array */
+      vm::Value sorted = vm::Value::refed(copy_array(arr));
+      builtin_sort_array(sorted->u.arr, how.number());
+      return sorted;
     }
 
     case T_FUNCTION:
@@ -1218,26 +1208,26 @@ void f_sort_array(void) {
        * to it in a global, being careful to save and restore the old
        * value.
        */
-      function_to_call_t ftc, *old_ptr;
-
-      old_ptr = sort_array_ftc;
+      function_to_call_t ftc;
+      function_to_call_t* old_ptr = sort_array_ftc;
+      /* Restored on an error() unwind too: a comparator that catches an
+       * error escaping a nested sort_array() must not leave the outer sort
+       * pointing at the inner one's dead ftc. */
+      DEFER { sort_array_ftc = old_ptr; };
       sort_array_ftc = &ftc;
-      process_efun_callback(1, &ftc, F_SORT_ARRAY);
+      f.process_callback(1, &ftc);
 
-      tmp = copy_array(tmp);
-      push_refed_array(tmp);
+      vm::Value sorted = vm::Value::refed(copy_array(arr));
+      array_t* tmp = sorted->u.arr;
       if (CONFIG_INT(__RC_SANE_SORTING__)) {
         qsort(reinterpret_cast<char*>(tmp->item), tmp->size, sizeof(tmp->item), sort_array_cmp);
       } else {
         old_quickSort((char*)tmp->item, tmp->size, sizeof(tmp->item), sort_array_cmp);
       }
-      sort_array_ftc = old_ptr;
-      sp--;  // remove tmp from stack, but we don't want to free it!
-      break;
+      return sorted;
     }
   }
-  pop_n_elems(num_arg);
-  push_refed_array(tmp);  // put it back
+  return vm::Value::addref(arr); /* unreachable: the spec admits only the cases above */
 }
 #endif
 
@@ -1691,8 +1681,24 @@ array_t* intersect_array(array_t* a1, array_t* a2) {
     return &the_null_array;
   }
 
+  /* `a &= a`: both operands are the same array. The code below releases a1
+   * and a2 separately and assumes they are distinct -- with one array held
+   * by exactly the two references it was given, the second release took it
+   * to ref 0 without freeing it (a leak of the array and its contents).
+   * Intersect against a private copy instead, dropping the duplicate
+   * reference; union_array() special-cases the same aliasing. */
+  bool a2_private = false;
+  if (a1 == a2) {
+    a2 = copy_array(a1);
+    a1->ref--; /* >= 2 here: we were handed one reference per operand */
+    a2_private = true;
+  }
+
   svt_1 = alist_sort(a1);
-  if ((flag = (a2->ref > 1))) {
+  /* A shared a2 is sorted into a scratch table; one we hold the only
+   * reference to (including the private copy above) is sorted in place and
+   * its husk deallocated at the end. */
+  if ((flag = (!a2_private && a2->ref > 1))) {
     sv_tab = reinterpret_cast<svalue_t*>(
         DCALLOC(a2s, sizeof(svalue_t), TAG_TEMPORARY, "intersect_array: sv2_tab"));
     sv_ptr = a2->item;
@@ -2100,27 +2106,25 @@ array_t* livings() {
 #endif
 
 #ifdef F_OBJECTS
-void f_objects(void) {
+vm::Value f_objects(vm::EfunArgs&, std::optional<vm::Arg> filter) {
   auto max_array_size = CONFIG_INT(__MAX_ARRAY_SIZE__);
 
   int count, i;
   const char* func = nullptr;
   object_t** list;
   array_t* ret;
-  funptr_t* f = nullptr;
-
-  int num_arg = st_num_arg;
-
-  if (!num_arg) {
-    func = nullptr;
-  } else if (sp->type == T_FUNCTION) {
-    f = sp->u.fp;
-  } else {
-    func = sp->u.string;
+  funptr_t* funp = nullptr;
+  if (filter) {
+    if (filter->is(T_FUNCTION)) {
+      funp = filter->funptr();
+    } else {
+      func = filter->string().c_str();
+    }
   }
-
+  /* get_objects() parks the list on the stack above the arguments (so an
+   * error() frees it), and the callbacks push and pop above that. */
   get_objects(&list, &count, nullptr, nullptr);
-  if (f || func) {
+  if (funp || func) {
     /* NOTE: If an object's hidden status changes during a callback, that
      * change will NOT be reflected in the returned array.  If the caller
      * is destructed in a callback or the callback function does not exist,
@@ -2130,15 +2134,14 @@ void f_objects(void) {
       svalue_t* v;
 
       push_object(list[i]);
-      if (f) {
-        v = call_function_pointer(f, 1);
+      if (funp) {
+        v = call_function_pointer(funp, 1);
       } else {
         v = apply(func, current_object, 1, ORIGIN_EFUN);
       }
       if (!v || (current_object->flags & O_DESTRUCTED)) {
-        pop_n_elems(num_arg + 1);
-        push_refed_array(&the_null_array);
-        return;
+        pop_stack(); /* the list */
+        return vm::Value::refed(&the_null_array);
       }
       if (v->type == T_NUMBER && !v->u.number) {
         list[i] = nullptr;
@@ -2161,7 +2164,7 @@ void f_objects(void) {
     add_ref(list[i], "f_objects");
   }
 
-  pop_n_elems(num_arg + 1); /* include our temporary 'string' */
-  push_refed_array(ret);
+  pop_stack(); /* the list */
+  return vm::Value::refed(ret);
 }
 #endif

@@ -110,7 +110,7 @@ testsuite/format.sh --check    # 只检查，CI
 find lib -name '*.lpc' | node tools/lpc-syntax/bin/format-corpus.mjs
 ```
 
-详见 [格式化工具](formatter) 和 [风格指南](style-guide)。
+详见 [格式化工具](/lpc/formatter) 和 [风格指南](/lpc/style-guide)。
 
 ## 5. 给自己的工具用的 efun 元数据
 
@@ -118,7 +118,7 @@ find lib -name '*.lpc' | node tools/lpc-syntax/bin/format-corpus.mjs
 cd build && ./generate_keywords
 ```
 
-见 [generate_keywords](../cli/generate_keywords)。
+见 [generate_keywords](/cli/generate_keywords)。
 
 ## 6. 建议的 mudlib 工作区
 
@@ -146,10 +146,10 @@ your-mudlib/
 
 **不要**把这段 `files.associations` 写进 `fluffos/fluffos` 驱动仓库——那里的 `.c` / `.h` 是 C++。只用于 mudlib 工作区。
 
-然后填好 [Mudlib AGENTS.md](../mudlib-agents)。
+然后填好 [Mudlib AGENTS.md](/mudlib-agents)。
 
 ## 相关
 
-- [从零到一个能连上的 MUD](../start)
-- [生态](../ecosystem)
-- [从源码构建](../build)
+- [从零到一个能连上的 MUD](/start)
+- [生态](/ecosystem)
+- [从源码构建](/build)

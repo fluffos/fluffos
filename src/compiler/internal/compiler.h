@@ -151,6 +151,13 @@ extern const char* compiler_type_names[];
  * cross a catch boundary" and is cleared by a loop/switch, so an ordinary
  * `for (...) { break; }` written inside catch { } still compiles. */
 #define NO_SUSPEND_CONTEXT 0x800
+/* inside the body of a catch / time_expression / acatch, at any depth below
+ * it -- carried through loop, foreach and switch entry (which drop
+ * ACATCH_CONTEXT), cleared by function bodies and (: :) functionals, whose
+ * code runs later, outside the catch. pop_value() keeps operations that can
+ * raise an error while it is set, since raising one is what the catch is
+ * there to observe. */
+#define KEEP_ERRORS_CONTEXT 0x1000
 
 /* A block used in EXPRESSION position -- catch {}, time_expression
  * {} -- saves the parser state it is about to clobber on Bison's own value
@@ -186,6 +193,9 @@ struct function_context_t {
    * slot is the damage. */
   int entry_num_locals;
   struct function_context_t* parent;
+  /* the enclosing KEEP_ERRORS_CONTEXT bit: a (: :) body runs later, outside
+   * any catch it is written in, so the bit is cleared for its body */
+  int saved_keep_errors;
 };
 
 extern function_context_t* current_function_context;
@@ -300,7 +310,7 @@ void yywarn(const char* fmt, ...);
 char* the_file_name(const char*);
 void free_all_local_names(int);
 void release_local_names(int);
-void pop_n_locals(int);
+void pop_n_locals(int, bool warn_unused = true);
 void reactivate_current_locals(void);
 void clean_up_locals(void);
 void deactivate_current_locals(void);
@@ -430,12 +440,20 @@ struct Diagnostic {
 // Legacy spellings below are inline references into it, so call sites keep
 // their established names while the storage lives in one object.
 // ---------------------------------------------------------------------------
-// One level of the #if/#ifdef conditional stack: whether this level's
-// current branch emits, and whether ANY branch of it has been true yet
-// (so a later #elif/#else knows not to fire).
+// One level of the #if/#ifdef conditional stack. The level's state machine
+// is  IF --#elif--> IF --#else--> ELSE --#endif--> (popped);  `seen_else`
+// is the ELSE state, in which #elif and a second #else are errors (C
+// 6.10.1). `emitting` is whether the current branch emits, `had_true`
+// whether ANY branch has been true yet (so a later #elif/#else knows not to
+// fire), and `file_depth` the #include nesting depth of the file that
+// opened the level: a conditional must open and close in the same file.
+// `line` is where it opened, for the "unterminated" report.
 struct CondState {
   bool emitting;
   bool had_true;
+  bool seen_else;
+  int file_depth;
+  int line;
 };
 
 // PpMacro — one macro entry
@@ -503,6 +521,12 @@ struct CompileState {
   // typeless global variable declaration) with a targeted error instead
   // of silently declaring 'var' with unknown type.
   int class_def_cooldown = 0;
+
+  // How often pop_n_locals() / rule_block() had to clamp a locals count
+  // that an unclosed scope had made wrong. grammar.y's %destructors close
+  // every scope error recovery discards, so this should stay 0; the clamps
+  // stay as a backstop and the GTests check the count (test_compiler.cc).
+  int locals_count_clamps = 0;
 };
 extern CompileState g_compile;
 
@@ -663,6 +687,7 @@ parse_node_t* reorder_class_values(int, parse_node_t*);
 
 parse_node_t* promote_to_float(parse_node_t*);
 parse_node_t* promote_to_int(parse_node_t*);
+void warn_float_truncated_to_int(parse_node_t*);
 parse_node_t* promote_to_buffer(parse_node_t*);
 parse_node_t* add_type_check(parse_node_t*, int);
 parse_node_t* do_promotions(parse_node_t*, int);

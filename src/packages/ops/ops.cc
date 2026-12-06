@@ -5,6 +5,9 @@
 
 #include "base/package_api.h"
 
+#include "vm/internal/base/vm_stack.h" /* operators are part of the VM stack machine */
+
+#include "packages/ops/ops.h"
 #include "packages/ops/parse.h"
 
 void f_and() {
@@ -22,7 +25,12 @@ void f_and() {
 
 void f_and_eq() {
   PoppedLvalue lv;
-  svalue_t* argp = lv.target();
+  and_eq_slot(lv.target());
+}
+
+/* The and= body on an already-resolved slot; the rhs is at sp. Shared by
+ * F_AND_EQ and the fused local/global/index stores (issue #1358). */
+void and_eq_slot(svalue_t* argp) {
 
   if (argp->type == T_ARRAY && sp->type == T_ARRAY) {
     sp->u.arr = argp->u.arr = intersect_array(argp->u.arr, sp->u.arr);
@@ -42,7 +50,12 @@ void f_and_eq() {
 
 void f_div_eq() {
   PoppedLvalue lv;
-  svalue_t* argp = lv.target();
+  div_eq_slot(lv.target());
+}
+
+/* The div= body on an already-resolved slot; the rhs is at sp. Shared by
+ * F_DIV_EQ and the fused local/global/index stores (issue #1358). */
+void div_eq_slot(svalue_t* argp) {
 
   switch (argp->type | sp->type) {
     case T_NUMBER: {
@@ -379,7 +392,12 @@ void f_lsh() {
 
 void f_lsh_eq() {
   PoppedLvalue lv;
-  svalue_t* argp = lv.target();
+  lsh_eq_slot(lv.target());
+}
+
+/* The lsh= body on an already-resolved slot; the rhs is at sp. Shared by
+ * F_LSH_EQ and the fused local/global/index stores (issue #1358). */
+void lsh_eq_slot(svalue_t* argp) {
 
   if (argp->type != T_NUMBER) {
     error("Bad left type to <<=\n");
@@ -394,7 +412,12 @@ void f_lsh_eq() {
 
 void f_mod_eq() {
   PoppedLvalue lv;
-  svalue_t* argp = lv.target();
+  mod_eq_slot(lv.target());
+}
+
+/* The mod= body on an already-resolved slot; the rhs is at sp. Shared by
+ * F_MOD_EQ and the fused local/global/index stores (issue #1358). */
+void mod_eq_slot(svalue_t* argp) {
 
   if (argp->type != T_NUMBER) {
     error("Bad left type to %%=\n");
@@ -417,7 +440,12 @@ void f_mod_eq() {
 
 void f_mult_eq() {
   PoppedLvalue lv;
-  svalue_t* argp = lv.target();
+  mult_eq_slot(lv.target());
+}
+
+/* The mult= body on an already-resolved slot; the rhs is at sp. Shared by
+ * F_MULT_EQ and the fused local/global/index stores (issue #1358). */
+void mult_eq_slot(svalue_t* argp) {
 
   switch (argp->type | sp->type) {
     case T_NUMBER: {
@@ -580,7 +608,12 @@ void f_or() {
 
 void f_or_eq() {
   PoppedLvalue lv;
-  svalue_t* argp = lv.target();
+  or_eq_slot(lv.target());
+}
+
+/* The or= body on an already-resolved slot; the rhs is at sp. Shared by
+ * F_OR_EQ and the fused local/global/index stores (issue #1358). */
+void or_eq_slot(svalue_t* argp) {
   if (argp->type == T_ARRAY && sp->type == T_ARRAY) {
     argp->u.arr = sp->u.arr = union_array(argp->u.arr, sp->u.arr);
     sp->u.arr->ref++; /* because we put it in two places */
@@ -656,6 +689,28 @@ void f_parse_command() {
   fp->subtype = 0;
 }
 
+/* A [..] bound is a 64-bit LPC int; the range code below works in 32-bit
+ * ints. Every bound outside [-(len + 1), len + 1] already selects the same
+ * clamped (or empty) range as that edge does, so clamp to it first: narrowing
+ * the raw value would wrap 0x100000001 back to 1. */
+static int32_t clamp_range_bound(LPC_INT bound, LPC_INT len) {
+  if (bound > len + 1) {
+    return static_cast<int32_t>(len + 1);
+  }
+  if (bound < -(len + 1)) {
+    return static_cast<int32_t>(-(len + 1));
+  }
+  return static_cast<int32_t>(bound);
+}
+
+/* Buffers under `old range behavior` wrap a reverse/negative bound a SECOND
+ * time (`len - x`, then `+= len`), so a bound up to 2*len still selects a
+ * distinct byte there; clamp them at +-(2*len + 1), past which every bound
+ * already selects the same thing. */
+static int32_t clamp_buffer_range_bound(LPC_INT bound, LPC_INT len) {
+  return clamp_range_bound(bound, CONFIG_INT(__RC_OLD_RANGE_BEHAVIOR__) ? 2 * len : len);
+}
+
 void f_range(int code) {
   if ((sp - 2)->type != T_NUMBER) {
     error("Start of range [ .. ] interval must be a number.\n");
@@ -674,8 +729,8 @@ void f_range(int code) {
         error("Invalid UTF-8 string: f_range");
       }
 
-      to = (sp - 1)->u.number;
-      from = (sp - 2)->u.number;
+      to = clamp_range_bound((sp - 1)->u.number, len);
+      from = clamp_range_bound((sp - 2)->u.number, len);
 
       if (CONFIG_INT(__RC_OLD_RANGE_BEHAVIOR__)) {
         if (to < 0 && !(code & 0x01)) {
@@ -750,7 +805,7 @@ void f_range(int code) {
       buffer_t* rbuf = sp->u.buf;
 
       len = rbuf->size;
-      to = (--sp)->u.number;
+      to = clamp_buffer_range_bound((--sp)->u.number, len);
       if (code & 0x01) {
         to = len - to;
       }
@@ -759,7 +814,7 @@ void f_range(int code) {
           to += len;
         }
       }
-      from = (--sp)->u.number;
+      from = clamp_buffer_range_bound((--sp)->u.number, len);
       if (code & 0x10) {
         from = len - from;
       }
@@ -795,11 +850,11 @@ void f_range(int code) {
       int from, to;
 
       array_t* v = sp->u.arr;
-      to = (--sp)->u.number;
+      to = clamp_range_bound((--sp)->u.number, v->size);
       if (code & 0x01) {
         to = v->size - to;
       }
-      from = (--sp)->u.number;
+      from = clamp_range_bound((--sp)->u.number, v->size);
       if (code & 0x10) {
         from = v->size - from;
       }
@@ -825,7 +880,7 @@ void f_extract_range(int code) {
       if (!iter.ok()) {
         error("Invalid UTF-8 String: f_extract_range.");
       }
-      from = (--sp)->u.number;
+      from = clamp_range_bound((--sp)->u.number, iter.len());
       if (CONFIG_INT(__RC_OLD_RANGE_BEHAVIOR__)) {
         if (!code && from < 0) {
           code = 1;
@@ -864,7 +919,7 @@ void f_extract_range(int code) {
       buffer_t* nbuf;
 
       len = rbuf->size;
-      from = (--sp)->u.number;
+      from = clamp_buffer_range_bound((--sp)->u.number, len);
       if (code) {
         from = len - from;
       }
@@ -890,10 +945,10 @@ void f_extract_range(int code) {
     }
 
     case T_ARRAY: {
-      size_t from;
+      int from;
 
       array_t* v = sp->u.arr;
-      from = (--sp)->u.number;
+      from = clamp_range_bound((--sp)->u.number, v->size);
       if (code) {
         from = v->size - from;
       }
@@ -918,7 +973,12 @@ void f_rsh() {
 
 void f_rsh_eq() {
   PoppedLvalue lv;
-  svalue_t* argp = lv.target();
+  rsh_eq_slot(lv.target());
+}
+
+/* The rsh= body on an already-resolved slot; the rhs is at sp. Shared by
+ * F_RSH_EQ and the fused local/global/index stores (issue #1358). */
+void rsh_eq_slot(svalue_t* argp) {
 
   if (argp->type != T_NUMBER) {
     error("Bad left type to >>=\n");
@@ -933,7 +993,12 @@ void f_rsh_eq() {
 
 void f_sub_eq() {
   PoppedLvalue lv;
-  svalue_t* argp = lv.target();
+  sub_eq_slot(lv.target());
+}
+
+/* The sub= body on an already-resolved slot; the rhs is at sp. Shared by
+ * F_SUB_EQ and the fused local/global/index stores (issue #1358). */
+void sub_eq_slot(svalue_t* argp) {
 
   switch (argp->type | sp->type) {
     case T_NUMBER: {
@@ -1231,7 +1296,12 @@ void f_xor() {
 
 void f_xor_eq() {
   PoppedLvalue lv;
-  svalue_t* argp = lv.target();
+  xor_eq_slot(lv.target());
+}
+
+/* The xor= body on an already-resolved slot; the rhs is at sp. Shared by
+ * F_XOR_EQ and the fused local/global/index stores (issue #1358). */
+void xor_eq_slot(svalue_t* argp) {
 
   if (argp->type != T_NUMBER) {
     error("Bad left type to ^=\n");
@@ -1293,21 +1363,18 @@ void f_function_constructor() {
   push_refed_funp(fp);
 }
 
-void f__evaluate() {
-  svalue_t* v;
-  svalue_t* arg = sp - st_num_arg + 1;
-
-  if (arg->type != T_FUNCTION) {
-    pop_n_elems(st_num_arg - 1);
-    return;
+vm::Value f__evaluate(vm::EfunArgs& f, vm::Arg fun) {
+  if (!fun.is(T_FUNCTION)) {
+    return f.take(0); /* anything else evaluates to itself */
   }
   if (current_object->flags & O_DESTRUCTED) {
-    pop_n_elems(st_num_arg);
-    push_undefined();
-    return;
+    return vm::Value::undefined();
   }
-  v = call_function_pointer(arg->u.fp, st_num_arg - 1);
-  assign_svalue(sp, v);
+  /* the call consumes the trailing arguments; its result is moved out of
+   * the shared return slot */
+  svalue_t* v = call_function_pointer(fun.funptr(), f.argc() - 1);
+  f.resync();
+  return vm::Value::take(v);
 }
 
 void f_sscanf() {

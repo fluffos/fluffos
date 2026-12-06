@@ -8,6 +8,7 @@
 #include "packages/core/file.h"
 
 #include <iostream>
+#include <string>
 #include <cerrno>
 #if HAVE_DIRENT_H
 #include <dirent.h>
@@ -67,6 +68,11 @@ namespace fs = ghc::filesystem;
 
 #ifndef S_ISBLK
 #define S_ISBLK(m) (((m) & S_IFMT) == S_IFBLK)
+#endif
+
+/* Windows open() translates CRLF unless asked not to; POSIX has no such flag. */
+#ifndef O_BINARY
+#define O_BINARY 0
 #endif
 
 #ifdef _WIN32
@@ -165,11 +171,12 @@ array_t* get_dir(const char* path, int flags) {
     return nullptr;
   }
 
-  path = check_valid_path(path, current_object, "stat", 0);
+  vm::Value pathv = check_valid_path(path, current_object, "stat", 0);
 
-  if (path == nullptr) {
+  if (!pathv.is(T_STRING)) {
     return nullptr;
   }
+  path = pathv->u.string;
 
   if (strlen(path) < 2) {
     temppath[0] = path[0] ? path[0] : '.';
@@ -282,11 +289,12 @@ array_t* get_dir(const char* path, int flags) {
 }
 
 int remove_file(const char* path) {
-  path = check_valid_path(path, current_object, "remove_file", 1);
+  vm::Value pathv = check_valid_path(path, current_object, "remove_file", 1);
 
-  if (path == nullptr) {
+  if (!pathv.is(T_STRING)) {
     return 0;
   }
+  path = pathv->u.string;
   if (unlink(path) == -1) {
     return 0;
   }
@@ -306,10 +314,11 @@ int write_file(const char* file, const char* str, int flags) {
   }
 #endif
 
-  file = check_valid_path(file, current_object, "write_file", 1);
-  if (!file) {
+  vm::Value filev = check_valid_path(file, current_object, "write_file", 1);
+  if (!filev.is(T_STRING)) {
     return 0;
   }
+  file = filev->u.string;
 #ifdef HAVE_ZLIB
   if (flags & 2) {
     gf = gzopen(file, (flags & 1) ? "wb" : "ab");
@@ -353,21 +362,25 @@ int write_file(const char* file, const char* str, int flags) {
 
 /* Reads file, starting from line of "start", with maximum lines of "lines".
  * Returns a malloced_string.
+ *
+ * start/lines (and the offsets/lengths of read_bytes/write_bytes below) are
+ * LPC ints: narrowing them to int would wrap 0x100000002 back to line 2.
  */
-char* read_file(const char* file, int start, int lines) {
+char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
   const auto read_file_max_size = CONFIG_INT(__MAX_READ_FILE_SIZE__);
 
   if (lines < 0) {
-    debug(file, "read_file: trying to read negative lines: %d", lines);
+    debug(file, "read_file: trying to read negative lines: %" LPC_INT_FMTSTR_P, lines);
     return nullptr;
   }
 
   const char* real_file;
 
-  real_file = check_valid_path(file, current_object, "read_file", 0);
-  if (!real_file) {
+  vm::Value real_filev = check_valid_path(file, current_object, "read_file", 0);
+  if (!real_filev.is(T_STRING)) {
     return nullptr;
   }
+  real_file = real_filev->u.string;
 
   try {
     auto fs_real_file = fs::u8path(real_file);
@@ -508,21 +521,22 @@ char* read_file(const char* file, int start, int lines) {
   return string_copy(ptr_start, "read_file: result");
 }
 
-char* read_bytes(const char* file, int start, int len, int* rlen) {
+char* read_bytes(const char* file, LPC_INT start, LPC_INT len, int* rlen) {
   const auto max_byte_transfer = CONFIG_INT(__MAX_BYTE_TRANSFER__);
 
   struct stat st;
   FILE* fptr;
   char* str;
-  int size;
+  LPC_INT size;
 
   if (len < 0) {
     return nullptr;
   }
-  file = check_valid_path(file, current_object, "read_bytes", 0);
-  if (!file) {
+  vm::Value filev = check_valid_path(file, current_object, "read_bytes", 0);
+  if (!filev.is(T_STRING)) {
     return nullptr;
   }
+  file = filev->u.string;
   fptr = fopen(file, "rb");
   if (fptr == nullptr) {
     return nullptr;
@@ -543,15 +557,17 @@ char* read_bytes(const char* file, int start, int len, int* rlen) {
     error("Transfer exceeded maximum allowed number of bytes.\n");
     return nullptr;
   }
-  if (start >= size) {
+  /* a start still negative after counting back from the end used to fail
+   * in fseek(); refuse it here, before fseek()'s long can narrow it */
+  if (start >= size || start < 0) {
     fclose(fptr);
     return nullptr;
   }
-  if ((start + len) > size) {
+  if (len > size - start) {
     len = (size - start);
   }
 
-  if ((size = fseek(fptr, start, 0)) < 0) {
+  if (fseek(fptr, start, 0) < 0) {
     fclose(fptr);
     return nullptr;
   }
@@ -575,33 +591,33 @@ char* read_bytes(const char* file, int start, int len, int* rlen) {
   return str;
 }
 
-int write_bytes(const char* file, int start, const char* str, int theLength) {
+int write_bytes(const char* file, LPC_INT start, const char* str, int theLength) {
   const auto max_byte_transfer = CONFIG_INT(__MAX_BYTE_TRANSFER__);
 
   struct stat st;
-  int size;
+  LPC_INT size;
   FILE* fptr;
 
-  file = check_valid_path(file, current_object, "write_bytes", 1);
+  vm::Value filev = check_valid_path(file, current_object, "write_bytes", 1);
 
-  if (!file) {
+  if (!filev.is(T_STRING)) {
     return 0;
   }
+  file = filev->u.string;
   if (theLength > max_byte_transfer) {
     return 0;
   }
-  /* Under system V, it isn't possible change existing data in a file
-   * opened for append, so it can't be opened for append.
-   * opening for r+ won't create the file if it doesn't exist.
-   * opening for w or w+ will truncate it if it does exist.  So we
-   * have to check if it exists first.
-   */
-  if (stat(file, &st) == -1) {
-    fptr = fopen(file, "wb");
-  } else {
-    fptr = fopen(file, "r+b");
+  /* Append mode can't change existing data, fopen()'s "r+" won't create a
+   * missing file and "w"/"w+" truncate an existing one. Picking between the
+   * last two with a stat() first races with the file appearing or vanishing
+   * in between, so create-without-truncate in one open() instead. */
+  int const fd = open(file, O_RDWR | O_CREAT | O_BINARY, 0666);
+  if (fd == -1) {
+    return 0;
   }
+  fptr = fdopen(fd, "r+b");
   if (fptr == nullptr) {
+    close(fd);
     return 0;
   }
   if (fstat(fileno(fptr), &st) == -1) {
@@ -615,7 +631,7 @@ int write_bytes(const char* file, int start, const char* str, int theLength) {
     fclose(fptr);
     return 0;
   }
-  if ((size = fseek(fptr, start, 0)) < 0) {
+  if (fseek(fptr, start, 0) < 0) {
     fclose(fptr);
     return 0;
   }
@@ -637,10 +653,11 @@ int file_size(const char* file) {
   struct stat st;
   long ret;
 
-  file = check_valid_path(file, current_object, "file_size", 0);
-  if (!file) {
+  vm::Value filev = check_valid_path(file, current_object, "file_size", 0);
+  if (!filev.is(T_STRING)) {
     return -1;
   }
+  file = filev->u.string;
 
   if (stat(file, &st) == -1) {
     ret = -1;
@@ -659,41 +676,43 @@ int file_size(const char* file) {
  * The path is always treated as an absolute path, and is returned without
  * a leading '/'.
  * If the path was '/', then '.' is returned.
- * Otherwise, the returned path is temporarily allocated by apply(), which
- * means it will be deallocated at next apply().
+ * The returned Value owns the path string for its lifetime; deny is a
+ * non-string Value. Callers that need the C string across another apply
+ * keep the Value in scope (no shared apply_ret_value / from_sv slot).
  */
-const char* check_valid_path(const char* path, object_t* call_object, const char* const call_fun,
-                             int writeflg) {
-  svalue_t* v;
+static vm::Value normalized_path_value(const char* path) {
+  if (path[0] == '/') {
+    path++;
+  }
+  if (path[0] == '\0') {
+    path = ".";
+  }
+  if (!legal_path(path)) {
+    return vm::Value::undefined();
+  }
+  return vm::Value::str_copy(path);
+}
 
+vm::Value check_valid_path(const char* path, object_t* call_object, const char* const call_fun,
+                           int writeflg) {
   if (!master_ob && !call_object) {
     // early startup, ignore security
-    free_svalue(&apply_ret_value, "check_valid_path");
-    apply_ret_value.type = T_STRING;
-    apply_ret_value.subtype = STRING_MALLOC;
-    path = apply_ret_value.u.string = string_copy(path, "check_valid_path");
-    return path;
+    return normalized_path_value(path);
   }
 
   if (call_object == nullptr || call_object->flags & O_DESTRUCTED) {
-    return nullptr;
+    return vm::Value::undefined();
   }
 
-  copy_and_push_string(path);
-  push_object(call_object);
-  push_constant_string(call_fun);
-  if (writeflg) {
-    v = safe_apply_master_ob(APPLY_VALID_WRITE, 3);
-  } else {
-    v = safe_apply_master_ob(APPLY_VALID_READ, 3);
-  }
-
-  if (v == (svalue_t*)-1) {
-    v = nullptr;
-  }
+  /* No master, no such apply, or an error in it: v is not ok() and reads as
+   * null below, which allows the path unchanged (as it always has). */
+  vm::CallResult r = vm::Call(vm::Value::str_copy(path), vm::Value::object(call_object),
+                              vm::Value::str_constant(call_fun))
+                         .safe_apply_master(writeflg ? APPLY_VALID_WRITE : APPLY_VALID_READ);
+  svalue_t* v = r.get();
 
   if (v && v->type == T_NUMBER && v->u.number == 0) {
-    return nullptr;
+    return vm::Value::undefined();
   }
   /* An async valid_read()/valid_write() hands back a promise the instant its
    * body parks -- before it has decided anything. Everything below treats a
@@ -710,30 +729,12 @@ const char* check_valid_path(const char* path, object_t* call_object, const char
         "%s: %s returned a promise -- an apply cannot be async, and a pending answer is not a "
         "grant. Denying.\n",
         call_fun, writeflg ? "valid_write" : "valid_read");
-    return nullptr;
+    return vm::Value::undefined();
   }
   if (v && v->type == T_STRING) {
-    path = v->u.string;
-  } else {
-    extern svalue_t apply_ret_value;
-
-    free_svalue(&apply_ret_value, "check_valid_path");
-    apply_ret_value.type = T_STRING;
-    apply_ret_value.subtype = STRING_MALLOC;
-    path = apply_ret_value.u.string = string_copy(path, "check_valid_path");
+    return normalized_path_value(v->u.string);
   }
-
-  if (path[0] == '/') {
-    path++;
-  }
-  if (path[0] == '\0') {
-    path = ".";
-  }
-  if (legal_path(path)) {
-    return path;
-  }
-
-  return nullptr;
+  return normalized_path_value(path);
 }
 
 static int match_string(char* match, char* str) {
@@ -840,13 +841,9 @@ static int do_move(const char* from, const char* to, int flag) {
     // failure here -- even after a successful copy -- and skipped the
     // unlink() below, leaving the source file behind as a duplicate.
     //
-    // `from` is only alive courtesy of the caller's from_sv (see
-    // do_rename() above), which is a *static* also owned by check_valid_path()
-    // -- and copy_file() calls check_valid_path() again internally and
-    // reassigns that same static to protect its own copy of the string.
-    // That frees the very buffer `from` points into, out from under us, so
-    // `from` must be snapshotted before the call or unlink() below reads
-    // freed memory.
+    // Snapshot before copy_file(): it runs its own valid_read/valid_write
+    // applies. The caller's path Values keep the strings alive across that,
+    // but unlink still needs a stable C string after copy_file returns.
     //
     // A std::string, not a fixed buffer: LPC paths are not length-bounded here,
     // and a truncated copy would make unlink() remove a different file from the
@@ -887,23 +884,12 @@ void debug_perror(const char* what, const char* file) {
  * of the unix system call rename and the unix command mv.
  */
 
-static svalue_t from_sv = {T_NUMBER};
-static svalue_t to_sv = {T_NUMBER};
-
-#ifdef DEBUGMALLOC_EXTENSIONS
-void mark_file_sv() {
-  mark_svalue(&from_sv);
-  mark_svalue(&to_sv);
-}
-#endif
-
 #ifdef F_RENAME
 int do_rename(const char* fr, const char* t, int flag) {
   const char* from;
   const char* to;
   char newfrom[MAX_FNAME_SIZE + MAX_PATH_LEN + 2];
   int flen;
-  extern svalue_t apply_ret_value;
 
   /*
    * important that the same write access checks are done for link() as are
@@ -913,19 +899,17 @@ int do_rename(const char* fr, const char* t, int flag) {
    * is prevent linking to a file unless the person doing the linking has
    * permission to move the file.
    */
-  from = check_valid_path(fr, current_object, "rename", 1);
-  if (!from) {
+  vm::Value from_v = check_valid_path(fr, current_object, "rename", 1);
+  if (!from_v.is(T_STRING)) {
     return 1;
   }
+  from = from_v->u.string;
 
-  assign_svalue(&from_sv, &apply_ret_value);
-
-  to = check_valid_path(t, current_object, "rename", 1);
-  if (!to) {
+  vm::Value to_v = check_valid_path(t, current_object, "rename", 1);
+  if (!to_v.is(T_STRING)) {
     return 1;
   }
-
-  assign_svalue(&to_sv, &apply_ret_value);
+  to = to_v->u.string;
   if (!strlen(to) && !strcmp(t, "/")) {
     to = "./";
   }
@@ -965,20 +949,17 @@ int do_rename(const char* fr, const char* t, int flag) {
 #endif /* F_RENAME */
 
 int copy_file(const char* from, const char* to) {
-  extern svalue_t apply_ret_value;
-
-  from = check_valid_path(from, current_object, "move_file", 0);
-  assign_svalue(&from_sv, &apply_ret_value);
-
-  to = check_valid_path(to, current_object, "move_file", 1);
-  assign_svalue(&to_sv, &apply_ret_value);
-
-  if (from == nullptr) {
+  vm::Value from_v = check_valid_path(from, current_object, "move_file", 0);
+  if (!from_v.is(T_STRING)) {
     return -1;
   }
-  if (to == nullptr) {
+  from = from_v->u.string;
+
+  vm::Value to_v = check_valid_path(to, current_object, "move_file", 1);
+  if (!to_v.is(T_STRING)) {
     return -2;
   }
+  to = to_v->u.string;
 
   if (lstat(from, &from_stats) != 0) {
     error("/%s: lstat failed\n", from);
@@ -1027,86 +1008,61 @@ int copy_file(const char* from, const char* to) {
 }
 
 #ifdef F_CP
-void f_cp() {
-  int i;
-
-  i = copy_file(sp[-1].u.string, sp[0].u.string);
-  free_string_svalue(sp--);
-  free_string_svalue(sp);
-  put_number(i);
+vm::Value f_cp(vm::EfunArgs&, vm::StringArg from, vm::StringArg to) {
+  int i = copy_file(from.c_str(), to.c_str());
+  return i;
 }
 #endif
 
 #ifdef F_FILE_SIZE
-void f_file_size() {
-  LPC_INT i = file_size(sp->u.string);
+vm::Value f_file_size(vm::EfunArgs&, vm::StringArg file) {
+  LPC_INT i = file_size(file.c_str());
 
   // cross platform fix
 #ifdef _WIN32
-  if (i == -1 && sp->u.string[SVALUE_STRLEN(sp) - 1] == '/') {
-    auto len = SVALUE_STRLEN(sp);
-    auto tmp = string_copy(sp->u.string, "f_file_size");
-    tmp[len - 1] = '\0';
-    if (file_size(tmp) == -2) {
+  auto const len = file.size();
+  if (i == -1 && len > 0 && file.c_str()[len - 1] == '/') {
+    std::string const trimmed(file.c_str(), len - 1);
+    if (file_size(trimmed.c_str()) == -2) {
       i = -2;
     }
-    FREE_MSTR(tmp);
   }
 #endif
 
-  free_string_svalue(sp);
-  put_number(i);
+  return i;
 }
 #endif
 
 #ifdef F_GET_DIR
-void f_get_dir() {
-  array_t* vec;
-
-  vec = get_dir((sp - 1)->u.string, sp->u.number);
-  free_string_svalue(--sp);
+vm::Value f_get_dir(vm::EfunArgs&, vm::StringArg path, LPC_INT flags) {
+  array_t* vec = get_dir(path.c_str(), flags);
   if (vec) {
-    put_array(vec);
-  } else {
-    *sp = const0;
+    return vm::Value::refed(vec);
   }
+  return 0;
 }
 #endif
 
 #ifdef F_LINK
-void f_link() {
-  svalue_t *ret, *arg;
+vm::Value f_link(vm::EfunArgs&, vm::StringArg from, vm::StringArg to) {
   int i;
 
-  arg = sp;
-  push_svalue(arg - 1);
-  push_svalue(arg);
-  ret = apply_master_ob(APPLY_VALID_LINK, 2);
-  if (MASTER_APPROVED(ret, "valid_link")) {
-    i = do_rename((sp - 1)->u.string, sp->u.string, F_LINK);
+  vm::CallResult ret = vm::Call(from.copy(), to.copy()).apply_master(APPLY_VALID_LINK);
+  if (master_approved(ret, "valid_link")) {
+    i = do_rename(from.c_str(), to.c_str(), F_LINK);
   } else {
     i = 0;
   }
-  // Free both string arguments before replacing the slot with the
-  // result -- the old epilogue abandoned them (two shared-string refs
-  // leaked per call; caught by the testsuite's link test + leak gate).
-  free_string_svalue(sp--);
-  free_string_svalue(sp);
-  put_number(i);
+  return i;
 }
 #endif /* F_LINK */
 
 #ifdef F_MKDIR
-void f_mkdir() {
-  const char* path;
-
-  path = check_valid_path(sp->u.string, current_object, "mkdir", 1);
-  if (!path || OS_mkdir(path, 0770) == -1) {
-    free_string_svalue(sp);
-    *sp = const0;
-  } else {
-    free_string_svalue(sp);
-    *sp = const1;
+vm::Value f_mkdir(vm::EfunArgs&, vm::StringArg dir) {
+  vm::Value pathv = check_valid_path(dir.c_str(), current_object, "mkdir", 1);
+  if (!pathv.is(T_STRING) || OS_mkdir(pathv->u.string, 0770) == -1) {
+    return 0;
   }
+  return 1;
 }
 #endif

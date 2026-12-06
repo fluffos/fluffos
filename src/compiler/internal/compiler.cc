@@ -3,6 +3,7 @@
 #include "compiler.h"
 #include "compiler/internal/compiler_utils.h"
 
+#include <cmath>    // for trunc
 #include <cstdlib>  // for qsort
 #include <cstdio>   // for sprintf
 
@@ -580,7 +581,7 @@ void clean_up_locals() {
   type_of_locals_ptr = type_of_locals;
 }
 
-void pop_n_locals(int num) {
+void pop_n_locals(int num, bool warn_unused) {
   int lcur_start;
   int ltype_start, i1;
 
@@ -606,6 +607,7 @@ void pop_n_locals(int num) {
    * value ever reaches this function. */
   if (num > current_number_of_locals) {
     num = current_number_of_locals;
+    g_compile.locals_count_clamps++;
   }
   if (num <= 0) {
     return;
@@ -616,7 +618,7 @@ void pop_n_locals(int num) {
 
   i1 = num;
   while (i1--) {
-    if (type_of_locals_ptr[ltype_start] & LOCAL_MOD_UNUSED) {
+    if (warn_unused && (type_of_locals_ptr[ltype_start] & LOCAL_MOD_UNUSED)) {
       yywarn("Unused local variable '%s'", locals_ptr[lcur_start].ihe->name);
     }
     locals_ptr[lcur_start].ihe->sem_value--;
@@ -1410,6 +1412,13 @@ int compatible_types(int t1, int t2) {
   if (t1 & TYPE_MOD_CLASS) {
     return t1 == t2;
   }
+  /* A class is compatible only with the same class (above) or mixed. t2's
+   * class type word (TYPE_MOD_CLASS | index, >= 0x80) must not reach the
+   * `1 << t2` below: `class Box c; c %= 2.5;` shifted by >= 128 -- undefined
+   * behaviour, and a UBSan abort on the sanitizer builds. */
+  if (t2 & TYPE_MOD_CLASS) {
+    return 0;
+  }
   if (t1 & TYPE_MOD_ARRAY) {
     if (!(t2 & TYPE_MOD_ARRAY)) {
       return 0;
@@ -1457,6 +1466,13 @@ int compatible_types2(int t1, int t2) {
   }
   if (t1 & TYPE_MOD_CLASS) {
     return t1 == t2;
+  }
+  /* A class is compatible only with the same class (above) or mixed. t2's
+   * class type word (TYPE_MOD_CLASS | index, >= 0x80) must not reach the
+   * `1 << t2` below: `class Box c; c %= 2.5;` shifted by >= 128 -- undefined
+   * behaviour, and a UBSan abort on the sanitizer builds. */
+  if (t2 & TYPE_MOD_CLASS) {
+    return 0;
   }
   if (t1 & TYPE_MOD_ARRAY) {
     if (!(t2 & TYPE_MOD_ARRAY)) {
@@ -2224,7 +2240,7 @@ short store_prog_string(const char* str) {
   //
   // Cheap and idempotent -- a string already interned by an earlier compile
   // just reads its cached tag straight back.
-  u8_string_is_ascii_cached(str, static_cast<int32_t>(strlen(str)), /*counted=*/true);
+  (void)u8_string_is_ascii_cached(str, static_cast<int32_t>(strlen(str)), /*counted=*/true);
 
   STRING_HASH(hash, str);
   idxp = &string_idx[hash];
@@ -2461,6 +2477,26 @@ parse_node_t* promote_to_float(parse_node_t* node) {
   return expr;
 }
 
+/* Warn that a value the compiler KNOWS is a float is about to be truncated
+ * into an int slot (assignment, initializer, op=, return). The coercion
+ * itself is deliberate (#1303) but silent, so `x *= 0.85` zeroes x and
+ * `int b = 2.75` stores 2 with nothing in any log (#1413). Only call this
+ * for a statically-float value: the dynamic call_other / index paths that
+ * also reach promote_to_int() have no static type to be sure of. A float
+ * literal with no fractional part (`int i = 2.0`) loses nothing. Suppressed
+ * by `#pragma no_warnings`, which yywarn() already honours. */
+void warn_float_truncated_to_int(parse_node_t* node) {
+  if (node->type != TYPE_REAL) {
+    return;
+  }
+  if (node->kind == NODE_REAL && node->v.real == std::trunc(node->v.real)) {
+    return;
+  }
+  yywarn(
+      "Float value truncated to int; the fractional part is discarded. Use to_int() to make "
+      "the conversion explicit, or declare the destination float.");
+}
+
 parse_node_t* promote_to_int(parse_node_t* node) {
   parse_node_t* expr;
   if (node->kind == NODE_REAL) {
@@ -2568,6 +2604,7 @@ parse_node_t* do_promotions(parse_node_t* node, int type) {
     }
   }
   if (type == TYPE_NUMBER && node->type == TYPE_REAL) {
+    warn_float_truncated_to_int(node);
     return promote_to_int(node);
   }
   if (type == TYPE_BUFFER &&
@@ -3030,11 +3067,7 @@ program_t* compile_file(std::string_view source, const char* name, vm_context_t*
   };
 
   {
-    // make sure we use the C locale during parsing
-    auto* current_locale = setlocale(LC_ALL, "C");
     DEFER {
-      setlocale(LC_ALL, current_locale);
-
       // Clean up parser if compile aborted via C++ Exception
       if (std::uncaught_exceptions() > 0) {
         clean_parser();

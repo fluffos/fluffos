@@ -38,6 +38,25 @@
   if (!IP_VALID(ip, ob)) goto failure
 
 /*
+ * Input processing and connection events can't use IP_VALID: they hold the
+ * ip itself, not an object, and libtelnet is still walking ip->telnet when
+ * an apply or hook returns into it. Run such code inside an
+ * InteractiveScope instead. While any scope is open, remove_interactive()
+ * still closes the connection and detaches the object, but leaves the
+ * struct, its telnet handle and its object reference for the outermost
+ * scope to free on exit -- the way a destructed object outlives destruct()
+ * until the next sweep. After any call that can run LPC, stop if
+ * conn_closing(ip).
+ */
+class InteractiveScope {
+ public:
+  InteractiveScope();
+  ~InteractiveScope();
+  InteractiveScope(const InteractiveScope&) = delete;
+  InteractiveScope& operator=(const InteractiveScope&) = delete;
+};
+
+/*
  * comm.c
  */
 
@@ -50,6 +69,10 @@ int process_user_command(struct interactive_t*);
 void comm_run_scheduled_command(struct interactive_t*);
 int set_call(struct object_t*, struct sentence_t*, int);
 void remove_interactive(struct object_t*, int);
+void conn_close(interactive_t* ip);
+void comm_enter_charmode(struct interactive_t* ip);
+void comm_leave_charmode(struct interactive_t* ip);
+void comm_remove_charmode(struct interactive_t* ip);
 
 int flush_message(struct interactive_t*);
 void flush_message_all();

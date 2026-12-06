@@ -38,9 +38,11 @@
 #include "net/telnet.h"
 #include "net/tls.h"
 #include "net/transport.h"
+#include "vm/internal/hooks.h"
 #include "net/websocket.h"
 #include "user.h"
 #include "vm/vm.h"
+#include "vm/internal/base/vm_stack.h"
 
 #include "ghc/filesystem.hpp"
 namespace fs = ghc::filesystem;
@@ -224,7 +226,35 @@ void on_user_write(bufferevent* /*bev*/, void* arg) {
   // nothing to do.
 }
 
-void on_user_events(bufferevent* /*bev*/, short events, void* arg) {
+static void fire_net_tls_hook(interactive_t* user, bufferevent* bev, const char* outcome) {
+  if (!(g_hook_mask & HOOK_MASK_NET_TLS) || !user || !user->ssl) {
+    return;
+  }
+  object_t* user_ob =
+      (user->ob && !(user->ob->flags & O_DESTRUCTED)) ? user->ob : nullptr;
+  const char* version = "";
+  const char* cipher = "";
+  SSL* ssl = user->ssl;
+  if (bev) {
+    SSL* from_bev = bufferevent_openssl_get_ssl(bev);
+    if (from_bev) {
+      ssl = from_bev;
+    }
+  }
+  if (ssl && strcmp(outcome, "ok") == 0) {
+    const char* v = SSL_get_version(ssl);
+    const char* c = SSL_get_cipher(ssl);
+    if (v) {
+      version = v;
+    }
+    if (c) {
+      cipher = c;
+    }
+  }
+  hook_dispatch_net_tls(user_ob, user->local_port, version, cipher, outcome);
+}
+
+void on_user_events(bufferevent* bev, short events, void* arg) {
   auto* user = reinterpret_cast<interactive_t*>(arg);
 
   if (user == nullptr) {
@@ -232,10 +262,29 @@ void on_user_events(bufferevent* /*bev*/, short events, void* arg) {
     return;
   }
 
+  // The net:tls hook is LPC and may remove the user.
+  InteractiveScope const scope;
+
+  if (events & BEV_EVENT_CONNECTED) {
+    /* TLS accept handshake completed (BUFFEREVENT_SSL_ACCEPTING). Plain
+     * accepted sockets typically do not raise CONNECTED. */
+    if (user->ssl) {
+      fire_net_tls_hook(user, bev, "ok");
+      if (conn_closing(user)) {
+        return;
+      }
+    }
+  }
+
   if (events & (BEV_EVENT_ERROR | BEV_EVENT_EOF)) {
-    user->iflags |= NET_DEAD;
-    remove_interactive(user->ob, 0);
-  } else {
+    if ((events & BEV_EVENT_ERROR) && user->ssl) {
+      fire_net_tls_hook(user, bev, "error");
+      if (conn_closing(user)) {
+        return;
+      }
+    }
+    conn_close(user);
+  } else if (!(events & BEV_EVENT_CONNECTED)) {
     debug(event, "on_user_events: ignored unknown events: %d\n", events);
   }
 }
@@ -260,11 +309,21 @@ void new_user_event_listener(event_base* base, interactive_t* user) {
  */
 void new_conn_handler(evconnlistener* listener, evutil_socket_t fd, struct sockaddr* addr,
                       int addrlen, void* arg) {
-  debug(connections, "New connection from %s.\n", sockaddr_to_string(addr, addrlen));
+  /* sockaddr_to_string() returns a shared static buffer; copy it, since the
+   * net:accept handlers below run LPC that can format another address. */
+  std::string const peer_str = sockaddr_to_string(addr, addrlen);
+  const char* peer = peer_str.c_str();
+  debug(connections, "New connection from %s.\n", peer);
 
   // TODO: we don't really need to pass in port, we can figure out by
   // evconnlistener_get_fd and compare it
   auto* port = reinterpret_cast<port_def_t*>(arg);
+
+  if ((g_hook_mask & HOOK_MASK_NET_ACCEPT) && !hook_dispatch_net_accept(peer)) {
+    debug(connections, "new_conn_handler: refused by net:accept hook: %s\n", peer);
+    evutil_closesocket(fd);
+    return;
+  }
 
   {
     int one = 1;
@@ -409,8 +468,7 @@ void get_user_data(interactive_t* ip) {
   if (num_bytes == -1) {
     debug(connections, "get_user_data: fd %d, read error: %s.\n", ip->fd,
           evutil_socket_error_to_string(evutil_socket_geterror(ip->fd)));
-    ip->iflags |= NET_DEAD;
-    remove_interactive(ip->ob, 0);
+    conn_close(ip);
     return;
   }
 
@@ -423,6 +481,8 @@ void get_user_data(interactive_t* ip) {
 
   /* process the data that we've just read */
 
+  // process_input() may destruct the user mid-buffer (PORT_TYPE_ASCII).
+  InteractiveScope const scope;
   switch (ip->connection_type) {
     case PORT_TYPE_WEBSOCKET:
       // Impossible, we don't handle it here
@@ -444,7 +504,7 @@ void get_user_data(interactive_t* ip) {
           // Reject non-positive (a negative prefix would drive a negative
           // text_space) and oversized message lengths.
           if (msg_len <= 0 || msg_len > MAX_TEXT - 5) {
-            remove_interactive(ip->ob, 0);
+            conn_close(ip);
           }
         } else {
           svalue_t value;
@@ -488,6 +548,9 @@ void get_user_data(interactive_t* ip) {
           push_malloced_string(str);
           set_eval(max_eval_cost);
           safe_apply(APPLY_PROCESS_INPUT, ip->ob, 1, ORIGIN_DRIVER);
+          if (conn_closing(ip)) {
+            return;
+          }
         }
 
         if (ip->text_start == ip->text_end) {

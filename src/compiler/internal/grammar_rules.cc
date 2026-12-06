@@ -2,6 +2,7 @@
 
 #include "vm/vm.h"
 #include "vm/internal/base/machine.h"
+#include "vm/internal/base/vm_stack.h"
 #include "compiler/internal/compiler.h"
 #include "compiler/internal/lexer.h"
 #include "base/internal/scratchpad.h"
@@ -476,7 +477,7 @@ LPC_INT rule_loop_open() {
    * catch{}/time_expression{} still cannot park), while SPECIAL_CONTEXT
    * does NOT: break/continue targeting this loop never crosses the catch
    * boundary, and rejecting it would break ordinary mudlib code. */
-  context = (context & NO_SUSPEND_CONTEXT) | LOOP_CONTEXT;
+  context = (context & (NO_SUSPEND_CONTEXT | KEEP_ERRORS_CONTEXT)) | LOOP_CONTEXT;
   return saved;
 }
 
@@ -485,7 +486,7 @@ LPC_INT rule_special_context_open() {
   /* catch{} / time_expression{}: break/continue may not cross out of it
    * (SPECIAL_CONTEXT), and nothing inside may suspend, at any nesting
    * depth (NO_SUSPEND_CONTEXT, which loops/switches carry through) */
-  context = SPECIAL_CONTEXT | NO_SUSPEND_CONTEXT;
+  context = SPECIAL_CONTEXT | NO_SUSPEND_CONTEXT | KEEP_ERRORS_CONTEXT;
   return saved;
 }
 
@@ -502,6 +503,45 @@ LPC_INT rule_tree_context_open() {
 }
 
 LPC_INT rule_block_open() { return (LPC_INT)current_number_of_locals; }
+
+// ============================================================================
+// Abandoned scopes. Each *_open() above saves state in a mid-rule action that
+// its production's own action restores when it reduces. When Bison error
+// recovery discards the production instead, the restore never ran, and the
+// rest of the compile saw a stale context, current_type, locals scope or
+// function context (pop_n_locals()'s clamp exists because of it). grammar.y's
+// %destructor calls these on every such discarded symbol, so each opened
+// scope is closed exactly once, by reduction or by discard.
+// ============================================================================
+
+void rule_context_abandon(LPC_INT saved_context) { context = saved_context; }
+
+void rule_special_context_abandon(LPC_INT saved) {
+  context = SAVED_CONTEXT_FLAGS(saved);
+  current_type = SAVED_CONTEXT_TYPE(saved);
+}
+
+void rule_block_abandon(LPC_INT saved_locals) {
+  if (current_number_of_locals > saved_locals) {
+    // No "unused local" warnings: the block was thrown away by error
+    // recovery, and the compile is failing on the syntax error already.
+    pop_n_locals(current_number_of_locals - static_cast<int>(saved_locals), false);
+  }
+}
+
+void rule_switch_abandon(LPC_INT saved_context, LPC_INT saved_cases_size) {
+  context = saved_context;
+  if (mem_block[A_CASES].current_size > saved_cases_size) {
+    mem_block[A_CASES].current_size = saved_cases_size;
+  }
+}
+
+void rule_call_abandon(LPC_INT saved_context, LPC_INT saved_refs) {
+  context = saved_context;
+  num_refs = saved_refs;
+}
+
+void rule_dollar_abandon(function_context_t* saved) { current_function_context = saved; }
 
 void rule_number(parse_node_t** result, LPC_INT val) { CREATE_NUMBER(*result, val); }
 

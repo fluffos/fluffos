@@ -1,6 +1,7 @@
 #include "base/std.h"
 
 #include "vm/internal/base/machine.h"
+#include "vm/internal/base/vm_stack.h"
 
 #include <chrono>
 #include <deque>
@@ -9,6 +10,7 @@
 #include "backend.h"
 #include "thirdparty/scope_guard/scope_guard.hpp"  // DEFER
 #include "vm/internal/eval_limit.h"
+#include "vm/internal/hooks.h"
 #include "vm/internal/simulate.h"  // throw_error (cancellation raise)
 #include "include/promise.h"  // LPC-visible rejection reasons
 
@@ -18,7 +20,7 @@
  * event, so delivery runs after the current execution finishes but within
  * the same tick (call_tick_events() re-loops until the tick's queue drains).
  * A drain that cannot finish in one turn continues through the EVENT LOOP
- * (schedule_drain_continue) rather than the tick queue, so network I/O and
+ * (drain_arm(DrainArm::LoopYield)) rather than the tick queue, so network I/O and
  * command scheduling proceed between turns.
  */
 
@@ -100,10 +102,10 @@ struct QueuedReaction {
   promise_combinator_t* comb;
   int comb_index;
   promise_t* source;
+  bool adopts = false; /* see promise_reaction_t::adopts */
 };
 
 std::deque<QueuedReaction> g_promise_microtasks;
-bool g_drain_scheduled = false;
 /* Latched by promise_cleanup(): the queue is dead, deliveries can never run
  * again, so a late settle (something freed after it in the shutdown
  * sequence) frees its reaction on the spot instead of queueing a leak. */
@@ -276,13 +278,29 @@ TickEvent* g_yield_event = nullptr;
  * be tallied. Ordinary promise traffic with no I/O at all moved the counter
  * ~250/second before this exclusion. */
 bool g_draining = false;
-/* Whether the currently pending drain event is a gametick one. A gametick
- * event armed from inside dispatch is fine -- it runs in that same pass --
- * but if it has NOT run yet and an external settle arrives afterwards, that
- * settle would piggyback on it and wait for the next gametick, which is the
- * latency this arming split exists to avoid. Tracked so such a settle can
- * upgrade the pending event to a walltime one. */
-bool g_drain_event_is_tick = false;
+/* The drain's pending event -- at most one -- and what kind it is:
+ *
+ *   None --schedule_drain()----------> Tick (inside gametick dispatch)
+ *                                   or Wall (anywhere else)
+ *   Tick --external settle-----------> Wall (upgrade: see schedule_drain())
+ *   any  --turn ran out of budget----> LoopYield
+ *   any  --drain starts / shutdown---> None (the event is the backend's)
+ *
+ * A gametick event armed from inside dispatch is fine -- it runs in that same
+ * pass -- but if it has NOT run yet and an external settle arrives
+ * afterwards, that settle would piggyback on it and wait for the next
+ * gametick, which is the latency the arming split exists to avoid; hence the
+ * upgrade. Re-arming always invalidates the event it replaces (drain_arm()):
+ * a one-flag "scheduled" latch could not express "replace the pending event
+ * with a different kind" (AGENTS.md section 13 item 18). This used to be
+ * three globals -- a scheduled flag, the event, and an is-tick flag that
+ * could not tell a walltime arming from a loop-yield one. */
+enum class DrainArm : unsigned char { None, Tick, Wall, LoopYield };
+struct DrainArming {
+  DrainArm kind = DrainArm::None;
+  TickEvent* event = nullptr;
+};
+DrainArming g_drain;
 /* Log a sustained backlog this often (in consecutive yields), so the signal
  * is bounded rather than one line per slice. */
 constexpr int kDrainYieldLogInterval = 1000;
@@ -308,25 +326,47 @@ void drain_promise_microtasks();
  * event instead, which the loop dispatches on its next pass.
  *
  * Continuing a drain that ran out of batch is a different thing again and
- * goes through schedule_drain_continue() below. Because a mid-drain settle
- * has usually already armed an event here (setting g_drain_scheduled), that
- * continuation must CANCEL the pending one first, hence g_drain_event. */
-TickEvent* g_drain_event = nullptr;
+ * goes through drain_arm(DrainArm::LoopYield). Because a mid-drain settle
+ * has usually already armed an event here, that continuation must CANCEL
+ * the pending one first, which drain_arm() does. */
+
+/* Forget the pending event without touching it: it is firing now, or the
+ * backend is about to delete it. */
+void drain_forget() { g_drain = DrainArming{}; }
+
+/* Arm the drain with an event of `kind`, invalidating whatever was armed. */
+void drain_arm(DrainArm kind) {
+  if (g_drain.event != nullptr) {
+    g_drain.event->valid = false;
+  }
+  TickEvent::callback_type cb([] { drain_promise_microtasks(); });
+  TickEvent* event = nullptr;
+  switch (kind) {
+    case DrainArm::Tick:
+      event = add_gametick_event(0, std::move(cb));
+      break;
+    case DrainArm::Wall:
+      event = add_walltime_event(std::chrono::milliseconds(0), std::move(cb));
+      break;
+    case DrainArm::LoopYield:
+      event = add_loop_yield_event(std::move(cb));
+      break;
+    case DrainArm::None:
+      break;
+  }
+  g_drain = DrainArming{kind, event};
+}
 
 void schedule_drain() {
-  if (g_drain_scheduled) {
+  if (g_drain.kind != DrainArm::None) {
     /* Already armed. If that arming was a gametick event and this settle is
      * an EXTERNAL arrival (an I/O completion, say), the pending event will
      * not be looked at until the next gametick -- so upgrade it to a
      * walltime event, which the loop dispatches on its next pass. Without
      * this the split below is only correct for the first settle. */
     if (!g_draining && !backend_in_tick_events()) {
-      if (g_drain_event_is_tick && g_drain_event != nullptr) {
-        g_drain_event->valid = false;
-        g_drain_event = add_walltime_event(
-            std::chrono::milliseconds(0),
-            TickEvent::callback_type([] { drain_promise_microtasks(); }));
-        g_drain_event_is_tick = false;
+      if (g_drain.kind == DrainArm::Tick) {
+        drain_arm(DrainArm::Wall);
       }
       /* Counted whether this settle did the upgrade or found the pending
        * arming already loop-based: either way it is an external arrival that
@@ -339,26 +379,19 @@ void schedule_drain() {
     }
     return;
   }
-  g_drain_scheduled = true;
-  TickEvent::callback_type cb([] { drain_promise_microtasks(); });
   /* delay 0 here is a one-shot, not a self-re-posting callback, so it cannot
    * spin the loop the way a zero-delay continuation would (see
-   * schedule_drain_continue) -- it just runs on the next pass. */
-  /* std::move on both arms: exactly one runs, so neither can observe the
-   * other's moved-from `cb`, and the callback holds a std::function's heap
-   * allocation worth not copying. */
+   * drain_arm(LoopYield)) -- it just runs on the next pass. */
   if (backend_in_tick_events()) {
-    g_drain_event = add_gametick_event(0, std::move(cb));
-    g_drain_event_is_tick = true;
+    drain_arm(DrainArm::Tick);
   } else {
-    g_drain_event_is_tick = false;
     /* An EXTERNAL arrival: not gametick dispatch, and not a settle made by a
      * delivery inside a running drain. This is the package/async I/O
      * completion case, which is what the counter is for. */
     if (!g_draining) {
       g_drain_arms_loop_total++;
     }
-    g_drain_event = add_walltime_event(std::chrono::milliseconds(0), std::move(cb));
+    drain_arm(DrainArm::Wall);
   }
 }
 
@@ -396,27 +429,9 @@ void schedule_drain() {
  * sustained load still ~1ms median.
  *
  * The wasm backend gets the same guarantee from the other side: its loop is
- * host-driven, so returning to the page IS the yield. */
-
-void schedule_drain_continue() {
-  if (!g_drain_scheduled) {
-    g_drain_scheduled = true;
-    /* This arming is a WALLTIME event, so record that. Leaving the flag at
-     * whatever the previous arming set it to (a gametick event, if the drain
-     * that just yielded had been armed from inside tick dispatch) makes
-     * schedule_drain()'s upgrade branch fire against a continuation that is
-     * already loop-armed: it cancels the 1ms re-post and replaces it with a
-     * 0ms one. libevent activates a zero timeout immediately rather than
-     * queueing it, so under sustained external settles -- exactly the
-     * package/async I/O load this backpressure exists for -- every settle
-     * converts the throttled continuation back into an immediate one and the
-     * 1ms delay stops doing its job. */
-    g_drain_event_is_tick = false;
-    g_drain_event = add_loop_yield_event(TickEvent::callback_type([] {
-      drain_promise_microtasks();
-    }));
-  }
-}
+ * host-driven, so returning to the page IS the yield. That is the
+ * LoopYield arming, made by the drain itself when a turn runs out of budget.
+ */
 
 /* How many deliveries one turn of the event loop may make.
  *
@@ -476,6 +491,7 @@ void enqueue_reaction(promise_t* source, promise_reaction_t* r) {
   source->ref++;
   QueuedReaction qr{r->on_fulfilled, r->on_rejected, r->next,       r->command_giver,
                     r->coro,         r->comb,        r->comb_index, source};
+  qr.adopts = r->adopts;
   if (qr.coro != nullptr) {
     qr.coro->queued = true;
   }
@@ -523,7 +539,7 @@ bool invoke_handler(funptr_t* fp, svalue_t* arg, svalue_t* out) {
      * `maximum evaluation cost` is the strongest possible signal that the
      * loop wants the driver back. Re-arming a budget here would hide that,
      * and clearing the flag would too. The turn clears both on its way out. */
-    too_deep_error = 0;
+    eval_note_caught_error();
     pop_context(&econ);
     return false;
   }
@@ -532,6 +548,40 @@ bool invoke_handler(funptr_t* fp, svalue_t* arg, svalue_t* out) {
 /* forward decl: resumes a parked async body when its awaited promise
  * settles; frees the coroutine. */
 void resume_coroutine(lpc_coroutine_t* coro, promise_t* source);
+
+/* Log a rejection that goes unobserved by its own route: "<what> (rejected
+ * by <origin>): <reason>". Used at deallocation for an unhandled rejection,
+ * and when a rejection loses its claim on a chained promise the mudlib
+ * committed to another promise (another reaction on the same source may
+ * still have seen it; this route did not).
+ * Renders the VALUE where it is cheap to, not just its type name: non-string
+ * reasons are routine (the promise forms of async_read/async_write/
+ * async_getdir reject with the callback convention's negative int), and a
+ * bare "(int)" tells the author nothing. Scalars only -- svalue_to_string()
+ * lives in package/core, and this must stay allocation-light on a
+ * deallocation path. */
+static void report_rejection(const char* what, const char* origin, const svalue_t* v) {
+  switch (v->type) {
+    case T_STRING:
+      debug_message("%s (rejected by %s): %s\n", what, origin, v->u.string);
+      break;
+    case T_NUMBER:
+      debug_message("%s (rejected by %s): (int) %" LPC_INT_FMTSTR_P "\n", what, origin,
+                    v->u.number);
+      break;
+    case T_REAL:
+      debug_message("%s (rejected by %s): (float) %f\n", what, origin,
+                    static_cast<double>(v->u.real));
+      break;
+    case T_OBJECT:
+      debug_message("%s (rejected by %s): (object) /%s\n", what, origin,
+                    v->u.ob->obname ? v->u.ob->obname : "?");
+      break;
+    default:
+      debug_message("%s (rejected by %s): (%s)\n", what, origin, type_name(v->type));
+      break;
+  }
+}
 
 void deliver_reaction(QueuedReaction* qr) {
   promise_t* src = qr->source;
@@ -592,23 +642,47 @@ void deliver_reaction(QueuedReaction* qr) {
      * link of an adoption chain for nothing. */
     set_eval(max_eval_cost);
     svalue_t out = const0;
+    /* The chained promise is the handler's result channel, but the mudlib
+     * holds it too and may already have resolved it -- with a promise that
+     * is still pending, which commits its fate without settling it. The
+     * handler's result is then an outside claim that loses, exactly as a
+     * driver result does (promise_claim_*). */
     if (invoke_handler(handler, &src->result, &out)) {
       if (qr->next) {
-        promise_resolve_with(qr->next, &out);
+        promise_claim_resolve(qr->next, &out);
       }
     } else {
-      if (qr->next) {
-        promise_settle(qr->next, &out, 1);
+      if (qr->next && !promise_claim_settle(qr->next, &out, 1) &&
+          qr->next->state == PROMISE_PENDING) {
+        /* the handler's error had nowhere to go: the mudlib committed its
+         * chained promise to another promise. (If the mudlib settled the
+         * chain itself -- a consumer timeout, say -- a late result losing to
+         * it is the point, and stays silent as it always was.) */
+        report_rejection("Discarded promise rejection, its chained promise adopts another",
+                         "a promise_then() handler", &out);
       }
     }
     free_svalue(&out, "deliver_reaction");
   } else {
-    /* pass-through: propagate the source's state to the chained promise */
+    /* pass-through: propagate the source's state to the chained promise.
+     * Completing an adoption is the settlement `next` was committed to;
+     * passing a promise_then() chain through is an outside claim (above). */
     if (qr->next) {
-      if (rejected) {
-        promise_settle(qr->next, &src->result, 1, src->from_cancel);
+      if (qr->adopts) {
+        if (rejected) {
+          promise_settle(qr->next, &src->result, 1, src->from_cancel);
+        } else {
+          promise_resolve_with(qr->next, &src->result);
+        }
+      } else if (rejected) {
+        if (!promise_claim_settle(qr->next, &src->result, 1, src->from_cancel) &&
+            !src->from_cancel && qr->next->state == PROMISE_PENDING) {
+          report_rejection("Discarded promise rejection, its chained promise adopts another",
+                           src->reject_origin ? src->reject_origin : "unknown location",
+                           &src->result);
+        }
       } else {
-        promise_resolve_with(qr->next, &src->result);
+        promise_claim_resolve(qr->next, &src->result);
       }
     }
   }
@@ -621,13 +695,12 @@ void deliver_reaction(QueuedReaction* qr) {
 void drain_promise_microtasks() {
   g_draining = true;
   DEFER { g_draining = false; };
-  g_drain_scheduled = false;
-  g_drain_event = nullptr; /* the event now firing is being disposed */
+  drain_forget(); /* the event now firing is being disposed */
 
   /* Turn scheduling. The drain must never hold the driver: while it runs,
    * nothing else does -- no socket reads, no command scheduling, no
    * heartbeats. So a turn makes a bounded amount of progress and then
-   * re-posts itself to the event loop (schedule_drain_continue), which is
+   * re-posts itself to the event loop (drain_arm(DrainArm::LoopYield)), which is
    * where pending network I/O is actually serviced, picking the queue back
    * up on the next loop iteration.
    *
@@ -687,10 +760,7 @@ void drain_promise_microtasks() {
   /* The flags belong to the deliveries, not to the backend: a turn that ends
    * on an exhausted delivery must not leave `outoftime` set for whatever the
    * loop runs next (which arms its own budget, but reads the flag first). */
-  DEFER {
-    outoftime = 0;
-    max_eval_error = 0;
-  };
+  DEFER { eval_budget_reset(); };
 
   while (!g_promise_microtasks.empty()) {
     if (!first) {
@@ -725,7 +795,7 @@ void drain_promise_microtasks() {
       restore_context(&econ);
       free_svalue(&catch_value, "drain_promise_microtasks");
       catch_value = const0;
-      too_deep_error = 0;
+      eval_note_caught_error();
       /* the delivery died mid-way: release whatever it still owned
        * (deliver_reaction nulls each field as ownership is consumed, so
        * this cannot double-free what the failed path already released) */
@@ -747,17 +817,12 @@ void drain_promise_microtasks() {
           g_consecutive_drain_yields, static_cast<int>(g_promise_microtasks.size()));
     }
     /* A mid-drain settle has usually already armed a same-tick GAMETICK
-     * event (and set g_drain_scheduled). That one is serviced from inside
+     * event. That one is serviced from inside
      * call_tick_events() without ever returning to the loop, which is
      * exactly what re-posting is trying to avoid. Cancel it and re-arm as a
      * walltime event so the loop gets to read sockets and queue commands
      * before the next batch. */
-    if (g_drain_event != nullptr) {
-      g_drain_event->valid = false;
-      g_drain_event = nullptr;
-    }
-    g_drain_scheduled = false;
-    schedule_drain_continue();
+    drain_arm(DrainArm::LoopYield);
   } else {
     g_consecutive_drain_yields = 0;
   }
@@ -770,7 +835,7 @@ void drain_promise_microtasks() {
 /* innermost acatch() region marker above `floor_csp`, or null */
 control_stack_t* find_acatch_marker(control_stack_t* floor_csp) {
   for (control_stack_t* f = csp; f > floor_csp; f--) {
-    if ((f->framekind & FRAME_MASK) == FRAME_CATCH && (f->framekind & FRAME_ASYNC)) {
+    if (frame_kind(f->framekind) == FRAME_CATCH && (f->framekind & FRAME_ASYNC)) {
       return f;
     }
   }
@@ -924,7 +989,7 @@ bool run_coroutine_body(char* entry_pc, promise_t* p, control_stack_t* async_fra
          * unwind below cuts the control stack back to the marker, so depth
          * is no longer exceeded when the region's continuation runs. Only
          * the eval-cost error stays unswallowable. */
-        too_deep_error = 0;
+        eval_note_caught_error();
         /* The unwind pops control frames, which runs defer() handlers --
          * arbitrary LPC that can error() again. If that happens the stacks
          * are mid-unwind, so fall through to the reject path (which cuts
@@ -957,7 +1022,7 @@ bool run_coroutine_body(char* entry_pc, promise_t* p, control_stack_t* async_fra
        * pre-stamped flag that would outlive a declined cancel. */
       (void)promise_settle(p, &err, 1, is_driver_cancelled_reason(&err));
       free_svalue(&err, "run_coroutine_body");
-      too_deep_error = 0;
+      eval_note_caught_error();
       if (max_eval_error) {
         propagate_eval_error = true;
       }
@@ -1070,6 +1135,9 @@ void free_coroutine(lpc_coroutine_t* coro, svalue_t* reject_with, bool run_lpc,
   }
   free_promise(coro->result_promise);
   free_object(&coro->ob, "free_coroutine");
+  if (coro->hook_target) {
+    free_object(&coro->hook_target, "free_coroutine");
+  }
   if (coro->prev_ob) {
     free_object(&coro->prev_ob, "free_coroutine");
   }
@@ -1193,8 +1261,19 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
    * re-pushed ABOVE this frame, so the entry would stamp the innermost
    * marker instead and the body's F_RETURN would sail past this frame
    * into stale pc. */
-  push_control_stack(FRAME_FUNCTION | FRAME_ASYNC | FRAME_OB_CHANGE | FRAME_EXTERNAL);
+  /* Preserve FRAME_HOOKED across resume so function AFTER / "time" still fire
+   * when an async body completes after await. */
+  int async_frkind = FRAME_FUNCTION | FRAME_ASYNC | FRAME_OB_CHANGE | FRAME_EXTERNAL;
+  if (g_hook_mask & HOOK_MASK_LPC_FUNC_AFTER) {
+    async_frkind |= FRAME_HOOKED;
+  }
+  push_control_stack(async_frkind);
   control_stack_t* const async_frame = csp;
+  if (async_frkind & FRAME_HOOKED) {
+    csp->hook_target =
+        coro->hook_target && !(coro->hook_target->flags & O_DESTRUCTED) ? coro->hook_target
+                                                                          : coro->ob;
+  }
   csp->fr.table_index = coro->table_index;
   csp->num_local_variables = coro->num_local_variables;
   csp->defers = coro->defers;
@@ -1378,7 +1457,7 @@ promise_t* promise_async_yield() {
          * efuns refuse a second settle in that state on the grounds that
          * the adoption owns the outcome; settling here anyway would
          * override it and silently discard the adopted value. */
-        if (!p->resolving) {
+        if (!promise_fate_committed(p)) {
           svalue_t zero = const0;
           (void)promise_settle(p, &zero, 0);
         }
@@ -1469,38 +1548,8 @@ void dealloc_promise(promise_t* p) {
      * object, function or line -- and it is printed at DEALLOCATION, which
      * can be arbitrarily far from the rejection, so there is nothing else in
      * the log to correlate it with. */
-    const char* const origin = p->reject_origin ? p->reject_origin : "unknown location";
-    if (p->result.type == T_STRING) {
-      debug_message("Unhandled promise rejection (rejected by %s): %s\n", origin,
-                    p->result.u.string);
-    } else {
-      /* Render the VALUE where it is cheap to, not just its type name:
-       * non-string reasons are routine here (the promise forms of
-       * async_read/async_write/async_getdir reject with the callback
-       * convention's negative int), and "Unhandled promise rejection:
-       * (int)" tells the author nothing. Scalars only -- svalue_to_string()
-       * lives in package/core, and this must stay allocation-light on a
-       * deallocation path. */
-      switch (p->result.type) {
-        case T_NUMBER:
-          debug_message("Unhandled promise rejection (rejected by %s): (int) %" LPC_INT_FMTSTR_P
-                        "\n",
-                        origin, p->result.u.number);
-          break;
-        case T_REAL:
-          debug_message("Unhandled promise rejection (rejected by %s): (float) %f\n", origin,
-                        static_cast<double>(p->result.u.real));
-          break;
-        case T_OBJECT:
-          debug_message("Unhandled promise rejection (rejected by %s): (object) /%s\n", origin,
-                        p->result.u.ob->obname ? p->result.u.ob->obname : "?");
-          break;
-        default:
-          debug_message("Unhandled promise rejection (rejected by %s): (%s)\n", origin,
-                        type_name(p->result.type));
-          break;
-      }
-    }
+    report_rejection("Unhandled promise rejection",
+                     p->reject_origin ? p->reject_origin : "unknown location", &p->result);
   }
   if (p->reject_origin != nullptr) {
     FREE_MSTR(p->reject_origin);
@@ -1530,14 +1579,17 @@ void dealloc_promise(promise_t* p) {
          * abandon routes, since the object is alive and the promise it
          * awaits is alive; it is the SOURCE that died.
          *
-         * Same safety net as the r.coro arm below, and gated on `resolving`
-         * so an ordinary promise_then() chain keeps its documented
-         * behaviour: dropping the last reference to a plain pending promise
-         * frees its reactions and the awaiting side simply never runs, but
-         * that promise is still one LPC can settle itself. Only the adopted
-         * case is unrecoverable. promise_settle() only queues, so no LPC
-         * runs here. */
-        if (r.next->resolving && r.next->state == PROMISE_PENDING) {
+         * Same safety net as the r.coro arm below, and gated on the
+         * reaction being the ADOPTION (`adopts`), not on next->resolving: an
+         * ordinary promise_then() chain keeps its documented behaviour
+         * (dropping the last reference to a plain pending promise frees its
+         * reactions and the awaiting side simply never runs, but that
+         * promise is still one LPC can settle itself), and a chain the
+         * mudlib resolved with ANOTHER promise is resolving too -- but it is
+         * waiting on that one, not on p, and must be left to it. Only the
+         * adopted case is unrecoverable. promise_settle() only queues, so no
+         * LPC runs here. */
+        if (r.adopts && r.next->state == PROMISE_PENDING) {
           svalue_t err;
           err.type = T_STRING;
           err.subtype = STRING_CONSTANT;
@@ -1612,6 +1664,21 @@ int promise_settle(promise_t* p, svalue_t* value, int rejected, bool from_cancel
   return 1;
 }
 
+int promise_claim_settle(promise_t* p, svalue_t* value, int rejected, bool from_cancel) {
+  if (promise_fate_committed(p)) {
+    return 0;
+  }
+  return promise_settle(p, value, rejected, from_cancel);
+}
+
+int promise_claim_resolve(promise_t* p, svalue_t* value) {
+  if (promise_fate_committed(p)) {
+    return 0;
+  }
+  promise_resolve_with(p, value);
+  return 1;
+}
+
 void promise_resolve_with(promise_t* p, svalue_t* value) {
   if (value->type == T_PROMISE) {
     promise_t* src = value->u.prom;
@@ -1629,18 +1696,18 @@ void promise_resolve_with(promise_t* p, svalue_t* value) {
     p->resolving = true;
     p->ref++;
     src->handled = true; /* the rejection, if any, propagates to p */
-    promise_add_reaction(src, nullptr, nullptr, p, nullptr);
+    promise_add_reaction(src, nullptr, nullptr, p, nullptr, /*adopts=*/true);
     return;
   }
   promise_settle(p, value, 0);
 }
 
 void promise_add_reaction(promise_t* p, funptr_t* on_fulfilled, funptr_t* on_rejected,
-                          promise_t* next, object_t* giver) {
+                          promise_t* next, object_t* giver, bool adopts) {
   if (on_rejected || next) {
     p->handled = true;
   }
-  promise_reaction_t r{on_fulfilled, on_rejected, next, giver, nullptr, nullptr, 0};
+  promise_reaction_t r{on_fulfilled, on_rejected, next, giver, nullptr, nullptr, 0, adopts};
   if (p->state == PROMISE_PENDING) {
     if (!p->reactions) {
       p->reactions = new std::vector<promise_reaction_t>();
@@ -1714,15 +1781,18 @@ svalue_t* promise_map_slot(mapping_t* m, const char* key) {
  * if this input decided the outcome. Runs no LPC. */
 void deliver_combinator(promise_combinator_t* c, int index, svalue_t* value, bool rejected,
                        bool from_cancel) {
+  /* c->result is the mudlib's promise too: it may already be resolved with
+   * a pending promise (fate committed). The aggregate is then an outside
+   * claim that loses, like every other driver result (promise_claim_*). */
   switch (c->kind) {
     case PROMISE_COMB_RACE:
       /* first to settle decides, either way */
-      (void)promise_settle(c->result, value, rejected ? 1 : 0, rejected && from_cancel);
+      (void)promise_claim_settle(c->result, value, rejected ? 1 : 0, rejected && from_cancel);
       break;
 
     case PROMISE_COMB_ALL:
       if (rejected) {
-        (void)promise_settle(c->result, value, 1, from_cancel); /* fail fast */
+        (void)promise_claim_settle(c->result, value, 1, from_cancel); /* fail fast */
       } else {
         assign_svalue(&c->slots->item[index], value);
       }
@@ -1732,7 +1802,7 @@ void deliver_combinator(promise_combinator_t* c, int index, svalue_t* value, boo
       if (rejected) {
         assign_svalue(&c->slots->item[index], value);
       } else {
-        (void)promise_settle(c->result, value, 0); /* first success wins */
+        (void)promise_claim_settle(c->result, value, 0); /* first success wins */
       }
       break;
 
@@ -1765,13 +1835,13 @@ void deliver_combinator(promise_combinator_t* c, int index, svalue_t* value, boo
       svalue_t all = const0;
       all.type = T_ARRAY;
       all.u.arr = c->slots;
-      (void)promise_settle(c->result, &all, 0);
+      (void)promise_claim_settle(c->result, &all, 0);
     } else if (c->kind == PROMISE_COMB_ANY) {
       /* every input rejected: reject with the array of reasons */
       svalue_t all = const0;
       all.type = T_ARRAY;
       all.u.arr = c->slots;
-      (void)promise_settle(c->result, &all, 1);
+      (void)promise_claim_settle(c->result, &all, 1);
     }
   }
 }
@@ -1870,7 +1940,7 @@ int promise_request_cancel(promise_t* p) {
      * link cannot stop its upstream. */
     error("promise_cancel: promise does not belong to an async function.\n");
   }
-  if (p->state != PROMISE_PENDING || p->resolving) {
+  if (promise_fate_committed(p)) {
     /* Already finished, or the body returned a still-pending promise and is
      * gone -- in both cases there is no frame left to interrupt. NOT an
      * error: a body racing to completion against its canceller is the
@@ -2005,11 +2075,11 @@ void coroutine_await_pending(promise_t* awaited) {
    * pinned across the suspension) */
   control_stack_t* async_frame = nullptr;
   for (control_stack_t* f = csp; f >= control_stack; f--) {
-    if ((f->framekind & FRAME_MASK) == FRAME_FUNCTION && (f->framekind & FRAME_ASYNC)) {
+    if (frame_kind(f->framekind) == FRAME_FUNCTION && (f->framekind & FRAME_ASYNC)) {
       async_frame = f;
       break;
     }
-    if (!((f->framekind & FRAME_MASK) == FRAME_CATCH && (f->framekind & FRAME_ASYNC))) {
+    if (!(frame_kind(f->framekind) == FRAME_CATCH && (f->framekind & FRAME_ASYNC))) {
       break;
     }
   }
@@ -2077,9 +2147,16 @@ void coroutine_await_pending(promise_t* awaited) {
    *     variable goes through find_value() into the object's variable
    *     block) has a second relocation base and its own lifetime questions;
    *     refused for now rather than guessed at.
-   *   - T_LVALUE_BYTE / _CODEPOINT / _RANGE are backed by SHARED VM globals
-   *     (AGENTS.md section 13.9), one instance at a time by construction, so
-   *     they can never be per-frame state -- these stay refused permanently.
+   *   - T_LVALUE_BYTE / _CODEPOINT / _RANGE are per-instance since #1358,
+   *     but each addresses its container without holding it: a byte lvalue
+   *     is a raw pointer into the buffer's bytes, and a codepoint/range box
+   *     points at the slot that owns the string or array. Neither survives
+   *     the container being replaced or freed while suspended. Ordinary and
+   *     compound stores evaluate their right-hand side before pushing their
+   *     destination (and the common ones push no lvalue at all:
+   *     F_*_ASSIGN_LOCAL/GLOBAL, F_*_OP), so none is pending there; the one
+   *     shape that holds an lvalue across LPC is ||= / &&= / ??=, e.g.
+   *     `a[0] ||= await p`, which this refuses.
    *   - T_REF and T_ERROR_HANDLER own heap state whose unwind is tied to
    *     this C++ frame. */
   for (svalue_t* v = fp; v < sp; v++) {
@@ -2103,6 +2180,11 @@ void coroutine_await_pending(promise_t* awaited) {
   g_coroutine_promise->ref++;
   coro->ob = current_object;
   add_ref(current_object, "coroutine");
+  coro->hook_target = nullptr;
+  if (async_frame->hook_target && async_frame->hook_target != current_object) {
+    coro->hook_target = async_frame->hook_target;
+    add_ref(coro->hook_target, "coroutine hook target");
+  }
   coro->prev_ob = previous_ob;
   if (previous_ob) {
     add_ref(previous_ob, "coroutine");
@@ -2433,6 +2515,9 @@ void push_refed_promise(promise_t* p) {
 void mark_coroutine(lpc_coroutine_t* coro) {
   coro->result_promise->extra_ref++;
   coro->ob->extra_ref++;
+  if (coro->hook_target) {
+    coro->hook_target->extra_ref++;
+  }
   if (coro->prev_ob) {
     coro->prev_ob->extra_ref++;
   }
@@ -2570,13 +2655,11 @@ void mark_promise_queue() {
 
 void promise_cleanup() {
   g_promises_shut_down = true;
-  /* The TickEvent g_drain_event points at is owned by the backend and is
+  /* The TickEvent g_drain.event points at is owned by the backend and is
    * deleted by clear_tick_events()/clear_walltime_events(), which run AFTER
    * this in the shutdown sequence. Drop our pointer now rather than relying
    * on g_promises_shut_down keeping every later reader away from it. */
-  g_drain_event = nullptr;
-  g_drain_event_is_tick = false;
-  g_drain_scheduled = false;
+  drain_forget();
   /* Same reasoning for the yield event, whose TickEvent the backend deletes
    * (without running it) in clear_walltime_events().
    *

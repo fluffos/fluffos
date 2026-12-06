@@ -26,6 +26,10 @@ A parameter list attached **directly** to the name (no space before
 #define MSG(who, text) tell_object(who, text "\n")
 ```
 
+The parameters are identifiers separated by commas; any other parameter
+list (`F(a b)`, `F(1)`, `F(a,)`) is a compile error. A parameter may
+be named like a keyword, since the preprocessor sees only words.
+
 Arguments are collected with full nesting awareness — commas inside
 parentheses, strings, or character literals do not split arguments.
 Parenthesize parameters in the body (as above) to avoid precedence

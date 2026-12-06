@@ -3,9 +3,13 @@
 #include "base/internal/tracing.h"
 #include "vm/vm.h"
 #include "vm/internal/base/machine.h"
+#include "vm/internal/base/vm_stack.h"
+#include "vm/internal/hooks.h"
+#include "vm/internal/apply.h"
 #include "compiler/internal/lexer.h"  // for instrs, FIXME
 
 #include "packages/core/replace_program.h"
+#include "thirdparty/scope_guard/scope_guard.hpp"
 
 #include <cstring>
 #include <unordered_map>
@@ -525,10 +529,16 @@ funptr_t* make_functional_funp(short num_arg, short num_local, short len, svalue
   return fp;
 }
 
-typedef void (*func_t)(void);
-extern func_t efun_table[];
+/* dispatch_hooks is false only for the redo of a call whose function hooks
+ * already ran and recompiled the owner (see hook_call_target_state()); that
+ * call's num_arg already includes the pointer's bound args. */
+static svalue_t* call_function_pointer_impl(funptr_t* funp, int num_arg, bool dispatch_hooks);
 
 svalue_t* call_function_pointer(funptr_t* funp, int num_arg) {
+  return call_function_pointer_impl(funp, num_arg, true);
+}
+
+static svalue_t* call_function_pointer_impl(funptr_t* funp, int num_arg, bool dispatch_hooks) {
   array_t* v;
 
   if (!funp->hdr.owner || (funp->hdr.owner->flags & O_DESTRUCTED)) {
@@ -560,7 +570,9 @@ svalue_t* call_function_pointer(funptr_t* funp, int num_arg) {
       break;
   }
   setup_fake_frame(funp);
-  if ((v = funp->hdr.args)) {
+  /* A redo (!dispatch_hooks) re-enters with the bound args already merged
+   * into the num_arg on the stack. */
+  if (dispatch_hooks && (v = funp->hdr.args)) {
     check_for_destr(v);
     num_arg = merge_arg_lists(num_arg, v, 0);
   }
@@ -590,29 +602,70 @@ svalue_t* call_function_pointer(funptr_t* funp, int num_arg) {
          also on eval_cost here, which is ok for just 1 efun */
       {
         int j, n = num_arg;
-        st_num_arg = num_arg;
 
         if (n >= 4 || instrs[i].max_arg == -1) {
           n = instrs[i].min_arg;
+        }
+        /* instrs[].type holds the first 4 argument types only; the generated
+         * efun binding checks every typed argument again anyway. */
+        if (n > 4) {
+          n = 4;
         }
 
         for (j = 0; j < n; j++) {
           CHECK_TYPES(sp - num_arg + j + 1, instrs[i].type[j], j + 1, i);
         }
 
+        const char* ename = instrs[i].name;
+        object_t* efun_filter_ob = nullptr;
+        if (g_hook_mask & HOOK_MASK_EFUN) {
+          svalue_t answered{};
+          HookGateResult gr =
+              hook_dispatch_efun_before(ename, num_arg, &answered, &efun_filter_ob);
+          if (gr == HookGateResult::Refuse) {
+            pop_n_elems(num_arg);
+            free_svalue(&answered, "efun hook refuse");
+            free_svalue(&apply_ret_value, "call_function_pointer");
+            apply_ret_value = const0;
+            if (instrs[i].ret_type != TYPE_NOVALUE) {
+              push_number(0);
+              apply_ret_value = *sp--;
+            }
+            remove_fake_frame();
+            return &apply_ret_value;
+          }
+          free_svalue(&answered, "efun hook");
+        }
+
         {
-          ScopedTracer _efun_tracer(instrs[i].name, EventCategory::LPC_EFUN, [&] {
+          ScopedTracer _efun_tracer(ename, EventCategory::LPC_EFUN, [&] {
             json trace_context = {};
 
             json args = json::array();
-            for (int i = st_num_arg; i > 0; i--) {
-              args.push_back(svalue_to_json_summary(sp - i + 1));
+            for (int k = num_arg; k > 0; k--) {
+              args.push_back(svalue_to_json_summary(sp - k + 1));
             }
             trace_context["args"] = args;
             return trace_context;
           });
 
-          (*efun_table[i - EFUN_BASE])();
+#ifdef DEBUG
+          /* as in eval_instruction: every build checks the window as the efun
+           * returns; this re-check guards the generated thunks */
+          svalue_t* const expected_sp =
+              sp - num_arg + (instrs[i].ret_type == TYPE_NOVALUE ? 0 : 1);
+#endif
+          (*efun_table[i - EFUN_BASE])(num_arg);
+#ifdef DEBUG
+          if (sp != expected_sp) {
+            efun_stack_mismatch(ename, num_arg, sp - expected_sp);
+          }
+#endif
+        }
+
+        if (g_hook_mask & HOOK_MASK_EFUN) {
+          hook_dispatch_efun_after(ename, efun_filter_ob,
+                                   instrs[i].ret_type != TYPE_NOVALUE ? sp : nullptr);
         }
 
         free_svalue(&apply_ret_value, "call_function_pointer");
@@ -638,6 +691,11 @@ svalue_t* call_function_pointer(funptr_t* funp, int num_arg) {
        * declared defaults. Fill BEFORE fp is set: the helpers push the
        * missing values as ordinary arguments. */
       bool local_is_async = false;
+      program_t* def_prog = nullptr;
+      function_t* def_funp = nullptr;
+      /* The offsets setup_new_frame() will compute, for an AROUND hook */
+      int def_fio = 0;
+      int def_vio = 0;
       {
         auto* cprog = current_object->prog;
         int roff = funp->f.local.index;
@@ -645,10 +703,88 @@ svalue_t* call_function_pointer(funptr_t* funp, int num_arg) {
           roff = cprog->function_flags[roff] & ~FUNC_ALIAS;
         }
         local_is_async = (cprog->function_flags[roff] & FUNC_ASYNC) != 0;
-        auto result = get_function_at_index(cprog, roff);
+        auto result = get_function_at_index(cprog, roff, &def_fio, &def_vio);
         if (result.first != nullptr) {
-          num_arg = fill_default_args(result.first, &result.first->function_table[result.second],
-                                      cprog->function_flags[roff], num_arg);
+          def_prog = result.first;
+          def_funp = &result.first->function_table[result.second];
+          num_arg = fill_default_args(def_prog, def_funp, cprog->function_flags[roff], num_arg);
+        }
+      }
+
+      object_t* target = funp->hdr.owner;
+      if (dispatch_hooks && def_funp && target &&
+          (g_hook_mask & (HOOK_MASK_LPC_FUNC_ENTRY | HOOK_MASK_LPC_FUNC_AROUND))) {
+        /* Hold the (shared) name: it is the owner's program's, which a
+         * handler can free by recompiling the owner while later attachments
+         * still match against it. */
+        const char* const fname = ref_string(def_funp->funcname);
+        DEFER { free_string(fname); };
+        uint32_t const prog_generation = target->prog_generation;
+        if (g_hook_mask & HOOK_MASK_LPC_FUNC_ENTRY) {
+          svalue_t answered{};
+          HookGateResult gr =
+              hook_dispatch_function_before(target, fname, "function_pointer", num_arg, &answered);
+          if (gr == HookGateResult::Answered) {
+            pop_n_elems(num_arg);
+            push_svalue(&answered);
+            free_svalue(&answered, "function hook answer");
+            free_svalue(&apply_ret_value, "call_function_pointer");
+            apply_ret_value = *sp--;
+            remove_fake_frame();
+            return &apply_ret_value;
+          }
+          if (gr == HookGateResult::Refuse) {
+            pop_n_elems(num_arg);
+            if (answered.type == T_STRING) {
+              char buf[1024];
+              size_t n = SVALUE_STRLEN(&answered);
+              if (n >= sizeof(buf)) {
+                n = sizeof(buf) - 1;
+              }
+              memcpy(buf, answered.u.string, n);
+              buf[n] = '\0';
+              free_svalue(&answered, "function hook refuse");
+              error("%s", buf);
+            }
+            free_svalue(&answered, "function hook refuse");
+            error("Function call refused by hook.\n");
+          }
+        }
+        /* def_prog/def_funp and f.local.index describe the owner's program
+         * from before the handlers ran: checked before AROUND (which reads
+         * def_funp) and after. A destructed owner answers 0; a recompiled one
+         * is called again, without the hooks, which have had their say --
+         * the stale-pointer check at the top re-resolves the function by
+         * name in the new program. */
+        HookTargetState state = hook_call_target_state(target, prog_generation, num_arg);
+        if (state == HookTargetState::Destructed) {
+          free_svalue(&apply_ret_value, "call_function_pointer");
+          apply_ret_value = const0;
+          remove_fake_frame();
+          return &apply_ret_value;
+        }
+        if (state == HookTargetState::Recompiled) {
+          remove_fake_frame();
+          return call_function_pointer_impl(funp, num_arg, false);
+        }
+        if ((g_hook_mask & HOOK_MASK_LPC_FUNC_AROUND) &&
+            hook_dispatch_function_around(target, fname, "function_pointer", num_arg, def_prog,
+                                          def_funp->address, def_funp, def_fio, def_vio)) {
+          free_svalue(&apply_ret_value, "call_function_pointer");
+          apply_ret_value = *sp--;
+          remove_fake_frame();
+          return &apply_ret_value;
+        }
+        state = hook_call_target_state(target, prog_generation, num_arg);
+        if (state == HookTargetState::Destructed) {
+          free_svalue(&apply_ret_value, "call_function_pointer");
+          apply_ret_value = const0;
+          remove_fake_frame();
+          return &apply_ret_value;
+        }
+        if (state == HookTargetState::Recompiled) {
+          remove_fake_frame();
+          return call_function_pointer_impl(funp, num_arg, false);
         }
       }
 
@@ -662,6 +798,9 @@ svalue_t* call_function_pointer(funptr_t* funp, int num_arg) {
       csp->num_local_variables = num_arg;
       func = setup_new_frame(funp->f.local.index);
 
+      if (g_hook_mask & HOOK_MASK_LPC_FUNC_AFTER) {
+        hooks_mark_frame_for_after(target);
+      }
       if (local_is_async) {
         csp->framekind |= FRAME_ASYNC;
         run_async_function(current_prog->program + func->address, func);

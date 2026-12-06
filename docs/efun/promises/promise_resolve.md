@@ -32,6 +32,15 @@ title: promises / promise_resolve
     `promise_resolve(p, ...)` or `promise_reject(p, ...)` errors even
     though `p` itself has not settled yet.
 
+    The driver follows the same rule for the promises it settles that you
+    can also hold: the timer promise from `call_out(delay)`, the promise
+    forms of `async_read()`/`async_write()`/`async_getdir()`,
+    promise_then()'s chained promise and a combinator's result
+    (promise_all() and friends). Whatever settles or commits such a
+    promise first wins; a later result from the driver is dropped. A
+    rejection dropped that way because the promise was committed to an
+    adoption is logged as "Discarded promise rejection".
+
     It is likewise an error to settle a promise returned by an `async`
     function — that promise belongs to the function body. See
     promise_reject(3).

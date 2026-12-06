@@ -6,12 +6,12 @@ description: 编译和启动失败，以及如何提交有用的崩溃报告。
 # 排障
 
 本页先讲编译和启动失败，再讲如何提交有用的崩溃报告。若还没跑起来，先看
-[从零到一个能连上的 MUD](start) 或 [LLM 约定](llm)。
+[从零到一个能连上的 MUD](/start) 或 [LLM 约定](/llm)。
 
 ## 编译
 
 **CMake 找不到 ICU、OpenSSL、PCRE、jemalloc、MySQL、SQLite 或 PostgreSQL。**
-按 [构建指南](build) 安装对应 `-dev` / Homebrew / MSYS2 包，装完后清空 `build/` 再跑 CMake。
+按 [构建指南](/build) 安装对应 `-dev` / Homebrew / MSYS2 包，装完后清空 `build/` 再跑 CMake。
 
 **CMake 太旧。** 需要 3.22+。Ubuntu 22.04+ 即可。
 

@@ -29,7 +29,9 @@ char* external_cmd[g_num_external_cmds];
 
 namespace {
 
-const int K_MAX_CONFIG_LINE_LENGTH = 120;
+// Longest setting line accepted; values are sscanf'd into buffers of this
+// size, so a longer line is rejected rather than truncated.
+const int K_MAX_CONFIG_LINE_LENGTH = 1024;
 std::deque<std::string> config_lines;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -178,6 +180,8 @@ const FlagEntry INT_FLAGS[] = {
     {"async drain eval budget", __RC_ASYNC_DRAIN_EVAL_BUDGET__, 0, 0, INT_MAX,
      "Timing & Lifecycle",
      "How long one turn of the promise microtask drain may hold the event loop, in the same microseconds `maximum evaluation cost` is measured in (FluffOS meters eval cost with a wall-clock timer, so the two units are the same thing). When the turn has spent this much, the remaining deliveries are deferred past the next I/O poll -- the loop reads sockets, schedules commands and fires timers, then the drain resumes. Deferral is not an error and nothing is dropped, and a delivery already in flight is never interrupted: the budget governs how many deliveries a turn STARTS, and each one is armed with a whole `maximum evaluation cost` of its own so it runs to its natural end no matter what the turn spent before it. A turn also ends immediately when the delivery that just ran consumed its entire budget -- that handler has already held the loop longer than any turn budget. This replaced a count of deliveries, which could not bound anything: each delivery is armed with a fresh `maximum evaluation cost`, so a batch of N had a worst case of N times that -- measured at 17-21 SECOND freezes with the old default of 512. A budget bounds the turn at itself plus at most one delivery's eval cost, which is the same worst case any ordinary command or call_out already has. 0 (the default) uses a built-in budget of one millisecond."},
+    {"reclaim slice budget", __RC_RECLAIM_SLICE_BUDGET__, 0, 0, INT_MAX, "Timing & Lifecycle",
+     "How long one turn of the automatic reclaim pass may hold the event loop, in microseconds. Every 30-60 seconds the driver walks the variables of every loaded object to drop references to destructed objects, and by default it does that in one go, which freezes the game for as long as the walk takes -- on a large mudlib, most of a second. With a budget set, the pass walks objects until the budget is spent and resumes after the next I/O poll, so the loop reads sockets, runs commands and fires timers between turns and the pass no longer shows as a freeze. The total work is the same. One object's variables are always walked whole, so a turn can overrun the budget by the cost of its last object. An object created during a pass, or a reference to an object destructed after its holder was walked, waits for the next pass. The reclaim_objects() efun always walks everything at once. 0 (the default) keeps the single walk."},
     {"max pending promise deliveries", __RC_MAX_PENDING_DELIVERIES__, 100000, 0, INT_MAX,
      "Timing & Lifecycle",
      "Ceiling on promise reactions waiting to be delivered. Attaching another one past this point is an LPC error, which is what stops a self-feeding chain -- a handler that attaches more reactions than the drain retires -- from growing the queue until the driver runs out of memory and aborts. This is the promise-side analogue of `call_out(0) nest level`, which refuses the same runaway shape for same-tick call_outs. It also bounds promises handed out by `async_yield()` and still waiting for the event loop's next pass, which is the same shape: a pending yield stays allocated after the caller drops it, because the driver still holds it. The limit bounds QUEUED deliveries and pending yields, not parked async frames; those have their own ceiling in `max suspended async functions`. 0 disables the check, which lets a runaway chain abort the driver."},
@@ -199,6 +203,22 @@ const FlagEntry INT_FLAGS[] = {
      "Advertise and enable the MSP telnet protocol."},
     {"enable msdp", __RC_ENABLE_MSDP__, 0, 0, INT_MAX, "Protocol Support",
      "Advertise and enable the MSDP telnet protocol."},
+    {"hooks enabled", __RC_HOOKS_ENABLED__, 1, 0, INT_MAX, "Hooks",
+     "Master switch for the hook_* efuns. 0 makes hook_attach() always fail — the "
+     "break-glass for a mud locked up by its own hooks."},
+    {"hook eval cost", __RC_HOOK_EVAL_COST__, 0, 0, INT_MAX, "Hooks",
+     "Microseconds of handler time per evaluation that are not charged to the interrupted code. "
+     "Also the point at which a single runaway handler is aborted. 0 (the default) "
+     "uses the value of maximum evaluation cost."},
+    {"hook max errors", __RC_HOOK_MAX_ERRORS__, 10, 0, INT_MAX, "Hooks",
+     "Errors (overruns included) before an attachment is detached. Never applied to "
+     "HOOK_FAIL_CLOSED attachments."},
+    {"hook max attachments", __RC_HOOK_MAX_ATTACHMENTS__, 10000, 0, INT_MAX, "Hooks",
+     "Ceiling on live hook attachments."},
+    {"hook max rows", __RC_HOOK_MAX_ROWS__, 10000, 0, INT_MAX, "Hooks",
+     "Rows per count/time table; overflow is counted in dropped."},
+    {"hook max deferred", __RC_HOOK_MAX_DEFERRED__, 1024, 0, INT_MAX, "Hooks",
+     "Reserved for HOOK_DEFERRED (not yet implemented). Queued events per attachment."},
     {"debugger port", __RC_DEBUGGER_PORT__, 0, 0, 65535, "Debugger",
      "WebSocket (DAP) source-level debugger listen port; 0 (the default) disables the debugger "
      "entirely, including compiler local/argument name capture (see src/debugger/DESIGN.md)."},
@@ -356,12 +376,13 @@ void read_config(const char* filename) {
   buffer << f.rdbuf();
 
   char tmp[K_MAX_CONFIG_LINE_LENGTH];
-  while (buffer.getline(&tmp[0], sizeof(tmp), '\n')) {
-    if (strlen(tmp) == K_MAX_CONFIG_LINE_LENGTH - 1) {
-      debug_message("*Warning: possible truncated config line: %s\n", tmp);
-    }
-
-    std::string v(tmp);
+  // Read whole lines: istream::getline() into a fixed buffer set failbit on
+  // a long line and ended the loop, silently dropping that line and every
+  // line after it (the driver then reported a later, unrelated setting such
+  // as "mudlib directory" as missing).
+  std::string line;
+  while (std::getline(buffer, line)) {
+    std::string v(line);
 
     // ignore anything after # in the line.
     auto pos = v.find_first_of('#');
@@ -372,6 +393,11 @@ void read_config(const char* filename) {
     if (v.empty()) {
       continue;
     }
+    if (v.size() >= K_MAX_CONFIG_LINE_LENGTH) {
+      debug_message("*Error in config file: line longer than %d characters:\n\t%s\n",
+                    K_MAX_CONFIG_LINE_LENGTH - 1, v.c_str());
+      exit(-1);
+    }
     config_lines.push_back(v + "\n");
   }
 
@@ -381,7 +407,11 @@ void read_config(const char* filename) {
 
     /* check if the global include file is quoted */
     std::string const v(tmp);
-    if (!starts_with(v, "\"") && !starts_with(v, "<")) {
+    if (v.empty()) {
+      // The line is optional: no value means no global include. Quoting the
+      // empty string would hand the lexer a `""` include that cannot be read.
+      CONFIG_STR(__GLOBAL_INCLUDE_FILE__) = alloc_cstring("", "config file: gif");
+    } else if (!starts_with(v, "\"") && !starts_with(v, "<")) {
       debug_message("Missing '\"' or '<' around global include file name; adding quotes.\n");
       // not very efficient, but who cares.
       CONFIG_STR(__GLOBAL_INCLUDE_FILE__) =
@@ -553,8 +583,7 @@ void print_rc_table() {
 // default, so they get obvious placeholders the operator must edit.
 namespace {
 // Print `text` as one or more "# ..." comment lines, wrapped on whitespace.
-// The config parser drops any line >= K_MAX_CONFIG_LINE_LENGTH chars (it trips
-// failbit and stops reading the file), so comment lines must stay short.
+// Kept to a readable width; the parser accepts long comment lines.
 void print_comment(const std::string& text) {
   const size_t width = 76;
   std::istringstream words(text);

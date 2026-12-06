@@ -92,7 +92,7 @@ bool get_frame(int idx, FrameRegs& out) {
 void frame_func(const FrameRegs& f, std::string& name, int& num_arg, int& num_local) {
   num_arg = -1;
   num_local = -1;
-  switch (f.entry->framekind & FRAME_MASK) {
+  switch (frame_kind(f.entry->framekind)) {
     case FRAME_FUNCTION: {
       function_t* fn = &f.prog->function_table[f.entry->fr.table_index];
       name = fn->funcname ? fn->funcname : "<unknown>";
@@ -238,7 +238,7 @@ std::string preview(const svalue_t* sv) {
 // block had already closed by the time the function finished compiling
 // (see the "Scoping honesty" note in the design doc).
 const char* local_name_for(const FrameRegs& f, int slot) {
-  if ((f.entry->framekind & FRAME_MASK) != FRAME_FUNCTION) {
+  if (frame_kind(f.entry->framekind) != FRAME_FUNCTION) {
     return nullptr;
   }
   function_t* fn = &f.prog->function_table[f.entry->fr.table_index];
@@ -629,7 +629,7 @@ djson build_stack_trace(int start, int levels) {
                    {"source", {{"name", base}, {"path", path}}},
                    {"line", line},
                    {"column", 1}};
-    short kind = f.entry->framekind & FRAME_MASK;
+    short kind = frame_kind(f.entry->framekind);
     if (kind == FRAME_CATCH || kind == FRAME_FAKE) {
       frame["presentationHint"] = "subtle";
     }

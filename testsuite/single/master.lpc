@@ -143,7 +143,7 @@ void flag(string str) {
   mixed error;
   string cmd, arg;
 
-  if (sscanf(str, "%(test|speed):%s", cmd, arg) != 2)
+  if (sscanf(str, "%(test|speed|chaos):%s", cmd, arg) != 2)
     cmd = str;
 
   switch (cmd) {
@@ -155,6 +155,17 @@ void flag(string str) {
       }
       // Backstop: recorded check failures fail the run even if the
       // runner's own recap/shutdown path was skipped somehow.
+      if (sizeof(test_failures)) {
+        has_error = 1;
+      }
+      break;
+    case "chaos":
+      // The suite under recompile chaos (/command/chaos.lpc).
+      error = catch("/command/tests"->main_chaos(arg));
+      if (error) {
+        has_error = 1;
+        write(error);
+      }
       if (sizeof(test_failures)) {
         has_error = 1;
       }
@@ -175,7 +186,7 @@ void flag(string str) {
       }
       break;
     default:
-      write("The only supported flag is 'test' and 'speed', got '" + str + "'.\n");
+      write("The only supported flags are 'test', 'chaos' and 'speed', got '" + str + "'.\n");
       break;
   }
   // A deferred recap means latched work is still outstanding and the
@@ -358,6 +369,26 @@ int save_ed_setup(object who, int code) {
 // Retrieve the ed setup. No meaning to defend this file read from
 // unauthorized access.
 
+// A test can run LPC from inside get_save_file_name(), which the
+// driver calls while it saves a closing user's ed buffer. Used once, then
+// cleared.
+nosave function ed_save_probe;
+
+public void set_ed_save_probe(function f) { ed_save_probe = f; }
+
+nosave mixed ed_save_probe_result;
+public mixed query_ed_save_probe_result() { return ed_save_probe_result; }
+
+string get_save_file_name(string file, object who) {
+  ed_save_probe_result = "called";
+  if (ed_save_probe) {
+    function f = ed_save_probe;
+    ed_save_probe = 0;
+    ed_save_probe_result = catch(evaluate(f, who)) || "ran";
+  }
+  return 0;  // no save file
+}
+
 int retrieve_ed_setup(object who) {
   string file;
   int code;
@@ -416,9 +447,22 @@ string privs_file(string f) {
   return f;
 }
 
+// A test can run LPC from inside error_handler() -- i.e. after error() was
+// raised but BEFORE it unwinds -- to pin what state the driver leaves for
+// that window. Set it back to 0 when done.
+nosave function error_probe;
+
+public void set_error_probe(function f) { error_probe = f; }
+
 staticf void error_handler(mapping map, int flag) {
   object ob;
   string str;
+
+  if (error_probe) {
+    function f = error_probe;
+    error_probe = 0;  // once: the probe's own errors must not re-enter it
+    catch(evaluate(f));
+  }
 
   /* Squelch the expected eval_cost errors thrown by the call_out tests */
   if (map["program"] == "/single/tests/efuns/call_out.lpc" &&

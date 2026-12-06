@@ -19,6 +19,10 @@
     "message": "从零到一个能连上的 MUD",
     "description": "The label of footer link with label=From zero to a running mud linking to /start"
   },
+  "link.item.label.Play mudlibs in browser": {
+    "message": "浏览器试玩 Mudlib",
+    "description": "The label of footer link with label=Play mudlibs in browser linking to https://mudlibs.fluffos.info/"
+  },
   "link.item.label.LLM onboarding": {
     "message": "LLM 入门约定",
     "description": "The label of footer link with label=LLM onboarding linking to /llm"
@@ -75,9 +79,9 @@
     "message": "版本发布",
     "description": "The label of footer link with label=Releases linking to https://github.com/fluffos/fluffos/releases"
   },
-  "link.item.label.Forum": {
-    "message": "论坛",
-    "description": "The label of footer link with label=Forum linking to https://forum.fluffos.info"
+  "link.item.label.Discussions": {
+    "message": "讨论区",
+    "description": "The label of footer link with label=Discussions linking to https://github.com/fluffos/fluffos/discussions"
   },
   "link.item.label.License": {
     "message": "许可证",

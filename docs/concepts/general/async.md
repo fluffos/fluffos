@@ -240,7 +240,7 @@ The flip side is that a plain `await` is **not** a way to hand the event
 loop a turn: the resume is re-queued into the same drain turn, so the loop
 does not run in between. When that is what you want — a long computation
 that should let players be served around it — use
-[`async_yield()`](../../efun/promises/async_yield), whose promise settles
+[`async_yield()`](/efun/promises/async_yield), whose promise settles
 from the event loop's own post-poll queue:
 
 ```c
@@ -325,9 +325,8 @@ compile-time or runtime error, never silent misbehavior:
    is carried across as an offset. What is still refused is a `foreach` over
    a **global** loop variable (its lvalue points into the object's variable
    block, a second relocation base), a **`ref`** loop variable or `ref`
-   argument, and a string-char or buffer-byte lvalue (`s[i]`, `b[i]` —
-   those are backed by shared VM scratch state, one instance at a time by
-   construction, so they can never be per-frame). It is a runtime error
+   argument (including `ref s[i]` / `ref b[i]`, which address their string or
+   buffer without holding it). It is a runtime error
    rather than a compile error because it depends on what the awaited
    promise turns out to be; use a local loop variable, or an indexed `for`.
    Compound assignment is *not* affected — `arr[i] += await p`, `s += await
@@ -405,11 +404,13 @@ still returns the handle; note the promise form returns no handle, so a
 timer you may need to cancel individually should use the classic form.
 
 The worker-thread I/O efuns of the async *package* follow the same
-pattern: `async_read(path)`, `async_write(path, str, flag)` and
-`async_getdir(path)` with the trailing callback **omitted** return a
-promise fulfilled with the value the callback would have received, or
-rejected with the failure value (e.g. `async_read`'s negative int) —
-`string s = await async_read(path);`.
+pattern: `async_read(path)`, `async_write(path, str, flag)`,
+`async_getdir(path)` and `async_db_exec(handle, sql)` with the trailing
+callback **omitted** return a promise fulfilled with the value the callback
+would have received, or rejected with the failure value (`async_read`'s
+negative int, `async_db_exec`'s error string) —
+`string s = await async_read(path);`,
+`int rows = await async_db_exec(handle, sql);`.
 
 `external_start(index, args)` — the same efun with the socket callbacks
 **omitted** — returns a promise fulfilled with

@@ -142,7 +142,7 @@ testsuite/format.sh --check    # CI
 find lib -name '*.lpc' | node tools/lpc-syntax/bin/format-corpus.mjs
 ```
 
-Details: [LPC formatter](formatter) and the [style guide](style-guide).
+Details: [LPC formatter](/lpc/formatter) and the [style guide](/lpc/style-guide).
 
 ## 5. Efun metadata for your own tools
 
@@ -153,7 +153,7 @@ cd build && ./generate_keywords   # writes keywords.json
 ```
 
 That file is the efun list for the **compiled** binary (packages you
-actually enabled). See [generate_keywords](../cli/generate_keywords).
+actually enabled). See [generate_keywords](/cli/generate_keywords).
 
 ## 6. Suggested mudlib workspace
 
@@ -186,11 +186,11 @@ LPC language is how the highlighter actually runs.
 driver repo — that tree’s `.c` / `.h` files are C++. Only use it in a
 mudlib workspace.
 
-Then fill [Mudlib AGENTS.md](../mudlib-agents) so the next session knows
+Then fill [Mudlib AGENTS.md](/mudlib-agents) so the next session knows
 ports and the master path.
 
 ## Related
 
-- [From zero to a running mud](../start)
-- [Ecosystem](../ecosystem) — fluffos-vscode and the rest of the org
-- [Build from source](../build) — `lpcc` lives next to `driver`
+- [From zero to a running mud](/start)
+- [Ecosystem](/ecosystem) — fluffos-vscode and the rest of the org
+- [Build from source](/build) — `lpcc` lives next to `driver`

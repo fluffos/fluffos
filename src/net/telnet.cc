@@ -4,7 +4,9 @@
 #include "net/sys_telnet.h"  // our own version of telnet header.
 #include "net/msp.h"
 
+#include <map>
 #include <string>
+#include <vector>
 #include <unicode/ucnv.h>
 
 #include "comm.h"
@@ -12,7 +14,56 @@
 #include "net/transport.h"
 #include "packages/core/mssp.h"
 #include "thirdparty/libtelnet/libtelnet.h"  // for telnet_t, telnet_event_t*
+#include "vm/internal/hooks.h"
 #include "vm/vm.h"
+#include "vm/internal/base/vm_stack.h"
+
+/* Human-readable TELOPT name for net:telnet hooks; nullptr → numeric. */
+static const char* hook_telopt_name(unsigned char opt) {
+  switch (opt) {
+    case TELNET_TELOPT_BINARY:
+      return "BINARY";
+    case TELNET_TELOPT_ECHO:
+      return "ECHO";
+    case TELNET_TELOPT_SGA:
+      return "SGA";
+    case TELNET_TELOPT_TM:
+      return "TM";
+    case TELNET_TELOPT_TTYPE:
+      return "TTYPE";
+    case TELNET_TELOPT_NAWS:
+      return "NAWS";
+    case TELNET_TELOPT_LINEMODE:
+      return "LINEMODE";
+    case TELNET_TELOPT_NEW_ENVIRON:
+      return "NEW_ENVIRON";
+    case TELNET_TELOPT_COMPRESS2:
+      return "COMPRESS2";
+    case TELNET_TELOPT_ZMP:
+      return "ZMP";
+    case TELNET_TELOPT_MSSP:
+      return "MSSP";
+    case TELNET_TELOPT_GMCP:
+      return "GMCP";
+    case TELNET_TELOPT_CHARSET:
+      return "CHARSET";
+    case TELNET_TELOPT_MSP:
+      return "MSP";
+    case TELNET_TELOPT_MSDP:
+      return "MSDP";
+    default:
+      return nullptr;
+  }
+}
+
+static void format_telopt_option(unsigned char opt, char* buf, size_t buflen) {
+  const char* name = hook_telopt_name(opt);
+  if (name) {
+    snprintf(buf, buflen, "%s", name);
+  } else {
+    snprintf(buf, buflen, "%u", static_cast<unsigned>(opt));
+  }
+}
 
 static const telnet_telopt_t my_telopts[] = {{TELNET_TELOPT_TM, TELNET_WILL, TELNET_DO},
                                              {TELNET_TELOPT_SGA, TELNET_WILL, TELNET_DO},
@@ -52,14 +103,59 @@ static const telnet_telopt_t my_telopts_ws[] = {{TELNET_TELOPT_TM, TELNET_WILL, 
                                                 {TELNET_TELOPT_MSDP, TELNET_WILL, TELNET_DO},
                                                 {-1, 0, 0}};
 
+// True only while on_telnet_do() starts outbound MCCP; see TELNET_EV_COMPRESS.
+static bool starting_compress2 = false;
+
 // Telnet event handler
 static void telnet_event_handler(telnet_t* /*telnet*/, telnet_event_t* /*ev*/, void* /*user_data*/);
+
+// The option table libtelnet answers a peer's DO from. It must agree with
+// the config: an option the config disables (`enable gmcp : 0` ...) is
+// listed WONT, so libtelnet refuses a DO for it itself. The static tables
+// offer WILL for all of them, and a DO was answered WILL before the driver
+// was even asked -- after which a release build went on to enable the
+// option anyway. libtelnet keeps the table pointer for the connection's
+// life, so each config combination's table is built once and kept.
+static const telnet_telopt_t* telopts_for(bool self_compressing) {
+  struct Gate {
+    unsigned char opt;
+    int rc;
+  };
+  static const Gate gates[] = {{TELNET_TELOPT_GMCP, __RC_ENABLE_GMCP__},
+                               {TELNET_TELOPT_MSDP, __RC_ENABLE_MSDP__},
+                               {TELNET_TELOPT_MSSP, __RC_ENABLE_MSSP__},
+                               {TELNET_TELOPT_ZMP, __RC_ENABLE_ZMP__}};
+  unsigned key = self_compressing ? 1U : 0U;
+  for (size_t i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
+    if (CONFIG_INT(gates[i].rc)) {
+      key |= 2U << i;
+    }
+  }
+  static std::map<unsigned, std::vector<telnet_telopt_t>> tables;
+  auto it = tables.find(key);
+  if (it == tables.end()) {
+    std::vector<telnet_telopt_t> table;
+    for (const telnet_telopt_t* t = self_compressing ? my_telopts_ws : my_telopts;
+         t->telopt != -1; t++) {
+      telnet_telopt_t entry = *t;
+      for (size_t i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
+        if (entry.telopt == gates[i].opt && !(key & (2U << i))) {
+          entry.us = TELNET_WONT;
+        }
+      }
+      table.push_back(entry);
+    }
+    table.push_back({-1, 0, 0});
+    it = tables.emplace(key, std::move(table)).first;
+  }
+  return it->second.data();
+}
 
 struct telnet_t* net_telnet_init(interactive_t* user) {
   // Self-compressing transports (websockets) get the table that refuses
   // MCCP; see Transport::compresses_stream().
-  return telnet_init(user->transport->compresses_stream() ? my_telopts_ws : my_telopts,
-                     telnet_event_handler, 0, user);
+  return telnet_init(telopts_for(user->transport->compresses_stream()), telnet_event_handler, 0,
+                     user);
 }
 
 static inline void on_telnet_data(const char* buffer, unsigned long size, interactive_t* ip) {
@@ -196,6 +292,10 @@ static inline void on_telnet_wont(unsigned char cmd, interactive_t* ip) {
         ip->iflags &= ~USING_LINEMODE;
       }
       break;
+    case TELNET_TELOPT_MXP:
+      // The client turned MXP off (or refused it): stop treating it as on.
+      ip->iflags &= ~USING_MXP;
+      break;
     default:
       debug(telnet, "on_telnet_wont: unimplemented command %d.\n", cmd);
       break;
@@ -230,53 +330,31 @@ static inline void on_telnet_do(unsigned char cmd, interactive_t* ip) {
       break;
     case TELNET_TELOPT_GMCP:
       if (!CONFIG_INT(__RC_ENABLE_GMCP__)) {
-#ifdef DEBUG
-        debug_message(
-            "Bad client: bogus IAC DO GMCP from %s.",
-            sockaddr_to_string(reinterpret_cast<const sockaddr*>(&ip->addr), ip->addrlen));
-        remove_interactive(ip->ob, false);
-#else
-        // do nothing
-#endif
+        // Disabled: libtelnet already refused this DO (telopts_for()), so it
+        // is not reached; never enable the option regardless.
+        break;
       }
       on_telnet_do_gmcp(ip);
       break;
     case TELNET_TELOPT_MSDP:
       if (!CONFIG_INT(__RC_ENABLE_MSDP__)) {
-#ifdef DEBUG
-        debug_message(
-            "Bad client: bogus IAC DO MSDP from %s.",
-            sockaddr_to_string(reinterpret_cast<const sockaddr*>(&ip->addr), ip->addrlen));
-        remove_interactive(ip->ob, false);
-#else
-        // do nothing
-#endif
+        // Disabled: libtelnet already refused this DO (telopts_for()), so it
+        // is not reached; never enable the option regardless.
+        break;
       }
       on_telnet_do_msdp(ip);
       break;
     case TELNET_TELOPT_MSSP:
       if (!CONFIG_INT(__RC_ENABLE_MSSP__)) {
-#ifdef DEBUG
-        debug_message(
-            "Bad client: bogus IAC DO MSSP from %s.",
-            sockaddr_to_string(reinterpret_cast<const sockaddr*>(&ip->addr), ip->addrlen));
-        remove_interactive(ip->ob, false);
-#else
-        // do nothing
-#endif
+        // Disabled: libtelnet already refused this DO (telopts_for()), so it
+        // is not reached; never enable the option regardless.
+        break;
       }
       on_telnet_do_mssp(ip);
       break;
     case TELNET_TELOPT_ZMP:
       if (!CONFIG_INT(__RC_ENABLE_ZMP__)) {
-#ifdef DEBUG
-        debug_message(
-            "Bad client: bogus IAC DO ZMP from %s.",
-            sockaddr_to_string(reinterpret_cast<const sockaddr*>(&ip->addr), ip->addrlen));
-        remove_interactive(ip->ob, false);
-#else
-        // do nothing
-#endif
+        break;  // see GMCP above
       }
       ip->iflags |= USING_ZMP;
       break;
@@ -285,7 +363,9 @@ static inline void on_telnet_do(unsigned char cmd, interactive_t* ip) {
       // my_telopts_ws); libtelnet answers WONT for them and this event
       // never fires, but guard anyway so compression can't start there.
       if (!ip->transport->compresses_stream()) {
+        starting_compress2 = true;
         telnet_begin_compress2(ip->telnet);
+        starting_compress2 = false;
       }
       break;
     case TELNET_TELOPT_MSP:
@@ -312,6 +392,18 @@ static inline void on_telnet_dont(unsigned char cmd, interactive_t* ip) {
       break;
     case TELNET_TELOPT_MSP:
       on_telnet_dont_msp(ip);
+      break;
+    // The client turned an option off: libtelnet has answered WONT and its
+    // own state says off, so the driver's must too -- or has_gmcp() & co.
+    // keep reporting it and send_gmcp() keeps sending into a refused option.
+    case TELNET_TELOPT_GMCP:
+      ip->iflags &= ~USING_GMCP;
+      break;
+    case TELNET_TELOPT_MSDP:
+      ip->iflags &= ~USING_MSDP;
+      break;
+    case TELNET_TELOPT_ZMP:
+      ip->iflags &= ~USING_ZMP;
       break;
     default:
       debug(telnet, "on_telnet_dont: unimplemented code: %d.\n", cmd);
@@ -460,6 +552,9 @@ static inline void on_telnet_subnegotiation(unsigned char cmd, const char* buf, 
 static inline void on_telnet_environ(const struct telnet_environ_t* values, unsigned long size,
                                      interactive_t* ip) {
   for (int i = 0; i < size; i++) {
+    if (conn_closing(ip)) {
+      return; /* an earlier receive_environ() removed the user */
+    }
     if (values[i].var == nullptr || values[i].value == nullptr) {
       continue;
     }
@@ -482,7 +577,66 @@ static inline void on_telnet_ttype(const char* name, interactive_t* ip) {
 
 // Main event handler.
 void telnet_event_handler(telnet_t* telnet, telnet_event_t* ev, void* user_data) {
+  // Never null: net_telnet_init() hands libtelnet the interactive, and an
+  // interactive always has an object (master_ob until logon) while it exists.
   auto ip = reinterpret_cast<interactive_t*>(user_data);
+
+  // LPC run for an earlier event in this telnet_recv() removed the user:
+  // comm_telnet_received()'s InteractiveScope keeps ip and the telnet handle
+  // allocated until libtelnet finishes the buffer, but the connection is
+  // gone. Ignore the rest of it.
+  if (ip->transport == nullptr) {
+    return;
+  }
+
+  /* net:telnet BEFORE/DECIDE for protocol events (DATA/SEND stay on net:read/write). */
+  if (g_hook_mask & HOOK_MASK_NET_TELNET) {
+    object_t* user_ob = !(ip->ob->flags & O_DESTRUCTED) ? ip->ob : nullptr;
+    const char* event = nullptr;
+    char optbuf[32];
+    optbuf[0] = '\0';
+    const char* payload = nullptr;
+    int payload_len = 0;
+    switch (ev->type) {
+      case TELNET_EV_WILL:
+        event = "will";
+        format_telopt_option(ev->neg.telopt, optbuf, sizeof(optbuf));
+        break;
+      case TELNET_EV_WONT:
+        event = "wont";
+        format_telopt_option(ev->neg.telopt, optbuf, sizeof(optbuf));
+        break;
+      case TELNET_EV_DO:
+        event = "do";
+        format_telopt_option(ev->neg.telopt, optbuf, sizeof(optbuf));
+        break;
+      case TELNET_EV_DONT:
+        event = "dont";
+        format_telopt_option(ev->neg.telopt, optbuf, sizeof(optbuf));
+        break;
+      case TELNET_EV_IAC:
+        event = "iac";
+        snprintf(optbuf, sizeof(optbuf), "%u", static_cast<unsigned>(ev->iac.cmd));
+        break;
+      case TELNET_EV_SUBNEGOTIATION:
+        event = "sb";
+        format_telopt_option(ev->sub.telopt, optbuf, sizeof(optbuf));
+        payload = ev->sub.buffer;
+        payload_len = static_cast<int>(ev->sub.size);
+        break;
+      default:
+        break;
+    }
+    if (event &&
+        !hook_dispatch_net_telnet(user_ob, event, optbuf, payload, payload_len)) {
+      /* DECIDE refuse — only SB is droppable; skip the body handler. */
+      return;
+    }
+    /* A hook may have marked the connection dead or closing; stop here. */
+    if (conn_closing(ip)) {
+      return;
+    }
+  }
 
   switch (ev->type) {
     case TELNET_EV_DATA: {
@@ -522,7 +676,14 @@ void telnet_event_handler(telnet_t* telnet, telnet_event_t* ev, void* user_data)
       break;
     }
     case TELNET_EV_COMPRESS: {
-      ip->iflags |= USING_COMPRESS;
+      // USING_COMPRESS means OUR output is compressed (compressedp(), the
+      // websocket IAC hold-back). libtelnet also fires this event when the
+      // PEER starts compressing its input -- an SB COMPRESS2 any client can
+      // send -- and the event does not say which; only the one our own
+      // telnet_begin_compress2() raises counts.
+      if (starting_compress2 && ev->compress.state) {
+        ip->iflags |= USING_COMPRESS;
+      }
       break;
     }
     case TELNET_EV_ZMP: {
@@ -665,7 +826,7 @@ void telnet_dont_naws(struct telnet_t* telnet) {
 void telnet_start_request_ttype(struct telnet_t* telnet) {
   telnet_negotiate(telnet, TELNET_DO, TELNET_TELOPT_TTYPE);
 }
-void telnet_request_ttype(struct telnet_t* telnet) { telnet_begin_sb(telnet, TELNET_TTYPE_SEND); }
+void telnet_request_ttype(struct telnet_t* telnet) { telnet_ttype_send(telnet); }
 
 void telnet_send_nop(struct telnet_t* telnet) {
   if (telnet) {

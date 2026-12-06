@@ -25,11 +25,14 @@ runs:
   steps:
     - name: Install dependencies (MSYS2)
       shell: 'msys2 {0}'
+      # No jemalloc: MSYS2 ships it only for the clang64/clangarm64/ucrt64
+      # environments now, not mingw64, so the build uses the system allocator
+      # (-DUSE_JEMALLOC=OFF below).
       run: |
         pacman --noconfirm -S --needed \
           mingw-w64-x86_64-toolchain mingw-w64-x86_64-cmake mingw-w64-x86_64-zlib \
           mingw-w64-x86_64-pcre2 mingw-w64-x86_64-icu mingw-w64-x86_64-sqlite3 \
-          mingw-w64-x86_64-jemalloc mingw-w64-x86_64-gtest \
+          mingw-w64-x86_64-gtest \
           mingw-w64-x86_64-pkgconf mingw-w64-x86_64-libffi \
           bison make ${{ inputs.extra-packages }}
 
@@ -40,6 +43,7 @@ runs:
         cmake -G "MSYS Makefiles" \
           -DCMAKE_BUILD_TYPE=${{ inputs.build-type }} \
           -DMARCH_NATIVE=OFF \
+          -DUSE_JEMALLOC=OFF \
           -DPACKAGE_CRYPTO=OFF \
           -DPACKAGE_DB_MYSQL="" \
           -DPACKAGE_DB_SQLITE=${{ inputs.db-sqlite }} \

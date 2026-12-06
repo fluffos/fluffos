@@ -27,6 +27,11 @@ title: promises / promise_then
     An error inside a handler rejects the chained promise with the error
     text (reported like a caught error).
 
+    The chained promise can also be settled directly, e.g. rejected by a
+    timeout, or resolved with another promise. Whichever settles or commits
+    it first wins: the handler's later result (or a passed-through state) is
+    then dropped -- see promise_resolve(3).
+
     Like call_out(0) callbacks, handlers are governed by the "this_player
     in call_out" driver option: with the option enabled (the default),
     this_player() at attach time is restored during the handler; with it

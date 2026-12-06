@@ -50,11 +50,11 @@ The file name may also be produced by a macro:
 Includes nest (an included file may `#include` further files) up to a
 driver-enforced depth limit; diagnostics inside an included file print
 the full `In file included from ...` chain (see
-[diagnostics](../diagnostics)).
+[diagnostics](/lpc/diagnostics)).
 
 ## #include vs inherit
 
 `#include` copies text into each including object — every object gets
-its own compiled copy. [`inherit`](../constructs/inherit) shares one
+its own compiled copy. [`inherit`](/lpc/constructs/inherit) shares one
 compiled program among all inheritors. Use header files for
 definitions (`#define`s, prototypes) and `inherit` for code.

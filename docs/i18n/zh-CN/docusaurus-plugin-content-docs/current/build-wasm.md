@@ -19,7 +19,7 @@ FluffOS 可用 [Emscripten](https://emscripten.org) 交叉编译到 WebAssembly�
 ## 先记住
 
 1. **先选 mudlib。** 不要默认打包驱动仓库里的 `testsuite/`，除非你在改引擎。
-2. 本机原生开发仍走 [入门](start) / [LLM 约定](llm)：`build/bin/driver` + 该 lib 的配置。
+2. 本机原生开发仍走 [入门](/start) / [LLM 约定](/llm)：`build/bin/driver` + 该 lib 的配置。
 3. WASM 页上的 LPC 示例请用 ` ```lpc ` 围栏（remark 插件不改这一页的 ` ```c `）。
 
 ## 流程（详见英文页）
@@ -30,4 +30,4 @@ FluffOS 可用 [Emscripten](https://emscripten.org) 交叉编译到 WebAssembly�
 4. 用英文页的静态服务器示例打开网页终端。
 
 架构说明见仓库 [`src/wasm/README.md`](https://github.com/fluffos/fluffos/blob/master/src/wasm/README.md)
-和 [WASM cookbook](driver/wasm)。
+和 [WASM cookbook](/driver/wasm)。

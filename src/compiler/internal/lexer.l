@@ -108,12 +108,17 @@
   yylloc_param->first_line = yylloc_param->last_line = current_line; \
   yylloc_param->first_column = yycolumn + 1;                  \
   {                                                           \
-    int uac_i_;                                               \
-    for (uac_i_ = yyleng - 1;                                 \
-         uac_i_ >= 0 && yytext[uac_i_] != '\n'; --uac_i_) {   \
+    /* Walk back to just past the match's last newline. A      \
+     * pointer, not a signed index: never below yytext, and     \
+     * nothing for an analyser to read as a negative index      \
+     * (Coverity CID 1690752 flagged the index form). */        \
+    const char* const uac_end_ = yytext + yyleng;             \
+    const char* uac_p_ = uac_end_;                            \
+    while (uac_p_ != yytext && uac_p_[-1] != '\n') {          \
+      --uac_p_;                                               \
     }                                                         \
-    if (uac_i_ >= 0) {                                        \
-      yycolumn = yyleng - uac_i_ - 1;                         \
+    if (uac_p_ != yytext) {                                   \
+      yycolumn = static_cast<int>(uac_end_ - uac_p_);         \
     } else {                                                  \
       yycolumn += yyleng;                                     \
     }                                                         \
@@ -169,7 +174,14 @@
 
 %option noyywrap nounput nodefault
 %option noyyalloc noyyfree noyyrealloc
-%option never-interactive
+    /* No never-interactive: every buffer here is in memory and already
+     * non-interactive (yy_scan_buffer sets that, and the one yy_create_buffer
+     * below pins it), so the option only chose flex's code path. Since flex
+     * 2.6.5 that path is broken (westes/flex#885): when a NUL has no
+     * transition, the skeleton no longer backs up to the last accepting
+     * position (it tests M4_NOT_MODE_INTERACTIVE, which flex never defines),
+     * so the token before a NUL swallows it and the embedded-NUL rule below
+     * never fires. */
 %option 8bit
 %option array
 %option reentrant
@@ -427,7 +439,12 @@ WS_NO_NL    [ \t\r\v\f]
             lexerror(YY_START == SC_TEMPLATE_BODY ? "End of file in template literal"
                                                    : "End of file in string");
             BEGIN(INITIAL);
-            return YYEOF;
+            // At the end of an #include'd file the literal ends with the
+            // file and scanning goes on: the INITIAL <<EOF>> rule pops back
+            // to the includer. Only the end of all input ends the scan.
+            if (lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE) {
+              return YYEOF;
+            }
           }
         }
 
@@ -878,7 +895,9 @@ WS_NO_NL    [ \t\r\v\f]
             // terminator identifier was already read.
             lexerror("Illegal terminator");
             BEGIN(INITIAL);
-            return YYEOF;
+            if (lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE) {  // see the string rule
+              return YYEOF;
+            }
           }
         }
 <SC_HEREDOC_TERM>. {
@@ -1018,6 +1037,25 @@ WS_NO_NL    [ \t\r\v\f]
 
 %%
 
+// Where the scanner's held character belongs. During a rule action Flex
+// writes a NUL just past yytext to terminate it, and keeps the byte it
+// replaced in yy_hold_char. Up to 2.6.15 that spot was always the scan
+// position, yy_c_buf_p: yyinput() moved the NUL along with each character
+// it read. From 2.6.16 ("end yytext at the token after input()") the NUL
+// stays at the end of the token, recorded in yy_hold_ptr, while yyinput()
+// advances yy_c_buf_p past it. Code here that flushes or reports the held
+// character must use this, never yy_c_buf_p: after a raw read on 2.6.16+
+// the two differ, and writing the held character at yy_c_buf_p overwrites
+// the next unread byte (every function-like macro call lost the character
+// after its ')' to a stray '(').
+#if YY_FLEX_MAJOR_VERSION > 2 || \
+    (YY_FLEX_MAJOR_VERSION == 2 &&  \
+     (YY_FLEX_MINOR_VERSION > 6 || (YY_FLEX_MINOR_VERSION == 6 && YY_FLEX_SUBMINOR_VERSION >= 16)))
+#define LPC_YY_HOLD_PTR(yyg) ((yyg)->yy_hold_ptr)
+#else
+#define LPC_YY_HOLD_PTR(yyg) ((yyg)->yy_c_buf_p)
+#endif
+
 // Read ONE character from the scanner's input, through Flex itself (its
 // buffer, then YY_INPUT) -- the official mechanism for helpers that must
 // consume raw characters mid-rule (heredoc bodies, macro-argument
@@ -1053,6 +1091,19 @@ int lpc_lex_getc(void *yyscanner) {
 // (compiler.cc's epilog and error cleanup both call the lexer_utils
 // wrapper lpc_lex_teardown_active). After this the scanner holds no
 // buffers; the next lpc_lex_set_source materializes a fresh base.
+// An #include'd file's conditional levels end with the file
+// (lpc_lex_close_file_conditionals); so does the dead-branch skip mode they
+// implied. Every construct a file opens ends with it too (comments, literals
+// and directives cannot cross an include edge: lpc_lex_pop_splice_if_any),
+// so at that point the skip mode, if any, is the current start condition --
+// nothing of the file is left saved on the start-condition stack.
+void lpc_lex_leave_cond_skip(void *yyscanner) {
+  struct yyguts_t *yyg = (struct yyguts_t *)yyscanner;
+  if (YY_START == SC_COND_SKIP) {
+    BEGIN(INITIAL);
+  }
+}
+
 void lpc_lex_teardown(void *yyscanner) {
   struct yyguts_t *yyg = (struct yyguts_t *)yyscanner;
   while (lpc_lex_pushed_depth() > 0) {
@@ -1089,12 +1140,15 @@ void lpc_lex_push_prepared_buffer(char *base, size_t size, int kind, void *yysca
      * would find no parent to reload, leaving yy_c_buf_p dangling into
      * the freed buffer (ASan-verified heap-use-after-free). */
     YY_CURRENT_BUFFER_LVALUE = yy_create_buffer(yyin, YY_BUF_SIZE, yyscanner);
+    /* yy_create_buffer() asks isatty() about yyin, which is stdin once this
+     * scanner has run; a terminal must not make the buffer interactive. */
+    YY_CURRENT_BUFFER_LVALUE->yy_is_interactive = 0;
     yy_load_buffer_state(yyscanner);
   }
   /* Same bookkeeping yypush_buffer_state() does before switching: flush
    * the scan position into the old buffer's state so scanning resumes
    * exactly here when the pushed buffer pops. */
-  *yyg->yy_c_buf_p = yyg->yy_hold_char;
+  *LPC_YY_HOLD_PTR(yyg) = yyg->yy_hold_char;
   YY_CURRENT_BUFFER_LVALUE->yy_buf_pos = yyg->yy_c_buf_p;
   YY_CURRENT_BUFFER_LVALUE->yy_n_chars = yyg->yy_n_chars;
   yyg->yy_buffer_stack_top++;
@@ -1181,7 +1235,10 @@ int lpc_lex_buffer_extents(void *yyscanner, int i, const char **base, const char
   *base = b->yy_ch_buf;
   *limit = b->yy_ch_buf + (is_top ? yyg->yy_n_chars : b->yy_n_chars);
   *pos = is_top ? yyg->yy_c_buf_p : b->yy_buf_pos;
-  *held = is_top ? yyg->yy_hold_char : 0;
+  // The held character stands in for the byte at *pos only while the NUL
+  // sits there. On flex 2.6.16+ a raw read leaves the NUL behind at the
+  // end of the token, so the byte at *pos is the real one.
+  *held = (is_top && LPC_YY_HOLD_PTR(yyg) == yyg->yy_c_buf_p) ? yyg->yy_hold_char : 0;
   if (*pos == NULL || *pos < *base) {
     return 0;
   }

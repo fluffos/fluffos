@@ -104,7 +104,7 @@ void rule_foreach_vars_double(decl_t* result, decl_t* var1, decl_t* var2) {
 LPC_INT rule_foreach_open() {
   LPC_INT saved = context;
   /* see rule_loop_open(): NO_SUSPEND_CONTEXT must survive loop entry */
-  context = (context & NO_SUSPEND_CONTEXT) | LOOP_CONTEXT | LOOP_FOREACH;
+  context = (context & (NO_SUSPEND_CONTEXT | KEEP_ERRORS_CONTEXT)) | LOOP_CONTEXT | LOOP_FOREACH;
   return saved;
 }
 
@@ -252,6 +252,7 @@ void rule_return_expr(parse_node_t** result, parse_node_t* expr) {
      * runtime, not a T_REAL 0.0. */
     expr = promote_to_float(expr);
   } else if (exact_types == TYPE_NUMBER && expr->type == TYPE_REAL) {
+    warn_float_truncated_to_int(expr);
     expr = promote_to_int(expr);
   }
 

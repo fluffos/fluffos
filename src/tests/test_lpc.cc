@@ -1,12 +1,20 @@
 #include <gtest/gtest.h>
+
+#include <fstream>
 #include "base/package_api.h"
 #include "packages_missing_efuns.autogen.h"
 
 #include "mainlib.h"
 
 #include "comm.h"
+#include "interactive.h"
+#include "net/telnet.h"
+#include "net/transport.h"
 #include "user.h"
 #include "compiler/internal/compiler.h"
+#include "vm/internal/base/vm_stack.h"
+#include "vm/internal/base/efun_args_inline.h"
+#include "packages/core/reclaim.h"
 
 namespace {
 // Runs `fn` (arbitrary LPC-triggering driver code -- load_object_from_source,
@@ -67,6 +75,307 @@ TEST_F(DriverTest, TestCompileDumpProgWorks) {
   dump_prog(obj->prog, stdout, 1 | 2);
 
   free_object(&obj, "DriverTest::TestCompileDumpProgWorks");
+}
+
+// ---- The C++ value and call API (value.h, efun_args.h) ----
+
+TEST_F(DriverTest, ValueOwnsItsReference) {
+  array_t* arr = allocate_array(1);
+  {
+    vm::Value held = vm::Value::addref(arr);
+    EXPECT_EQ(arr->ref, 2u);
+    vm::Value moved = std::move(held);
+    /* Do not inspect `held` after the move (Coverity USE_AFTER_MOVE). The
+     * transfer is proven by the ref count staying at 2 and by release(). */
+    EXPECT_EQ(moved.type(), T_ARRAY);
+    EXPECT_EQ(arr->ref, 2u);
+    svalue_t raw = moved.release();
+    EXPECT_EQ(moved.type(), T_NUMBER);
+    vm::Value back = vm::Value::owned(raw);
+    EXPECT_EQ(arr->ref, 2u);
+  }
+  EXPECT_EQ(arr->ref, 1u);
+  free_array(arr);
+}
+
+TEST_F(DriverTest, ValueIsReleasedByAnErrorUnwind) {
+  array_t* arr = allocate_array(1);
+  bool errored = false;
+  error_context_t econ{};
+  save_context(&econ);
+  try {
+    vm::Value held = vm::Value::addref(arr);
+    error("ValueIsReleasedByAnErrorUnwind\n");
+  } catch (...) {
+    errored = true;
+    restore_context(&econ);
+  }
+  if (!errored) {
+    pop_context(&econ);
+  }
+  EXPECT_TRUE(errored);
+  EXPECT_EQ(arr->ref, 1u);
+  free_array(arr);
+}
+
+TEST_F(DriverTest, CallPopsPushesItNeverHandsToACall) {
+  svalue_t* const before = sp;
+  array_t* arr = allocate_array(1);
+  {
+    vm::Call call;
+    call.push(vm::Value::addref(arr));
+    call.push(1);
+    EXPECT_EQ(sp, before + 2);
+    EXPECT_EQ(call.arg(1).number(), 1);
+    EXPECT_EQ(arr->ref, 2u);
+  }
+  EXPECT_EQ(sp, before);
+  EXPECT_EQ(arr->ref, 1u);
+  free_array(arr);
+}
+
+TEST_F(DriverTest, CallConstructorPushesItsArgumentsInOrder) {
+  svalue_t* const before = sp;
+  RunGuarded([] {
+    current_object = master_ob;
+    object_t* ob = find_object("/clone/efun_api_probe");
+    ASSERT_NE(ob, nullptr);
+    vm::CallResult r = vm::Call("y", 3).apply("echo", ob, ORIGIN_DRIVER);
+    ASSERT_TRUE(r.is(T_STRING));
+    EXPECT_EQ(r.string_view(), "y3");
+  });
+  EXPECT_EQ(sp, before);
+
+  array_t* arr = allocate_array(1);
+  {
+    vm::Call call(vm::Value::addref(arr), 1);
+    EXPECT_EQ(call.argc(), 2);
+    EXPECT_EQ(sp, before + 2);
+    EXPECT_EQ(call.arg(0).array(), arr);
+    EXPECT_EQ(call.arg(1).number(), 1);
+  }
+  EXPECT_EQ(sp, before);
+  EXPECT_EQ(arr->ref, 1u);
+  free_array(arr);
+}
+
+TEST_F(DriverTest, CallReleasesPushesOnAnErrorUnwind) {
+  svalue_t* const before = sp;
+  array_t* arr = allocate_array(1);
+  /* buried: something was left pushed over the pending arguments when the
+   * error was thrown (a callee's half-built frame), so the destructor must
+   * leave them to restore_context(); otherwise it pops them itself */
+  for (bool buried : {false, true}) {
+    bool errored = false;
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      vm::Call call;
+      call.push(vm::Value::addref(arr));
+      call.push(1);
+      if (buried) {
+        push_number(2);
+      }
+      error("CallReleasesPushesOnAnErrorUnwind\n");
+    } catch (...) {
+      errored = true;
+      restore_context(&econ);
+    }
+    if (!errored) {
+      pop_context(&econ);
+    }
+    EXPECT_TRUE(errored);
+    EXPECT_EQ(sp, before) << "buried=" << buried;
+    EXPECT_EQ(arr->ref, 1u) << "buried=" << buried;
+  }
+  free_array(arr);
+}
+
+TEST_F(DriverTest, CallResultStatuses) {
+  svalue_t* const before = sp;
+  RunGuarded([] {
+    current_object = master_ob;
+    object_t* ob = find_object("/clone/efun_api_probe");
+    ASSERT_NE(ob, nullptr);
+
+    {
+      vm::Call call;
+      call.push(std::string_view("x"));
+      call.push(7);
+      vm::CallResult r = call.apply("echo", ob, ORIGIN_DRIVER);
+      ASSERT_TRUE(r.ok());
+      ASSERT_TRUE(r.is(T_STRING));
+      EXPECT_FALSE(r.is(T_NUMBER));
+      EXPECT_EQ(r.string_view(), "x7");
+      /* an owned copy: another call does not disturb it */
+      vm::CallResult other = vm::Call().apply("no_such_function", ob, ORIGIN_DRIVER);
+      EXPECT_EQ(other.status(), vm::CallResult::kNotFound);
+      EXPECT_EQ(other.get(), nullptr);
+      EXPECT_FALSE(other);
+      /* reads as 0, but is not a number the callee returned */
+      EXPECT_EQ(other->type, T_NUMBER);
+      EXPECT_FALSE(other.is(T_NUMBER));
+      EXPECT_STREQ(r->u.string, "x7");
+      vm::Value taken = r.take();
+      EXPECT_EQ(taken.type(), T_STRING);
+    }
+    {
+      vm::CallResult r = vm::Call().safe_apply("boom", ob, ORIGIN_DRIVER);
+      EXPECT_EQ(r.status(), vm::CallResult::kError);
+    }
+    {
+      object_t* saved = master_ob;
+      master_ob = nullptr;
+      vm::Call call;
+      call.push(1);
+      vm::CallResult r = call.safe_apply_master(APPLY_VALID_READ);
+      vm::CallResult r2 = vm::Call().apply_master(APPLY_VALID_READ);
+      master_ob = saved;
+      EXPECT_EQ(r.status(), vm::CallResult::kNoMaster);
+      EXPECT_EQ(r2.status(), vm::CallResult::kNoMaster);
+      EXPECT_TRUE(master_approved(r, "CallResultStatuses"));
+    }
+    EXPECT_FALSE(master_approved(vm::CallResult(vm::CallResult::kError), "CallResultStatuses"));
+  });
+  EXPECT_EQ(sp, before);
+}
+
+TEST_F(DriverTest, EfunArgsReplacesItsWindowWithTheResult) {
+  svalue_t* const before = sp;
+  array_t* arr = allocate_array(1);
+  push_array(arr); /* the window's reference; arr keeps ours */
+  push_number(5);
+  {
+    vm::EfunArgs f = vm::EfunArgs::over_top(2, F_SIZEOF);
+    EXPECT_EQ(f.argc(), 2);
+    EXPECT_EQ(f[1].number(), 5);
+    vm::Value moved = f.take(0);
+    EXPECT_EQ(f[0].type(), T_NUMBER);
+    EXPECT_EQ(arr->ref, 2u);
+    f.finish(moved.release());
+  }
+  ASSERT_EQ(sp, before + 1);
+  EXPECT_EQ(sp->type, T_ARRAY);
+  EXPECT_EQ(sp->u.arr, arr);
+  pop_stack();
+  EXPECT_EQ(arr->ref, 1u);
+  free_array(arr);
+}
+
+TEST_F(DriverTest, ValueRefedAndAsObjectOnDestructed) {
+  RunGuarded([] {
+    current_object = master_ob;
+    object_t* ob = find_object("/clone/efun_api_probe");
+    ASSERT_NE(ob, nullptr);
+    vm::Value held = vm::Value::addref(ob);
+    EXPECT_TRUE(held.is(T_OBJECT));
+    EXPECT_TRUE(held.as_object().is(T_OBJECT));
+
+    add_ref(ob, "ValueRefedAndAsObjectOnDestructed");
+    destruct_object(ob);
+    EXPECT_TRUE(ob->flags & O_DESTRUCTED);
+    EXPECT_FALSE(held.as_object().is(T_OBJECT));
+
+    /* addref on destructed leaves the caller's ref alone */
+    unsigned short const before = ob->ref;
+    vm::Value denied = vm::Value::addref(ob);
+    EXPECT_FALSE(denied.is(T_OBJECT));
+    EXPECT_EQ(ob->ref, before);
+
+    /* refed takes over a held ref and drops it when the object is dead */
+    vm::Value dropped = vm::Value::refed(ob);
+    EXPECT_FALSE(dropped.is(T_OBJECT));
+    EXPECT_EQ(ob->ref, before - 1);
+  });
+}
+
+TEST_F(DriverTest, ValueUnlinkStringIsWritableAndUnique) {
+  char* shared = string_copy("abc", "ValueUnlinkString");
+  vm::Value a = vm::Value::str_malloced(shared);
+  vm::Value b = vm::Value::copy(a.get());
+  EXPECT_EQ(a->u.string, b->u.string);
+  char* p = a.unlink_string();
+  EXPECT_NE(p, b->u.string);
+  p[0] = 'z';
+  EXPECT_STREQ(a->u.string, "zbc");
+  EXPECT_STREQ(b->u.string, "abc");
+}
+
+TEST_F(DriverTest, ValueUnlinkStringSurvivesErrorUnwind) {
+  bool errored = false;
+  error_context_t econ{};
+  save_context(&econ);
+  try {
+    vm::Value s = vm::Value::str_copy("tmp");
+    char* p = s.unlink_string();
+    p[0] = 'X';
+    error("ValueUnlinkStringSurvivesErrorUnwind\n");
+  } catch (...) {
+    errored = true;
+    restore_context(&econ);
+  }
+  if (!errored) {
+    pop_context(&econ);
+  }
+  EXPECT_TRUE(errored);
+}
+
+TEST_F(DriverTest, EfunArgsForgetTakePushedAndResync) {
+  svalue_t* const before = sp;
+  array_t* arr = allocate_array(1);
+  push_array(arr);
+  {
+    vm::EfunArgs f = vm::EfunArgs::over_top(1, F_SIZEOF);
+    EXPECT_EQ(arr->ref, 2u);
+    f.forget(0); /* zero the slot without releasing */
+    EXPECT_EQ(f[0].type(), T_NUMBER);
+    EXPECT_EQ(arr->ref, 2u); /* forgotten ref is now ours to free */
+    free_array(arr);
+    EXPECT_EQ(arr->ref, 1u);
+    push_number(99);
+    vm::Value pushed = f.take_pushed();
+    EXPECT_TRUE(pushed.is(T_NUMBER));
+    EXPECT_EQ(pushed->u.number, 99);
+    f.resync();
+    EXPECT_EQ(f.argc(), 1); /* the zeroed argument slot remains */
+    f.finish(const0);
+  }
+  EXPECT_EQ(sp, before + 1);
+  pop_stack();
+  EXPECT_EQ(sp, before);
+  free_array(arr);
+}
+
+TEST_F(DriverTest, CallDiscardPopsItsPushes) {
+  svalue_t* const before = sp;
+  array_t* arr = allocate_array(1);
+  {
+    vm::Call call;
+    call.push(vm::Value::addref(arr));
+    call.push(2);
+    EXPECT_EQ(sp, before + 2);
+    call.discard();
+    EXPECT_EQ(sp, before);
+    EXPECT_EQ(arr->ref, 1u);
+  }
+  free_array(arr);
+}
+
+TEST_F(DriverTest, TypedObjectPointerStaleAfterDestructApply) {
+  /* A typed object_t* parameter is a borrow: after LPC that destructs it,
+   * the pointer is dangling while f[i] still tells the truth. */
+  RunGuarded([] {
+    current_object = master_ob;
+    object_t* ob = find_object("/clone/efun_api_probe");
+    ASSERT_NE(ob, nullptr);
+    push_object(ob);
+    vm::EfunArgs f = vm::EfunArgs::over_top(1, F_SIZEOF);
+    object_t* borrowed = f[0].object();
+    EXPECT_EQ(borrowed, ob);
+    destruct_object(ob);
+    EXPECT_FALSE(f[0].is(T_OBJECT)); /* slot zeroed by remove_object_from_stack */
+    f.finish(const0);
+  });
 }
 
 TEST_F(DriverTest, TestInMemoryCompileFile) {
@@ -225,6 +534,68 @@ TEST_F(DriverTest, TestMoveObjectDestructDuringReset) {
   EXPECT_TRUE(dest->flags & O_DESTRUCTED);
   ASSERT_NE(item, nullptr);
   EXPECT_EQ(item->super, nullptr);
+}
+
+// present(str, env) with lazy resets: if try_reset(env) destructs env, the
+// 2-arg form must return 0 — not fall through to 1-arg present() that
+// searches current_object / its environment.
+TEST_F(DriverTest, TestPresentDestructEnvDuringReset) {
+#ifndef NO_ENVIRONMENT
+  auto saved_lazy_resets = CONFIG_INT(__RC_LAZY_RESETS__);
+  auto saved_no_resets = CONFIG_INT(__RC_NO_RESETS__);
+  auto saved_gametick = g_current_gametick;
+  CONFIG_INT(__RC_LAZY_RESETS__) = 1;
+  CONFIG_INT(__RC_NO_RESETS__) = 0;
+  g_current_gametick += 1000000;
+
+  current_object = master_ob;
+  object_t* env = nullptr;
+  object_t* searcher = nullptr;
+  svalue_t* ret = nullptr;
+
+  error_context_t econ{};
+  save_context(&econ);
+  try {
+    env = find_object("/clone/present_reset_dest");
+    searcher = find_object("/clone/present_reset_searcher");
+    ASSERT_NE(env, nullptr);
+    ASSERT_NE(searcher, nullptr);
+    // A second object with id("sword") living under the searcher: the buggy
+    // path (present as 1-arg) would find this; the fixed path returns 0.
+    object_t* decoy = clone_object("/clone/present_reset_dest", 0);
+    ASSERT_NE(decoy, nullptr);
+    decoy->flags |= O_RESET_STATE; /* already "reset"; don't self-destruct on move */
+    decoy->next_reset = g_current_gametick + 1000000;
+    searcher->flags |= O_RESET_STATE;
+    searcher->next_reset = g_current_gametick + 1000000;
+    move_object(decoy, searcher);
+
+    env->next_reset = 0;
+    env->flags &= ~O_RESET_STATE;
+
+    push_object(env);
+    current_object = searcher;
+    ret = safe_apply("probe", searcher, 1, ORIGIN_DRIVER);
+  } catch (...) {
+    restore_context(&econ);
+    CONFIG_INT(__RC_LAZY_RESETS__) = saved_lazy_resets;
+    CONFIG_INT(__RC_NO_RESETS__) = saved_no_resets;
+    g_current_gametick = saved_gametick;
+    FAIL() << "unexpected error() during present-after-reset probe";
+    return;
+  }
+  pop_context(&econ);
+
+  CONFIG_INT(__RC_LAZY_RESETS__) = saved_lazy_resets;
+  CONFIG_INT(__RC_NO_RESETS__) = saved_no_resets;
+  g_current_gametick = saved_gametick;
+
+  ASSERT_NE(env, nullptr);
+  EXPECT_TRUE(env->flags & O_DESTRUCTED);
+  ASSERT_NE(ret, nullptr);
+  EXPECT_EQ(ret->type, T_NUMBER);
+  EXPECT_EQ(ret->u.number, 0);
+#endif
 }
 
 // issue #968: with "reversible explode string" semantics, a string made
@@ -435,6 +806,113 @@ TEST_F(DriverTest, SweepDoesNotRevisitSurvivorsOfPreviousSweep) {
   // binary the second sweep already freed a and this is a use-after-free
   // (caught by ASan) / double dealloc.
   RunGuarded([&] { free_object(&a, "SweepDoesNotRevisitSurvivorsOfPreviousSweep"); });
+}
+
+namespace {
+// A holder whose mapping key and object variable both reference `x`, so a
+// reclaim walk of the holder must drop exactly two references to it.
+const char* const kReclaimHolderSource =
+    "mapping m;\n"
+    "object o;\n"
+    "void hold(object x) { m = ([ x : 1 ]); o = x; }\n"
+    "int held() { return sizeof(m); }\n";
+
+void reclaim_holder_hold(object_t* h, object_t* x) {
+  RunGuarded([&] {
+    current_object = master_ob;
+    vm::Call(vm::Value::object(x)).apply("hold", h, ORIGIN_DRIVER);
+  });
+}
+
+LPC_INT reclaim_holder_held(object_t* h) {
+  LPC_INT n = -1;
+  RunGuarded([&] {
+    current_object = master_ob;
+    vm::CallResult r = vm::Call().apply("held", h, ORIGIN_DRIVER);
+    ASSERT_TRUE(r.is(T_NUMBER));
+    n = r->u.number;
+  });
+  return n;
+}
+}  // namespace
+
+// The incremental reclaim pass ('reclaim slice budget') walks the object list
+// a step at a time and must clear what a whole walk clears: here a mapping
+// key and a variable, both referencing a destructed object.
+TEST_F(DriverTest, IncrementalReclaimPassClearsReferencesStepByStep) {
+  object_t* x = nullptr;
+  object_t* h = nullptr;
+  RunGuarded([&] { x = load_object_from_source("void bump() {}\n", "reclaim_inc_x", 0); });
+  RunGuarded([&] { h = load_object_from_source(kReclaimHolderSource, "reclaim_inc_h", 0); });
+  ASSERT_NE(x, nullptr);
+  ASSERT_NE(h, nullptr);
+  // Our own reference keeps x allocated once the pass drops the holder's two;
+  // the destructed-object sweep below releases the one obj_list held.
+  add_ref(x, "IncrementalReclaimPassClearsReferencesStepByStep");
+  reclaim_holder_hold(h, x);
+  RunGuarded([&] { destruct_object(x); });
+  RunGuarded([&] { remove_destructed_objects(); });
+  ASSERT_EQ(reclaim_holder_held(h), 1);
+  auto const before = x->ref;  // ours + the mapping key + `o`
+
+  ASSERT_FALSE(reclaim_pass_running());
+  reclaim_pass_start();
+  ASSERT_TRUE(reclaim_pass_running());
+  int steps = 1;
+  while (!reclaim_pass_step(std::chrono::microseconds(0))) {
+    steps++;
+  }
+  EXPECT_FALSE(reclaim_pass_running());
+  // A zero budget walks one object a step, and the list holds more than one.
+  EXPECT_GT(steps, 1);
+  EXPECT_EQ(x->ref, before - 2);
+  EXPECT_GE(reclaim_pass_cleaned(), 2);
+  EXPECT_EQ(reclaim_holder_held(h), 0);
+
+  free_object(&x, "IncrementalReclaimPassClearsReferencesStepByStep");
+  RunGuarded([&] {
+    destruct_object(h);
+    free_object(&h, "IncrementalReclaimPassClearsReferencesStepByStep");
+  });
+}
+
+// The pass rests on the next object it will walk. Destructing that object
+// between steps must move the pass on to the rest of the list, not end it
+// there or leave it pointing at an object that has left obj_list.
+TEST_F(DriverTest, IncrementalReclaimPassSurvivesDestructOfItsNextObject) {
+  object_t* x = nullptr;
+  object_t* h = nullptr;
+  object_t* k = nullptr;
+  RunGuarded([&] { x = load_object_from_source("void bump() {}\n", "reclaim_cur_x", 0); });
+  RunGuarded([&] { h = load_object_from_source(kReclaimHolderSource, "reclaim_cur_h", 0); });
+  ASSERT_NE(x, nullptr);
+  ASSERT_NE(h, nullptr);
+  add_ref(x, "IncrementalReclaimPassSurvivesDestructOfItsNextObject");
+  reclaim_holder_hold(h, x);
+  RunGuarded([&] { destruct_object(x); });
+  RunGuarded([&] { remove_destructed_objects(); });
+  auto const before = x->ref;  // ours + the mapping key + `o`
+
+  // Newest objects are linked at the head, so k is where the pass starts and
+  // h lies behind it. We hold no reference to k: the sweep frees it, so a
+  // cursor left resting on it would be a use after free.
+  RunGuarded([&] { k = load_object_from_source("void bump() {}\n", "reclaim_cur_k", 0); });
+  ASSERT_NE(k, nullptr);
+  ASSERT_EQ(obj_list, k);
+  reclaim_pass_start();
+  RunGuarded([&] { destruct_object(k); });
+  RunGuarded([&] { remove_destructed_objects(); });
+
+  while (!reclaim_pass_step(std::chrono::microseconds(0))) {
+  }
+  EXPECT_EQ(x->ref, before - 2);
+  EXPECT_EQ(reclaim_holder_held(h), 0);
+
+  free_object(&x, "IncrementalReclaimPassSurvivesDestructOfItsNextObject");
+  RunGuarded([&] {
+    destruct_object(h);
+    free_object(&h, "IncrementalReclaimPassSurvivesDestructOfItsNextObject");
+  });
 }
 
 // Companion GTest for the "intended use" replace_program() demo
@@ -918,8 +1396,9 @@ TEST_F(DriverTest, NetDeadPlainStress) {
 }
 
 // net_dead() destructs the body itself: the recursive remove_interactive()
-// from destruct_object() must be absorbed by the CLOSING guard, and the
-// outer teardown still releases exactly one interactive ref.
+// from destruct_object() must be absorbed by the Closing-phase guard
+// (conn_closing()), and the outer teardown still releases exactly one
+// interactive ref.
 TEST_F(DriverTest, NetDeadSelfDestructStress) {
   const char* src = "void net_dead() { destruct(this_object()); }\n";
 
@@ -1017,4 +1496,567 @@ TEST_F(DriverTest, RemoveInteractiveDestructedStress) {
     }
   }
   RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// ---------------------------------------------------------------------------
+// LPC run while the driver is using a connection removes the user.
+//
+// Input processing keeps using the interactive after it runs LPC: libtelnet
+// is still parsing the rest of the buffer when an apply or hook returns into
+// telnet_recv(), and the text path goes on to fill ip->text. Any of that LPC
+// may destruct the user, and remove_interactive() used to free the
+// interactive and its telnet handle on the spot -- every later byte of the
+// buffer was then a heap use-after-free. These drive real telnet / text
+// bytes (and output, for the net:write hook) through a fabricated
+// connection whose LPC destructs the user partway through.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr char kIAC = static_cast<char>(255);
+constexpr char kSB = static_cast<char>(250);
+constexpr char kSE = static_cast<char>(240);
+constexpr char kWILL = static_cast<char>(251);
+constexpr char kTTYPE = 24;
+constexpr char kNAWS = 31;
+constexpr char kNEW_ENVIRON = 39;
+
+// Records what the connection did; outlives the transport, which
+// remove_interactive() deletes.
+struct TransportLog {
+  bool closed = false;
+  int scheduled = 0;
+  std::string written;
+};
+
+class LoggingTransport final : public Transport {
+ public:
+  explicit LoggingTransport(TransportLog* log) : log_(log) {}
+  void write(const char* data, size_t len) override { log_->written.append(data, len); }
+  int flush() override { return 0; }
+  void schedule_command() override { log_->scheduled++; }
+  void close() override { log_->closed = true; }
+
+ private:
+  TransportLog* log_;
+};
+
+interactive_t* fabricate_telnet_interactive(object_t* ob, TransportLog* log) {
+  interactive_t* ip = fabricate_interactive(ob);
+  ip->connection_type = PORT_TYPE_TELNET;
+  ip->transport = new LoggingTransport(log);
+  ip->telnet = net_telnet_init(ip);
+  return ip;
+}
+
+// Loads `src`, gives it a telnet connection, feeds `input` through `feed`
+// and checks the connection was torn down cleanly by the user's own
+// destruct.
+template <typename Feed>
+void ExpectUserDestructedMidway(const char* src, const char* name, const std::string& input,
+                                const char* arm, Feed&& feed) {
+  object_t* body = nullptr;
+  RunGuarded([&] { body = load_object_from_source(src, name, 0); });
+  ASSERT_NE(body, nullptr);
+
+  uint32_t const ref_before = body->ref;
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  if (arm) {
+    RunGuarded([&] { safe_apply(arm, body, 0, ORIGIN_DRIVER); });
+  }
+
+  RunGuarded([&] { feed(ip, input); });
+
+  EXPECT_TRUE(body->flags & O_DESTRUCTED);
+  EXPECT_EQ(body->interactive, nullptr);
+  EXPECT_TRUE(log.closed);
+  // Nothing after the destruct may reach the gone connection.
+  EXPECT_EQ(log.scheduled, 0);
+  EXPECT_TRUE(users().empty());
+  // The connection's reference was released once input processing let go.
+  EXPECT_EQ(body->ref, ref_before);
+
+  RunGuarded([&] {
+    if (!(body->flags & O_DESTRUCTED)) {
+      destruct_object(body);  // failed above: don't leak its hook / user
+    }
+    free_object(&body, name);
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+void FeedTelnet(interactive_t* ip, const std::string& in) {
+  comm_telnet_received(ip, in.data(), in.size());
+}
+
+void FeedText(interactive_t* ip, const std::string& in) {
+  comm_text_received(ip, in.data(), in.size());
+}
+
+// A NAWS report, then more negotiation and a command line: everything after
+// the SB is parsed by libtelnet after window_size() has run.
+std::string NawsThenMore() {
+  std::string s = {kIAC, kSB, kNAWS, 0, 80, 0, 24, kIAC, kSE};
+  s += {kIAC, kWILL, kNAWS};
+  s += {kIAC, kSB, kNAWS, 0, 100, 0, 40, kIAC, kSE};
+  s += "look\r\n";
+  return s;
+}
+
+}  // namespace
+
+// Saving a closing user's ed buffer calls the master
+// (get_save_file_name), and LPC there may destruct the user. That
+// destruct saves the same buffer again, nested, and frees it; the outer save
+// then wrote from freed memory (ASan: heap-use-after-free). The buffer is now
+// detached before the apply, so the nested save finds none.
+TEST_F(DriverTest, EdSaveSurvivesUserDestructedByMaster) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "void go() { ed(\"/data/zz_ed_reentry\"); }\n"
+        "void arm() { master()->set_ed_save_probe((: destruct($1) :)); }\n",
+        "ed_save_reentry", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  RunGuarded([&] {
+    save_command_giver(body);
+    safe_apply("go", body, 0, ORIGIN_DRIVER);
+    restore_command_giver();
+  });
+  ASSERT_NE(ip->ed_buffer, nullptr);
+  RunGuarded([&] { safe_apply("arm", body, 0, ORIGIN_DRIVER); });
+
+  RunGuarded([&] { remove_interactive(body, 0); });
+  svalue_t* r = nullptr;
+  RunGuarded([&] { r = safe_apply("query_ed_save_probe_result", master_ob, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(r, nullptr);
+  EXPECT_EQ(r->type, T_STRING);
+  if (r->type == T_STRING) EXPECT_STREQ(r->u.string, "ran");
+  EXPECT_TRUE(body->flags & O_DESTRUCTED);
+
+  RunGuarded([&] { free_object(&body, "EdSaveSurvivesUserDestructedByMaster"); });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// A reset attempt on a program with no reset() stops further resets
+// (O_WILL_RESET cleared). recompile_object() swapping in a program that has
+// one must re-arm it, as loading does; it re-derived O_WILL_CLEAN_UP but
+// not this, so the new reset() never ran.
+TEST_F(DriverTest, RecompileReArmsReset) {
+  std::string const path = std::string(TESTSUITE_DIR) + "/data/zz_recompile_reset.lpc";
+  auto write = [&](const char* src) {
+    std::ofstream f(path);
+    f << src;
+  };
+  write("int x;\n");
+  object_t* ob = nullptr;
+  RunGuarded([&] { ob = load_object("/data/zz_recompile_reset", 1); });
+  ASSERT_NE(ob, nullptr);
+  RunGuarded([&] { reset_object(ob); });  // finds no reset()
+  EXPECT_FALSE(ob->flags & O_WILL_RESET);
+
+  write("int x;\nvoid reset() { x++; }\n");
+  RunGuarded([&] { recompile_object(ob); });
+  EXPECT_TRUE(ob->flags & O_WILL_RESET);
+
+  unlink(path.c_str());
+  RunGuarded([&] { destruct_object(ob); });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// Telnet options follow what the client negotiated, and the config.
+namespace {
+constexpr char kDO = static_cast<char>(253);
+constexpr char kDONT = static_cast<char>(254);
+constexpr char kWONT = static_cast<char>(252);
+constexpr char kGMCP = static_cast<char>(201);
+constexpr char kCOMPRESS2 = 86;
+
+// Runs `body` against a fresh telnet user (created after `setup`, so the
+// option table reflects the config at connection time), then tears it down.
+template <typename Setup, typename Body>
+void WithTelnetUser(const char* name, Setup&& setup, Body&& body) {
+  object_t* ob = nullptr;
+  RunGuarded([&] { ob = load_object_from_source("int x;\n", name, 0); });
+  ASSERT_NE(ob, nullptr);
+  setup();
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(ob, &log);
+  body(ip, log);
+  RunGuarded([&] { remove_interactive(ob, 0); });
+  RunGuarded([&] {
+    destruct_object(ob);
+    free_object(&ob, name);
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+}  // namespace
+
+// `enable gmcp : 0` refuses a client's DO GMCP: answered WONT and never
+// enabled. (libtelnet's static option table offered WILL, and a release
+// build then enabled GMCP anyway.)
+TEST_F(DriverTest, TelnetDisabledOptionIsRefused) {
+  auto const saved = CONFIG_INT(__RC_ENABLE_GMCP__);
+  WithTelnetUser(
+      "telnet_gmcp_off", [] { CONFIG_INT(__RC_ENABLE_GMCP__) = 0; },
+      [](interactive_t* ip, TransportLog& log) {
+        log.written.clear();
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kDO, kGMCP}); });
+        EXPECT_FALSE(ip->iflags & USING_GMCP);
+        EXPECT_NE(log.written.find(std::string{kIAC, kWONT, kGMCP}), std::string::npos);
+      });
+  CONFIG_INT(__RC_ENABLE_GMCP__) = saved;
+}
+
+// A client that turns an option off (DONT) turns it off for the driver too.
+TEST_F(DriverTest, TelnetDontTurnsOptionOff) {
+  auto const saved = CONFIG_INT(__RC_ENABLE_GMCP__);
+  WithTelnetUser(
+      "telnet_gmcp_dont", [] { CONFIG_INT(__RC_ENABLE_GMCP__) = 1; },
+      [](interactive_t* ip, TransportLog&) {
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kDO, kGMCP}); });
+        EXPECT_TRUE(ip->iflags & USING_GMCP);
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kDONT, kGMCP}); });
+        EXPECT_FALSE(ip->iflags & USING_GMCP);
+      });
+  CONFIG_INT(__RC_ENABLE_GMCP__) = saved;
+}
+
+// The PEER starting compression (SB COMPRESS2, which any client can send)
+// does not mark the driver's own output as compressed.
+TEST_F(DriverTest, TelnetPeerCompressionIsNotOurs) {
+  WithTelnetUser(
+      "telnet_peer_compress", [] {},
+      [](interactive_t* ip, TransportLog&) {
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kSB, kCOMPRESS2, kIAC, kSE}); });
+        EXPECT_FALSE(ip->iflags & USING_COMPRESS);
+      });
+}
+
+// An apply run for a telnet event (window_size) destructs the user.
+TEST_F(DriverTest, TelnetApplyDestructsUserMidBuffer) {
+  ExpectUserDestructedMidway("void window_size(int w, int h) { destruct(this_object()); }\n",
+                             "telnet_destruct_naws", NawsThenMore(), nullptr, FeedTelnet);
+}
+
+// receive_environ() runs once per variable of ONE event: the first call
+// destructs the user, the second must not run on the gone connection.
+TEST_F(DriverTest, TelnetEnvironApplyDestructsUser) {
+  std::string in = {kIAC, kSB, kNEW_ENVIRON, 0 /* IS */};
+  in += {0 /* VAR */, 'A', 1 /* VALUE */, '1'};
+  in += {0 /* VAR */, 'B', 1 /* VALUE */, '2'};
+  in += {kIAC, kSE};
+  in += "look\r\n";
+  ExpectUserDestructedMidway(
+      "int calls;\n"
+      "void receive_environ(string var, string val) { calls++; destruct(this_object()); }\n",
+      "telnet_destruct_environ", in, nullptr, FeedTelnet);
+}
+
+// A net:telnet hook destructs the user before the driver's own handler runs.
+TEST_F(DriverTest, TelnetHookDestructsUser) {
+  ExpectUserDestructedMidway(
+      "#include <hooks.h>\n"
+      "void on_telnet(int id, object user, string event, string option, string payload) {\n"
+      "  destruct(this_object());\n"
+      "}\n"
+      "void arm() {\n"
+      "  hook_attach(\"net:telnet\", (: on_telnet :), ([ \"label\": \"destruct-telnet\" ]),\n"
+      "              HOOK_BEFORE);\n"
+      "}\n",
+      "telnet_destruct_hook", NawsThenMore(), "arm", FeedTelnet);
+}
+
+// A net:read hook destructs the user before its bytes are buffered, on both
+// the telnet data path and the plain-text (websocket ascii) path.
+TEST_F(DriverTest, NetReadHookDestructsUser) {
+  const char* src =
+      "#include <hooks.h>\n"
+      "void on_read(int id, object user, int len, string data) {\n"
+      "  destruct(this_object());\n"
+      "}\n"
+      "void arm() {\n"
+      "  hook_attach(\"net:read\", (: on_read :), ([ \"label\": \"destruct-read\" ]), "
+      "HOOK_BEFORE);\n"
+      "}\n";
+  ExpectUserDestructedMidway(src, "net_read_destruct_telnet", "look\r\nsay hi\r\n", "arm",
+                             FeedTelnet);
+  ExpectUserDestructedMidway(src, "net_read_destruct_text", "look\r\nsay hi\r\n", "arm", FeedText);
+}
+
+// A net:write hook destructs the user it is writing to: add_message() must
+// not go on to the gone connection, before (BEFORE) or after (AFTER) the
+// payload is handed to it.
+TEST_F(DriverTest, NetWriteHookDestructsUser) {
+  for (const char* kind : {"HOOK_BEFORE", "HOOK_AFTER"}) {
+    std::string const src = std::string(
+                                "#include <hooks.h>\n"
+                                "void on_write(int id, object user, int len, string data) {\n"
+                                "  destruct(this_object());\n"
+                                "}\n"
+                                "void arm() {\n"
+                                "  hook_attach(\"net:write\", (: on_write :), ([ \"label\": "
+                                "\"destruct-write\" ]), ") +
+                            kind + ");\n}\n";
+    std::string const name = std::string("net_write_destruct_") + kind;
+    ExpectUserDestructedMidway(src.c_str(), name.c_str(), "hello\n", "arm",
+                               [](interactive_t* ip, const std::string& out) {
+                                 add_message(ip->ob, out.data(), static_cast<int>(out.size()));
+                               });
+  }
+}
+
+// request_term_type() asks the client for its next terminal type with a
+// complete IAC SB TTYPE SEND IAC SE (RFC 1091). It used to send only the
+// header IAC SB 0x01 -- option ECHO, no SEND, never terminated -- so an MTTS
+// client never saw a request after the driver's first one.
+TEST_F(DriverTest, RequestTermTypeSendsTtypeSend) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source("void ask() { request_term_type(); }\n", "request_ttype", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  fabricate_telnet_interactive(body, &log);
+  log.written.clear();
+
+  RunGuarded([&] { safe_apply("ask", body, 0, ORIGIN_DRIVER); });
+  std::string const ttype_send = {kIAC, kSB, kTTYPE, 1 /* SEND */, kIAC, kSE};
+  EXPECT_EQ(log.written, ttype_send);
+
+  // Each call is one whole request: an MTTS client steps its cycle per call.
+  log.written.clear();
+  RunGuarded([&] { safe_apply("ask", body, 0, ORIGIN_DRIVER); });
+  EXPECT_EQ(log.written, ttype_send);
+
+  RunGuarded([&] { remove_interactive(body, 0); });
+  RunGuarded([&] {
+    destruct_object(body);
+    free_object(&body, "request_ttype");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// The mxp_tag apply, run for a buffered command, destructs the user; the
+// command must not then be dispatched on the freed connection.
+TEST_F(DriverTest, MxpTagApplyDestructsUser) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source("int mxp_tag(string tag) { destruct(this_object()); }\n",
+                                   "mxp_tag_destruct", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  uint32_t const ref_before = body->ref;
+  interactive_t* ip = fabricate_interactive(body);
+  ip->iflags |= USING_MXP | CMD_IN_BUF;
+  std::string const cmd = " [1z\n";
+  ip->text_end = static_cast<int>(cmd.copy(ip->text, cmd.size()));
+
+  RunGuarded([&] { process_user_command(ip); });
+
+  EXPECT_TRUE(body->flags & O_DESTRUCTED);
+  EXPECT_EQ(body->interactive, nullptr);
+  EXPECT_TRUE(users().empty());
+  EXPECT_EQ(body->ref, ref_before);
+
+  RunGuarded([&] {
+    if (!(body->flags & O_DESTRUCTED)) {
+      destruct_object(body);
+    }
+    free_object(&body, "MxpTagApplyDestructsUser");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// Entering character mode with a keystroke already typed ahead (the "a" after
+// the "x" line whose process_input() called get_char()) makes that keystroke
+// the next command: it is delivered on the next run, not left waiting for
+// another packet behind a stale CMD_IN_BUF.
+TEST_F(DriverTest, GetCharDeliversTypedAheadKeystroke) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "mixed got;\n"
+        "void cb(string c) { got = c; }\n"
+        "mixed process_input(string s) { get_char(\"cb\"); return 1; }\n"
+        "string query_got() { return got; }\n",
+        "get_char_typeahead", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  ip->iflags |= HAS_PROCESS_INPUT | CMD_IN_BUF;
+  std::string const input = "x\na";
+  ip->text_end = static_cast<int>(input.copy(ip->text, input.size()));
+
+  RunGuarded([&] { process_user_command(ip); });  // "x": process_input -> get_char
+  EXPECT_TRUE(ip->iflags & SINGLE_CHAR);
+  EXPECT_TRUE(ip->iflags & CMD_IN_BUF);
+  EXPECT_NE(ip->input_to, nullptr);
+  EXPECT_EQ(std::string(ip->text + ip->text_start, ip->text_end - ip->text_start), "a");
+  RunGuarded([&] { process_user_command(ip); });  // the scheduled keystroke
+  EXPECT_EQ(ip->input_to, nullptr);
+
+  svalue_t* ret = nullptr;
+  RunGuarded([&] { ret = safe_apply("query_got", body, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(ret, nullptr);
+  ASSERT_EQ(ret->type, T_STRING);
+  EXPECT_STREQ(ret->u.string, "a");
+
+  RunGuarded([&] { remove_interactive(body, 0); });
+  RunGuarded([&] {
+    destruct_object(body);
+    free_object(&body, "GetCharDeliversTypedAheadKeystroke");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// A command that used up its eval budget must not take the user's prompt
+// with it: print_prompt() gives write_prompt() a budget of its own. (It
+// used to run on the exhausted one, die on its first opcode, and clear
+// HAS_WRITE_PROMPT -- the custom prompt gone for the rest of the session.)
+TEST_F(DriverTest, WritePromptAfterExhaustedCommand) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "int prompts;\n"
+        "void write_prompt() { prompts++; }\n"
+        "int query_prompts() { return prompts; }\n",
+        "write_prompt_exhausted", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  ip->iflags |= HAS_WRITE_PROMPT | CMD_IN_BUF;
+  std::string const cmd = "look\n";
+  ip->text_end = static_cast<int>(cmd.copy(ip->text, cmd.size()));
+
+  outoftime = 1;  // what an eval-cost error leaves while the command unwinds
+  RunGuarded([&] { process_user_command(ip); });
+  outoftime = 0;
+
+  EXPECT_TRUE(ip->iflags & HAS_WRITE_PROMPT);
+  svalue_t* ret = nullptr;
+  RunGuarded([&] { ret = safe_apply("query_prompts", body, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(ret, nullptr);
+  EXPECT_EQ(ret->u.number, 1);
+
+  RunGuarded([&] { remove_interactive(body, 0); });
+  RunGuarded([&] {
+    destruct_object(body);
+    free_object(&body, "WritePromptAfterExhaustedCommand");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// process_input() running out of eval budget is the end of that command:
+// the apply stays enabled (it used to be cleared for the rest of the
+// session, as for a broken apply), and the command is not re-run through
+// the parser on the exhausted budget.
+TEST_F(DriverTest, ProcessInputSurvivesExhaustedCommand) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "mixed process_input(string s) { return 1; }\n"
+        "void write_prompt() { }\n",
+        "process_input_exhausted", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  ip->iflags |= HAS_PROCESS_INPUT | HAS_WRITE_PROMPT | CMD_IN_BUF;
+  std::string const cmd = "look\n";
+  ip->text_end = static_cast<int>(cmd.copy(ip->text, cmd.size()));
+
+  outoftime = 1;  // what an eval-cost error leaves while the command unwinds
+  RunGuarded([&] { process_user_command(ip); });
+  outoftime = 0;
+
+  EXPECT_TRUE(ip->iflags & HAS_PROCESS_INPUT);
+  EXPECT_TRUE(ip->iflags & HAS_WRITE_PROMPT);
+
+  RunGuarded([&] { remove_interactive(body, 0); });
+  RunGuarded([&] {
+    destruct_object(body);
+    free_object(&body, "ProcessInputSurvivesExhaustedCommand");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// A line read in Escape mode goes to the pending get_char() whole; that ends
+// the escape. The callback arming another get_char() then enters plain Char
+// mode (the escape flag used to survive, leaving the connection in both
+// modes at once: a Debug fatal, and a later '!' line switched the client to
+// character mode with nothing pending). The real route into Escape with a
+// line left for the get_char() runs through an OLD_ED session ('!' typed
+// while ed owns the input); the flags are set directly here.
+TEST_F(DriverTest, LineInEscapeModeEndsTheEscape) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "mixed got;\n"
+        "void cb2(string c) { }\n"
+        "void cb(string c) { got = c; get_char(\"cb2\"); }\n"
+        "mixed process_input(string s) { get_char(\"cb\"); return 1; }\n"
+        "string query_got() { return got; }\n",
+        "get_char_escape_line", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  ip->iflags |= HAS_PROCESS_INPUT | CMD_IN_BUF;
+  std::string input = "x\n";
+  ip->text_end = static_cast<int>(input.copy(ip->text, input.size()));
+  RunGuarded([&] { process_user_command(ip); });  // process_input -> get_char
+  ASSERT_TRUE(ip->iflags & SINGLE_CHAR);
+
+  ip->iflags = (ip->iflags & ~SINGLE_CHAR) | WAS_SINGLE_CHAR;  // Escape
+  input = "hello\n";
+  ip->text_start = 0;
+  ip->text_end = static_cast<int>(input.copy(ip->text, input.size()));
+  ip->iflags |= CMD_IN_BUF;
+  RunGuarded([&] { process_user_command(ip); });  // to cb, which re-arms
+  EXPECT_TRUE(ip->iflags & SINGLE_CHAR);
+  EXPECT_FALSE(ip->iflags & WAS_SINGLE_CHAR);
+
+  svalue_t* ret = nullptr;
+  RunGuarded([&] { ret = safe_apply("query_got", body, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(ret, nullptr);
+  ASSERT_EQ(ret->type, T_STRING);
+  EXPECT_STREQ(ret->u.string, "hello");
+
+  RunGuarded([&] { remove_interactive(body, 0); });
+  RunGuarded([&] {
+    destruct_object(body);
+    free_object(&body, "LineInEscapeModeEndsTheEscape");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// write_prompt(), run after a command, destructs the user -- returning
+// normally (process_user_command() then sent a GA and rescheduled on the
+// gone connection) or erroring (print_prompt() fell back to the default
+// prompt on it).
+TEST_F(DriverTest, WritePromptDestructsUser) {
+  for (const char* body_src :
+       {"void write_prompt() { destruct(this_object()); }\n",
+        "void write_prompt() { destruct(this_object()); error(\"x\"); }\n"}) {
+    ExpectUserDestructedMidway(body_src, "write_prompt_destruct", "look\n", nullptr,
+                               [](interactive_t* ip, const std::string& cmd) {
+                                 ip->iflags |= HAS_WRITE_PROMPT | USING_TELNET | CMD_IN_BUF;
+                                 ip->text_end = static_cast<int>(cmd.copy(ip->text, cmd.size()));
+                                 process_user_command(ip);
+                               });
+  }
 }

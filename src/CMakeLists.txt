@@ -153,6 +153,8 @@ if (${CMAKE_CXX_COMPILER_ID} STREQUAL "GNU" OR ${CMAKE_CXX_COMPILER_ID} STREQUAL
     "-Wextra"
     "-Wformat"
     "-Werror=format-security"
+    # An efun returning Value must return one on every path.
+    "-Werror=return-type"
     $<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>
     # Turn off some warnings from GCC.
     "-Wno-unknown-warning-option"
@@ -272,6 +274,17 @@ endif ()
 if (NOT EMSCRIPTEN)
   find_package(OpenSSL 1.0.1 COMPONENTS SSL REQUIRED)
   include_directories(AFTER SYSTEM ${OPENSSL_INCLUDE_DIR})
+  # Windows links OpenSSL statically, and FindOpenSSL adds no system
+  # libraries to OPENSSL_LIBRARIES there. libcrypto.a needs ws2_32 and crypt32,
+  # and from OpenSSL 4 also bcrypt (BCryptGenRandom). libwebsockets links its
+  # configure probes against OPENSSL_LIBRARIES: when they fail to link it
+  # turns features off and substitutes its own EVP_MD_CTX_free, which does not
+  # compile against OpenSSL 4's headers.
+  if (WIN32)
+    list(APPEND OPENSSL_LIBRARIES ws2_32 crypt32 bcrypt)
+    set_property(TARGET OpenSSL::Crypto APPEND PROPERTY INTERFACE_LINK_LIBRARIES
+                 ws2_32 crypt32 bcrypt)
+  endif ()
 endif ()
 
 set(ICU_DEBUG ON)
@@ -551,8 +564,20 @@ if (FLEX_FOUND AND NOT FLEX_VERSION VERSION_LESS FLUFFOS_PINNED_FLEX_VERSION)
 endif()
 if (FLUFFOS_FLEX_REGEN)
   message(STATUS "FLEX: ${FLEX_VERSION} (committed files pinned at ${FLUFFOS_PINNED_FLEX_VERSION})")
+  set(_fluffos_lexer_input "${CMAKE_CURRENT_SOURCE_DIR}/compiler/internal/lexer.l")
+  if (NOT FLEX_VERSION VERSION_LESS "2.6.5")
+    # flex 2.6.5+ sizes yytext from `%option yylmax` (default BUFSIZ, only
+    # 1024 on macOS) and ignores lexer.l's `#define YYLMAX 65536`; 2.6.4
+    # rejects the option. Scan a copy that sets it -- see the script.
+    set(_fluffos_lexer_input "${CMAKE_CURRENT_BINARY_DIR}/lexer.l")
+    add_custom_command(
+      OUTPUT  "${_fluffos_lexer_input}"
+      COMMAND "${CMAKE_COMMAND}" -D FILE_IN="${CMAKE_CURRENT_SOURCE_DIR}/compiler/internal/lexer.l" -D FILE_OUT="${_fluffos_lexer_input}" -D YYLMAX=65536 -P "${CMAKE_SOURCE_DIR}/cmake/lexer_yylmax.cmake"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/internal/lexer.l" "${CMAKE_SOURCE_DIR}/cmake/lexer_yylmax.cmake"
+    )
+  endif()
   FLEX_TARGET(LpcLexer
-    "${CMAKE_CURRENT_SOURCE_DIR}/compiler/internal/lexer.l"
+    "${_fluffos_lexer_input}"
     "${CMAKE_CURRENT_BINARY_DIR}/lexer.autogen.cc"
     COMPILE_FLAGS "-Ca"
   )
@@ -627,12 +652,14 @@ set(SRC
   "vm/internal/base/debug.cc"
   "vm/internal/base/function.cc"
   "vm/internal/base/interpret.cc"
+  "vm/internal/base/efun_args.cc"
   "vm/internal/base/mapping.cc"
   "vm/internal/base/object.cc"
   "vm/internal/base/program.cc"
   "vm/internal/base/promise.cc"
   "vm/internal/base/svalue.cc"
   "vm/internal/apply.cc"
+  "vm/internal/hooks.cc"
   "vm/internal/eval_limit.cc"
   "vm/internal/posix_timers.cc"
   "vm/internal/master.cc"

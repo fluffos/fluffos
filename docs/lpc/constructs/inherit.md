@@ -14,7 +14,7 @@ where pathname is a full path delimited by quotes (e.g. "/std/Object").
 The pathname is resolved like any object name: an extension-less path
 loads `pathname.lpc` if it exists and falls back to `pathname.c`, while
 an explicit `.lpc` or `.c` extension names that exact file (see
-[source files](../source-files)). `inherit_list()` reports the real
+[source files](/lpc/source-files)). `inherit_list()` reports the real
 file names, extension included.
 
 The master apply `inherit_program(from, path, priv)` is consulted for

@@ -12,8 +12,8 @@ This page is the FluffOS onboarding contract for language models. Follow it
 in order. Do not invent efuns, apply names, config keys, or a mudlib.
 
 Site map: [https://www.fluffos.info/llms.txt](https://www.fluffos.info/llms.txt).
-Humans: [From zero to a running mud](start). Org map: [ecosystem](ecosystem).
-Mudlib assistant file: [Mudlib AGENTS.md](mudlib-agents).
+Humans: [From zero to a running mud](/start). Org map: [ecosystem](/ecosystem).
+Mudlib assistant file: [Mudlib AGENTS.md](/mudlib-agents).
 
 ## What you are doing
 
@@ -58,8 +58,9 @@ Ask, in this order:
 
 If they say “just get something running” and will not pick, recommend
 **Dead Souls** (English, batteries included) or **侠客行 / 泥潭** from
-[fluffos/mudlibs](https://github.com/fluffos/mudlibs) (Chinese, playable
-in the browser first). Still confirm before cloning.
+[fluffos/mudlibs](https://github.com/fluffos/mudlibs) (playable in the
+browser first at [mudlibs.fluffos.info](https://mudlibs.fluffos.info/)).
+Still confirm before cloning.
 
 ### English / general-purpose libs
 
@@ -68,7 +69,7 @@ in the browser first). Still confirm before cloning.
 | **Dead Souls** | Beginner-friendly full game (races, combat, town, OLC). Best English “I want a mud.” | [fluffos/dead-souls](https://github.com/fluffos/dead-souls) — `git clone --recurse-submodules` then `./build.sh && ./run.sh`. Web `http://localhost:5555`, telnet `:6666`. Upstream docs: [dead-souls.net](https://dead-souls.net/). |
 | **Lima** | Modular, modern-ish, well documented. Often the other English default. | Preferred upstream: [limalib/lima](https://github.com/limalib/lima) (`git clone --recurse-submodules`, then `cd adm/dist && ./rebuild`). Telnet/web often `:7878`. Play: [lima.lostsouls.org](https://lima.lostsouls.org). Org snapshot: [fluffos/lima](https://github.com/fluffos/lima) (archived). Install notes: [docs.limamudlib.dev](https://docs.limamudlib.dev/Installation.html). |
 | **Nightmare 3** | Slimmer historic lib; common tutorial starting point. | [fluffos/nightmare3](https://github.com/fluffos/nightmare3) — `git clone --recurse-submodules`. Read that README for config/ports. |
-| **Discworld lib** | Powers Discworld MUD (since 1991). Heavy, not a 10-minute boot. | Point the user at [dwwiki.mooo.com](https://dwwiki.mooo.com/) and their published lib tarball. Do not pretend a one-line clone exists under `fluffos/*`. |
+| **Discworld lib** | Powers Discworld MUD (since 1991). Heavy, not a 10-minute boot. | Point the user at [dwwiki.mooo.com](https://dwwiki.mooo.com/) and their published lib tarball. Do not pretend a one-line clone exists under `fluffos/*`. Can be tried in the browser at [mudlibs.fluffos.info/discworld/](https://mudlibs.fluffos.info/discworld/). |
 | **User’s own tree** | Existing production or hobby lib. | Use their path. Generate or edit **their** config. Do not overwrite it with `config.test`. |
 
 ### Chinese libs (standalone org snapshots)
@@ -79,11 +80,12 @@ in the browser first). Still confirm before cloning.
 | **侠客行 100** | 侠客行 100, UTF-8. | [fluffos/xkx100](https://github.com/fluffos/xkx100) — read the repo README for config and ports. |
 | **三国志** | 三国志 MUD; older (v2017-era). Expect porting. | [fluffos/sanguozhi](https://github.com/fluffos/sanguozhi) |
 
-### Chinese collection — pick a *slug*, not “mudlibs”
+### Mudlib collection — pick a *slug*, not “mudlibs”
 
-[fluffos/mudlibs](https://github.com/fluffos/mudlibs) is **~199 restored
-classic Chinese LPC games** (侠客行, 笑傲江湖, 金庸群侠传, 西游记, 风云,
-大唐双龙, 书剑天下, 东方故事, 仙侣情缘, …). Play first with no install:
+[fluffos/mudlibs](https://github.com/fluffos/mudlibs) is **285+ browser-playable
+classic English and Chinese LPC mudlibs** (Dead Souls, Discworld, Lima, TMI-2,
+LPmud 2.4.5, 侠客行, 笑傲江湖, 金庸群侠传, 西游记, 风云, 大唐双龙, 书剑天下,
+东方故事, 仙侣情缘, …). Play first with no install:
 
 **https://mudlibs.fluffos.info/**
 
@@ -100,17 +102,17 @@ repo (change it before a public bind).
 | Repo | Use |
 |---|---|
 | [fluffos/fluffos](https://github.com/fluffos/fluffos) | Driver only |
-| [fluffos/fluffos-vscode](https://github.com/fluffos/fluffos-vscode) | Editor extension — install: [dev environment](lpc/dev-environment) |
+| [fluffos/fluffos-vscode](https://github.com/fluffos/fluffos-vscode) | Editor extension — install: [dev environment](/lpc/dev-environment) |
 | [fluffos/gbk2utf8](https://github.com/fluffos/gbk2utf8) | GBK/GB18030 ↔ UTF-8 when importing a legacy tree |
 | [fluffos/lpc-test](https://github.com/fluffos/lpc-test) | Extra LPC tests — not a game |
-| [fluffos/imud](https://github.com/fluffos/imud) | imud.fluffos.info |
+| [fluffos/imud](https://github.com/fluffos/imud) | Intermud listing server |
 | [fluffos/libtelnet](https://github.com/fluffos/libtelnet), [widecharwidth](https://github.com/fluffos/widecharwidth) | Vendored C libs |
 
 Live games people mention (ThresholdRPG, SWmud, Merentha, Reinos de Leyenda,
 Discworld MUD) are **not** “clone this and hack” unless the user has their
 own copy.
 
-Full org notes: [ecosystem](ecosystem).
+Full org notes: [ecosystem](/ecosystem).
 
 ## Success criteria
 
@@ -120,7 +122,7 @@ Stop when all of these are true:
 2. `build/bin/driver` exists (after `make install`) or `build/src/driver` exists, **or** the chosen lib’s own `./build.sh` or Lima’s `cd adm/dist && ./rebuild` produced a driver.
 3. The driver is running **that lib’s** config (not `testsuite/etc/config.test`).
 4. A client reaches a login or welcome prompt on the port the lib documents.
-5. The mudlib root has an `AGENTS.md` filled in from [the template](mudlib-agents).
+5. The mudlib root has an `AGENTS.md` filled in from [the template](/mudlib-agents).
 
 If they only asked to build the engine, stop after a driver binary and
 still ask which lib they will attach.
@@ -155,7 +157,7 @@ cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo ..
 make -j"$(nproc)" install
 ```
 
-Other platforms: [Build from Source](build). WASM: [Build for WebAssembly](build-wasm).
+Other platforms: [Build from Source](/build). WASM: [Build for WebAssembly](/build-wasm).
 Image only: `docker pull ghcr.io/fluffos/fluffos:master` (still needs the mudlib + config).
 
 `flex` is only required if you edit `src/compiler/internal/lexer.l`.
@@ -195,7 +197,7 @@ Edit at least:
 
 ### 4. Write `AGENTS.md`
 
-Copy [the mudlib AGENTS.md template](mudlib-agents) into the mudlib root.
+Copy [the mudlib AGENTS.md template](/mudlib-agents) into the mudlib root.
 Fill every `TODO` from that lib’s README and the config you just used.
 If an `AGENTS.md` already exists (e.g. fluffos/mudlibs), **do not replace
 it** — add a short top section with this tree’s ports and boot line.
@@ -224,7 +226,7 @@ verbs from `testsuite/`.
 | Immediate disconnect | `connect()` / login object failed — same log |
 | GBK garbage in the client | Port or encoding mismatch (泥潭 5555 vs 6666 is a typical example) |
 
-More: [Troubleshooting](bug). Driver bugs:
+More: [Troubleshooting](/bug). Driver bugs:
 [github.com/fluffos/fluffos/issues](https://github.com/fluffos/fluffos/issues)
 with version line, full console, and a minimal LPC repro.
 
@@ -245,16 +247,16 @@ hand a player.
 | `src/base/internal/rc.cc` | Config keys |
 | `testsuite/` | LPC suite for the driver — not the default mud |
 | `docs/` | This site |
-| `tools/lpc-syntax/` | LPC formatter + Prism highlighter (Node ≥ 18, no npm install). Editor setup: [dev environment](lpc/dev-environment) |
+| `tools/lpc-syntax/` | LPC formatter + Prism highlighter (Node ≥ 18, no npm install). Editor setup: [dev environment](/lpc/dev-environment) |
 | `src/www/` | Built-in websocket client |
 | `AGENTS.md` | C++ / contributor guide |
 
 ## Next documents (only what the task needs)
 
-- [Mudlib AGENTS.md](mudlib-agents) · [start](start) · [ecosystem](ecosystem)
-- [LPC](lpc/) · [Efuns](/efun/) · [Applies](/apply/) · [Concepts](/concepts/)
-- [Async](concepts/general/async) · [WebSocket](concepts/general/websocket) · [TLS](concepts/general/tls)
-- [Config](driver/config) · [CLI driver](cli/driver) · [License](license)
+- [Mudlib AGENTS.md](/mudlib-agents) · [start](/start) · [ecosystem](/ecosystem)
+- [LPC](/lpc/) · [Efuns](/efun/) · [Applies](/apply/) · [Concepts](/concepts/)
+- [Async](/concepts/general/async) · [WebSocket](/concepts/general/websocket) · [TLS](/concepts/general/tls)
+- [Config](/driver/config) · [CLI driver](/cli/driver) · [License](/license)
 
 When writing LPC, match the **chosen lib’s** style. Do not reformat the
 driver `testsuite/` unless that is the tree you were asked to edit.

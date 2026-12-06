@@ -11,6 +11,7 @@
 #include "comm.h"
 #include "net/transport_native.h"
 #include "interactive.h"
+#include "vm/internal/hooks.h"
 
 namespace {
 
@@ -42,6 +43,10 @@ int ws_handle_established(struct lws* wsi, ws_session* pss,
 
   auto port = (port_def_t*)lws_context_user(lws_get_context(wsi));
   auto fd = lws_get_socket_fd(lws_get_network_wsi(wsi));
+  if (fd == LWS_SOCK_INVALID) {
+    lwsl_warn("LWS_CALLBACK_ESTABLISHED: connection has no socket\n");
+    return -1;
+  }
 
   sockaddr_storage addr = {0};
   socklen_t addrlen = sizeof(addr);
@@ -67,7 +72,11 @@ int ws_handle_established(struct lws* wsi, ws_session* pss,
       if (ret) {
         lwsl_warn("LWS_CALLBACK_ESTABLISHED: invalid X-REAL-IP : %s , error: %s.\n", buf,
                   evutil_gai_strerror(ret));
-        return false;
+        // Refuse it like the getpeername() failure above. Returning 0 would
+        // keep a connection with no user and no output buffer, and the
+        // writeable callback lws issues after answering a client PING would
+        // then dereference that missing buffer.
+        return -1;
       }
       if (res && res->ai_addrlen > 0) {
         memcpy(&addr, res->ai_addr, res->ai_addrlen);
@@ -76,6 +85,15 @@ int ws_handle_established(struct lws* wsi, ws_session* pss,
         evutil_freeaddrinfo(res);
       }
     }
+  }
+
+  /* Copied out of sockaddr_to_string()'s shared static buffer: the
+   * net:ws_upgrade handlers run LPC that can format another address. */
+  std::string const peer_str = sockaddr_to_string(reinterpret_cast<sockaddr*>(&addr), addrlen);
+  const char* peer = peer_str.c_str();
+  if ((g_hook_mask & HOOK_MASK_NET_WS_UPGRADE) && !hook_dispatch_net_ws_upgrade(peer)) {
+    lwsl_warn("LWS_CALLBACK_ESTABLISHED: refused by net:ws_upgrade hook: %s\n", peer);
+    return -1;
   }
 
   auto ip = new_user(port, fd, reinterpret_cast<sockaddr*>(&addr), addrlen);
@@ -113,7 +131,7 @@ void ws_handle_closed(ws_session* pss) {
     // close_user_websocket() would request a writeable callback that derefs the
     // missing h2 parent (SIGSEGV on release builds).
     ip->lws = nullptr;
-    remove_interactive(ip->ob, 0);
+    conn_close(ip);
     pss->user = nullptr;
   }
   // Always free the session resources: on driver-initiated closes

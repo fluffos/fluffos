@@ -9,7 +9,9 @@
 #include "thirdparty/scope_guard/scope_guard.hpp"  // DEFER
 #include "vm/internal/base/apply_cache.h"
 #include "vm/internal/base/machine.h"
+#include "vm/internal/base/vm_stack.h"
 #include "vm/internal/base/debug.h"
+#include "vm/internal/hooks.h"
 #include "compiler/internal/compiler.h"
 #include "compiler/internal/lexer.h"
 #include "compiler/internal/disassembler.h"
@@ -19,6 +21,33 @@
 svalue_t apply_ret_value;
 
 int convert_type(int /*type*/);
+
+/* Try call_other:miss / apply:miss. On Answered, pops num_arg and pushes the
+ * answer; returns 1. Otherwise leaves the stack alone and returns 0. */
+static int try_apply_miss_hooks(object_t* named_target, const char* fun, int num_arg, int origin,
+                                const char* reason) {
+  svalue_t answered{};
+  HookMissResult mr = HookMissResult::NoOpinion;
+  if (origin == ORIGIN_CALL_OTHER) {
+    if (!(g_hook_mask & HOOK_MASK_CALL_OTHER_MISS)) {
+      return 0;
+    }
+    mr = hook_dispatch_call_other_miss(named_target, fun, num_arg, reason, &answered);
+  } else {
+    if (!(g_hook_mask & HOOK_MASK_APPLY_MISS)) {
+      return 0;
+    }
+    mr = hook_dispatch_apply_miss(named_target, fun, num_arg, reason, origin_to_name(origin),
+                                  &answered);
+  }
+  if (mr != HookMissResult::Answered) {
+    return 0;
+  }
+  pop_n_elems(num_arg);
+  push_svalue(&answered);
+  free_svalue(&answered, "apply miss answer");
+  return 1;
+}
 
 int convert_type(int type) {
   /* a promise, whatever its payload; an ARRAY of promises falls through to
@@ -171,7 +200,15 @@ void check_co_args(int num_arg, const program_t* prog, function_t* fun, int find
  * manually !  (Look towards end of this function.)
  */
 
+/* dispatch_hooks is false only for the redo of a call whose function hooks
+ * already ran and recompiled the target (see hook_call_target_state()). */
+static int apply_low_impl(const char* fun, object_t* ob, int num_arg, bool dispatch_hooks);
+
 int apply_low(const char* fun, object_t* ob, int num_arg) {
+  return apply_low_impl(fun, ob, num_arg, true);
+}
+
+static int apply_low_impl(const char* fun, object_t* ob, int num_arg, bool dispatch_hooks) {
   ScopedTracer _tracer(__PRETTY_FUNCTION__);
 
   int local_call_origin = call_origin;
@@ -193,10 +230,14 @@ int apply_low(const char* fun, object_t* ob, int num_arg) {
     try_reset(ob);
   }
   if (ob->flags & O_DESTRUCTED) {
+    if (try_apply_miss_hooks(ob, fun, num_arg, local_call_origin, "destructed")) {
+      return 1;
+    }
     pop_n_elems(num_arg);
     return 0;
   }
   ob->flags &= ~O_RESET_STATE;
+  object_t* named_target = ob; /* before the shadow walk (call_other:miss target) */
 #ifndef NO_SHADOWS
   /*
    * If there is a chain of objects shadowing, start with the first of
@@ -225,6 +266,9 @@ retry_for_shadow:
 
   /* This function is not found, return failure. */
   if (!entry.progp) {
+    if (try_apply_miss_hooks(named_target, fun, num_arg, local_call_origin, "undefined")) {
+      return 1;
+    }
     pop_n_elems(num_arg);
     return 0;
   }
@@ -245,9 +289,19 @@ retry_for_shadow:
       debug_message(
           "apply() with insufficient permission: \n"
           "cob: %s, ob: %s, function: %s, origin: %s, needs: %s, has: %s \n",
-          current_object ? current_object->obname : "null", ob ? ob->obname : "null", fun,
+          current_object ? current_object->obname : "null", ob->obname, fun,
           origin_to_name(local_call_origin), access_to_name(need),
           access_to_name(funflags & DECL_ACCESS));
+      {
+        const char* reason = "private";
+        int access = funflags & DECL_ACCESS;
+        if (access == DECL_PROTECTED) {
+          reason = "protected";
+        }
+        if (try_apply_miss_hooks(named_target, fun, num_arg, local_call_origin, reason)) {
+          return 1;
+        }
+      }
       pop_n_elems(num_arg);
       return 0;
     }
@@ -334,6 +388,75 @@ retry_for_shadow:
     if (!(funflags & FUNC_VARARGS)) {
       check_co_args(num_arg, entry.progp, funp, findex);
     }
+
+    /* function join point: filter on named_target (pre-shadow), like miss. */
+    if (dispatch_hooks && (g_hook_mask & (HOOK_MASK_LPC_FUNC_ENTRY | HOOK_MASK_LPC_FUNC_AROUND))) {
+      const char* origin = origin_to_name(local_call_origin);
+      uint32_t const prog_generation = ob->prog_generation;
+      if (g_hook_mask & HOOK_MASK_LPC_FUNC_ENTRY) {
+        svalue_t answered{};
+        HookGateResult gr =
+            hook_dispatch_function_before(named_target, fun, origin, num_arg, &answered);
+        if (gr == HookGateResult::Answered) {
+          pop_n_elems(num_arg);
+          push_svalue(&answered);
+          free_svalue(&answered, "function hook answer");
+          return 1;
+        }
+        if (gr == HookGateResult::Refuse) {
+          pop_n_elems(num_arg);
+          if (answered.type == T_STRING) {
+            char buf[1024];
+            size_t n = SVALUE_STRLEN(&answered);
+            if (n >= sizeof(buf)) {
+              n = sizeof(buf) - 1;
+            }
+            memcpy(buf, answered.u.string, n);
+            buf[n] = '\0';
+            free_svalue(&answered, "function hook refuse");
+            error("%s", buf);
+          }
+          free_svalue(&answered, "function hook refuse");
+          error("Function call refused by hook.\n");
+        }
+      }
+      /* The BEFORE handlers ran arbitrary LPC. They may have destructed the
+       * target (the call is then a miss), or recompiled it, which frees the
+       * program `entry` and `funp` point into: redo the lookup and the call
+       * against the new program, without the hooks, which have had their say.
+       * Checked again after AROUND, whose handler can do the same. */
+      auto redo = [&]() {
+        call_origin = local_call_origin;
+        return apply_low_impl(fun, named_target, num_arg, false);
+      };
+      switch (hook_call_target_state(ob, prog_generation, num_arg)) {
+        case HookTargetState::Destructed:
+          return 0;
+        case HookTargetState::Recompiled:
+          return redo();
+        case HookTargetState::Unchanged:
+          break;
+      }
+      /* Pass the callee's offsets; do not load them yet. push_control_stack()
+       * below saves the LIVE offsets as the caller's to restore on return,
+       * so setting them here made the caller resume at the callee's offsets
+       * (#1475). */
+      if ((g_hook_mask & HOOK_MASK_LPC_FUNC_AROUND) &&
+          hook_dispatch_function_around(named_target, fun, origin, num_arg, entry.progp,
+                                        funp->address, funp, entry.function_index_offset,
+                                        entry.variable_index_offset)) {
+        return 1;
+      }
+      switch (hook_call_target_state(ob, prog_generation, num_arg)) {
+        case HookTargetState::Destructed:
+          return 0;
+        case HookTargetState::Recompiled:
+          return redo();
+        case HookTargetState::Unchanged:
+          break;
+      }
+    }
+
     /* Setup new call frame */
     push_control_stack(FRAME_FUNCTION | FRAME_OB_CHANGE);
     current_prog = entry.progp;
@@ -358,6 +481,9 @@ retry_for_shadow:
 #ifdef DEBUG
     save_csp = csp;
 #endif
+    if (g_hook_mask & HOOK_MASK_LPC_FUNC_AFTER) {
+      hooks_mark_frame_for_after(named_target);
+    }
     if (funflags & FUNC_ASYNC) {
       csp->framekind |= FRAME_ASYNC;
       run_async_function(current_prog->program + funp->address, funp);

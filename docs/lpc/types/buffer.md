@@ -46,7 +46,7 @@ Strings and arrays of ints **promote** to buffers wherever a buffer is
 expected in an assignment context — a string contributes its raw UTF-8
 bytes, and an array contributes one byte per element (every item must be
 an int 0..255 or the conversion errors, leaving the target unchanged).
-The explicit form is the [to_buffer](../../efun/buffers/to_buffer) efun:
+The explicit form is the [to_buffer](/efun/buffers/to_buffer) efun:
 
 ```c
 buffer buf = "abc";           // declaration initializer

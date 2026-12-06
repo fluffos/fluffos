@@ -84,6 +84,9 @@ bool pp_is_predefined(std::string_view name);
 // (i.e. the scanner is not inside a false branch). Vacuously true with no
 // session (unit tests driving yylex() without one).
 bool lpc_lex_emitting();
+// End of an #include'd file: drop (and report) the conditional levels it
+// opened but never closed, so they cannot leak into the includer.
+void lpc_lex_close_file_conditionals();
 
 // The single entry point for lexer.l's one captured-'#'-line rule, covering
 // BOTH scan modes (in_skip_mode = YY_START == SC_COND_SKIP). Takes the
@@ -91,9 +94,10 @@ bool lpc_lex_emitting();
 // continuations and all; terminating newline NOT included -- the lexer.l
 // rule consumes and counts that itself, see its comment), folds and
 // parses it exactly once (name + rest + embedded continuation newlines,
-// which are counted into current_line/total_lines here), then either
-// dispatches it (emit mode, or a dead-branch-ending #elif/#else/#endif at
-// skip depth 0) or merely tracks conditional nesting (skip mode). The
+// which are counted into current_line/total_lines here), then dispatches
+// it -- every directive in emit mode; only the conditional ones in skip
+// mode, where a nested #if/#ifdef/#ifndef opens a real (non-emitting)
+// level and everything else is ignored unvalidated. The
 // return value tells the rule which start-condition transition to make;
 // all other directive effects (macro table, conditional stack, #include
 // push, #pragma/#line/#error/...) have already been applied on return.
@@ -133,12 +137,14 @@ bool lpc_lex_handle_include(std::string_view rest, void* yyscanner);
 // nested too deep" report; deeper references stay literal).
 ScratchString lpc_lex_expand_string(std::string_view text);
 
-// __LINE__/__FILE__/__DIR__ expand from the compiler's LIVE position
-// (current_line/current_file) -- one line counter, one file name is the
-// point of the merged single-scan design. Returns false when `name` isn't
-// one of them. Filenames are normalized to the mudlib-absolute "/path"
-// form (the old preprocessor normalized at construction; the compiler's
-// current_file lacks the leading '/').
+// __LINE__ expands from the live scan position (current_line).
+// __FILE__/__DIR__ expand from the object being compiled
+// (main_file_name()), even inside an #include'd header -- the historical
+// MudOS/FluffOS meaning mudlibs rely on (a shared header's __DIR__ is
+// relative to the including object, not the header). Returns false when
+// `name` isn't one of them. Filenames are normalized to the mudlib-
+// absolute "/path" form (the old preprocessor normalized at construction;
+// the compiler's current_file lacks the leading '/').
 bool lpc_lex_builtin_macro(std::string_view name, ScratchString* out);
 
 #endif  // LEXER_RULES_PP_H

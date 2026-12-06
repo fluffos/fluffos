@@ -87,6 +87,7 @@ they always match the options it actually recognizes.
 | `gametick msec` | int | 1000 | Granularity of in-game time in milliseconds (the shortest visible time interval). |
 | `heartbeat interval msec` | int | 1000 | Heartbeat interval in milliseconds. |
 | `async drain eval budget` | int | 0 | How long one turn of the promise microtask drain may hold the event loop, in the same microseconds `maximum evaluation cost` is measured in (FluffOS meters eval cost with a wall-clock timer, so the two units are the same thing). When the turn has spent this much, the remaining deliveries are deferred past the next I/O poll -- the loop reads sockets, schedules commands and fires timers, then the drain resumes. Deferral is not an error and nothing is dropped, and a delivery already in flight is never interrupted: the budget governs how many deliveries a turn STARTS, and each one is armed with a whole `maximum evaluation cost` of its own so it runs to its natural end no matter what the turn spent before it. A turn also ends immediately when the delivery that just ran consumed its entire budget -- that handler has already held the loop longer than any turn budget. This replaced a count of deliveries, which could not bound anything: each delivery is armed with a fresh `maximum evaluation cost`, so a batch of N had a worst case of N times that -- measured at 17-21 SECOND freezes with the old default of 512. A budget bounds the turn at itself plus at most one delivery's eval cost, which is the same worst case any ordinary command or call_out already has. 0 (the default) uses a built-in budget of one millisecond. |
+| `reclaim slice budget` | int | 0 | How long one turn of the automatic reclaim pass may hold the event loop, in microseconds. Every 30-60 seconds the driver walks the variables of every loaded object to drop references to destructed objects, and by default it does that in one go, which freezes the game for as long as the walk takes -- on a large mudlib, most of a second. With a budget set, the pass walks objects until the budget is spent and resumes after the next I/O poll, so the loop reads sockets, runs commands and fires timers between turns and the pass no longer shows as a freeze. The total work is the same. One object's variables are always walked whole, so a turn can overrun the budget by the cost of its last object. An object created during a pass, or a reference to an object destructed after its holder was walked, waits for the next pass. The reclaim_objects() efun always walks everything at once. 0 (the default) keeps the single walk. |
 | `max pending promise deliveries` | int | 100000 | Ceiling on promise reactions waiting to be delivered. Attaching another one past this point is an LPC error, which is what stops a self-feeding chain -- a handler that attaches more reactions than the drain retires -- from growing the queue until the driver runs out of memory and aborts. This is the promise-side analogue of `call_out(0) nest level`, which refuses the same runaway shape for same-tick call_outs. It also bounds promises handed out by `async_yield()` and still waiting for the event loop's next pass, which is the same shape: a pending yield stays allocated after the caller drops it, because the driver still holds it. The limit bounds QUEUED deliveries and pending yields, not parked async frames; those have their own ceiling in `max suspended async functions`. 0 disables the check, which lets a runaway chain abort the driver. |
 
 ### Limits
@@ -197,6 +198,21 @@ they always match the options it actually recognizes.
 | `writable os environment variables` | string | — | Colon-separated allow-list of environment variable names that set_os_env() may modify "
      "(package_contrib); these are implicitly readable. Empty (the default) denies all writes. |
 
+### Hooks
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `hooks enabled` | int | 1 | Master switch for the hook_* efuns. 0 makes hook_attach() always fail — the "
+     "break-glass for a mud locked up by its own hooks. |
+| `hook eval cost` | int | 0 | Microseconds of handler time per evaluation that are not charged to the interrupted code. "
+     "Also the point at which a single runaway handler is aborted. 0 (the default) "
+     "uses the value of maximum evaluation cost. |
+| `hook max errors` | int | 10 | Errors (overruns included) before an attachment is detached. Never applied to "
+     "HOOK_FAIL_CLOSED attachments. |
+| `hook max attachments` | int | 10000 | Ceiling on live hook attachments. |
+| `hook max rows` | int | 10000 | Rows per count/time table; overflow is counted in dropped. |
+| `hook max deferred` | int | 1024 | Reserved for HOOK_DEFERRED (not yet implemented). Queued events per attachment. |
+
 ### Debugger
 
 | Setting | Type | Default | Description |
@@ -263,9 +279,9 @@ These are accepted for backwards compatibility but silently ignored:
 
 ## See Also
 
-- [driver](../cli/driver) - Driver command-line options
-- [get_config](../efun/internals/get_config) - Query a config value at runtime
-- [set_config](../efun/internals/set_config) - Modify a config value at runtime
+- [driver](/cli/driver) - Driver command-line options
+- [get_config](/efun/internals/get_config) - Query a config value at runtime
+- [set_config](/efun/internals/set_config) - Modify a config value at runtime
 
 ## Reference Files
 

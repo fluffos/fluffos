@@ -20,6 +20,7 @@
 #endif
 
 #include "backend.h"
+#include "vm/internal/hooks.h"
 
 static struct evdns_base* g_dns_base = nullptr;
 
@@ -34,10 +35,14 @@ void init_dns_event_base(struct event_base* base) {
 }
 
 using addr_name_query_t = struct addr_name_query_s {
-  sockaddr_storage addr;
-  ev_socklen_t addrlen;
-  struct evdns_request* req;
+  sockaddr_storage addr{};
+  ev_socklen_t addrlen = 0;
+  struct evdns_request* req = nullptr;
+  object_t* ob = nullptr;         /* ref held until callback; may be destructed */
+  const char* addr_str = nullptr; /* shared string of numeric address */
 };
+
+static std::set<addr_name_query_t*> pending_reverse_queries;
 
 // Reverse DNS lookup.
 void on_addr_name_result(int err, char type, int count, int /*ttl*/, void* addresses, void* arg) {
@@ -51,6 +56,18 @@ void on_addr_name_result(int err, char type, int count, int /*ttl*/, void* addre
     auto* result = *(reinterpret_cast<char**>(addresses));
     debug(dns, "DNS reverse lookup result: %d: %s\n", type, result);
     dns_add_ip_entry(reinterpret_cast<sockaddr*>(&query->addr), query->addrlen, result);
+    if (g_hook_mask & HOOK_MASK_NET_RESOLVE) {
+      object_t* user =
+          (query->ob && !(query->ob->flags & O_DESTRUCTED)) ? query->ob : nullptr;
+      hook_dispatch_net_resolve(query->addr_str, result, user);
+    }
+  }
+  pending_reverse_queries.erase(query);
+  if (query->ob) {
+    free_object(&query->ob, "on_addr_name_result");
+  }
+  if (query->addr_str) {
+    free_string(query->addr_str);
   }
   delete query;
 }
@@ -67,12 +84,18 @@ void query_name_by_addr(object_t* ob) {
 
   const char* addr = query_ip_number(ob);
   debug(dns, "query_name_by_addr: starting lookup for %s.\n", addr);
+  /* Keep a shared copy for the net:resolve hook; query_ip_number's return
+   * is already shared and would be freed below — intern again for the query. */
+  query->addr_str = make_shared_string(addr ? addr : "");
   free_string(addr);
 
   // By the time resolve finish, ob may be already gone, we have to
-  // copy the address.
+  // copy the address — and hold a ref so the hook can name the user.
   memcpy(&query->addr, &ob->interactive->addr, ob->interactive->addrlen);
   query->addrlen = ob->interactive->addrlen;
+  query->ob = ob;
+  add_ref(ob, "query_name_by_addr");
+  pending_reverse_queries.insert(query);
 
   // Check for mapped v4 address, if we are querying for v6 address.
   if (query->addr.ss_family == AF_INET6) {
@@ -88,6 +111,13 @@ void query_name_by_addr(object_t* ob) {
   } else {
     in_addr* addr4 = &(reinterpret_cast<sockaddr_in*>(&query->addr))->sin_addr;
     query->req = evdns_base_resolve_reverse(g_dns_base, addr4, 0, on_addr_name_result, query);
+  }
+  if (!query->req) {
+    debug(dns, "query_name_by_addr: failed to start reverse lookup.\n");
+    pending_reverse_queries.erase(query);
+    free_object(&query->ob, "query_name_by_addr: no req");
+    free_string(query->addr_str);
+    delete query;
   }
 }
 
@@ -128,16 +158,26 @@ void mark_dns_requests() {
       query->command_giver->extra_ref++;
     }
   }
+  for (auto* query : pending_reverse_queries) {
+    if (query->addr_str) {
+      EXTRA_REF(BLOCK(query->addr_str))++;
+    }
+    if (query->ob) {
+      query->ob->extra_ref++;
+    }
+  }
 }
 #endif
 
 // query finished, call the LPC callback.
 void on_query_addr_by_name_finish(AddrNumberQuery* query) {
+  // The callback's arguments: (name, address, key).
+  vm::Call call;
   if (query->err) {
     debug(dns, "DNS lookup fail: %" LPC_INT_FMTSTR_P ",request: %s, err: %s.\n", query->key,
           query->name, evutil_gai_strerror(query->err));
-    push_undefined();
-    push_undefined();
+    call.push(vm::Value::undefined());
+    call.push(vm::Value::undefined());
   } else {
     auto* result = query->res;
 #ifndef IPV6
@@ -150,21 +190,21 @@ void on_query_addr_by_name_finish(AddrNumberQuery* query) {
 #endif
     if (result == nullptr) {
       debug(dns, "%" LPC_INT_FMTSTR_P ": DNS lookup success but no suitable result.\n", query->key);
-      push_undefined();
-      push_undefined();
+      call.push(vm::Value::undefined());
+      call.push(vm::Value::undefined());
     } else {
       // push the name
-      copy_and_push_string(query->name);
+      call.push(vm::Value::str_copy(query->name));
 
       // push IP address
       char host[NI_MAXHOST];
       int const ret = getnameinfo(result->ai_addr, result->ai_addrlen, host, sizeof(host), nullptr,
                                   0, NI_NUMERICHOST);
       if (!ret) {
-        copy_and_push_string(host);
+        call.push(vm::Value::str_copy(host));
       } else {
         debug(dns, "on_query_addr_by_name_finish: getnameinfo: %s \n", evutil_gai_strerror(ret));
-        push_undefined();
+        call.push(vm::Value::undefined());
       }
       debug(dns, "DNS lookup success: id %" LPC_INT_FMTSTR_P ": %s -> %s \n", query->key,
             query->name, host);
@@ -172,7 +212,7 @@ void on_query_addr_by_name_finish(AddrNumberQuery* query) {
   }
 
   // push the key
-  push_number(query->key);
+  call.push(query->key);
   set_eval(max_eval_cost);
   /* Restore the user context captured at registration (issue #1104). */
   object_t* new_command_giver = nullptr;
@@ -181,9 +221,9 @@ void on_query_addr_by_name_finish(AddrNumberQuery* query) {
   }
   save_command_giver(new_command_giver);
   if (query->call_back.type == T_STRING) {
-    safe_apply(query->call_back.u.string, query->ob_to_call, 3, ORIGIN_INTERNAL);
+    call.safe_apply(query->call_back.u.string, query->ob_to_call, ORIGIN_INTERNAL);
   } else {
-    safe_call_function_pointer(query->call_back.u.fp, 3);
+    call.safe_call(query->call_back.u.fp);
   }
   restore_command_giver();
 

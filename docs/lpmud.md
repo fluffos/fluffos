@@ -18,8 +18,9 @@ keywords:
 **MudOS** successor: an **LPC** compiler and virtual machine plus Telnet,
 WebSocket, and TLS. Existing MudOS mudlibs still run.
 
-This page is the short glossary. To boot a game: [pick a mudlib](start).
-Language reference: [LPC](lpc/). Assistants: [/llm](llm).
+This page is the short glossary. Play 285+ classic LPMud games in your browser:
+[mudlibs.fluffos.info](https://mudlibs.fluffos.info/). To boot locally:
+[pick a mudlib](/start). Language reference: [LPC](/lpc/). Assistants: [/llm](/llm).
 
 ## What is LPMUD?
 
@@ -66,8 +67,8 @@ It looks like C: `if`, `for`, functions, braces. It is not C.
   (callbacks such as `create()` and `heart_beat()`)
 
 FluffOS’s LPC dialect is the one this site specifies:
-[language reference](lpc/), [efuns](/efun/), [applies](/apply/).
-Editor setup: [dev environment](lpc/dev-environment).
+[language reference](/lpc/), [efuns](/efun/), [applies](/apply/).
+Editor setup: [dev environment](/lpc/dev-environment).
 
 LPC is not Pike, not LDMud’s dialect, and not a general-purpose C compiler.
 If you want the language that MudOS / FluffOS mudlibs use, you want this LPC.
@@ -90,12 +91,13 @@ world. Pick a real mudlib first.
 
 ## Start here
 
-- **Play / run a game:** [From zero to a running mud](start) — Dead Souls,
+- **Play in your browser (no install):** [mudlibs.fluffos.info](https://mudlibs.fluffos.info/) — 285+ classic English and Chinese mudlibs (Dead Souls, Discworld, Lima, LPmud 2.4.5, 侠客行, 风云, 泥潭, …) running on FluffOS WebAssembly
+- **Run locally:** [From zero to a running mud](/start) — Dead Souls,
   Lima, 泥潭, 侠客行, or a slug from [fluffos/mudlibs](https://github.com/fluffos/mudlibs)
-- **Language:** [LPC](lpc/) · [efuns](/efun/) · [applies](/apply/)
-- **MudOS upgrade:** [Build from Source](build) on `master`, then point a
+- **Language:** [LPC](/lpc/) · [efuns](/efun/) · [applies](/apply/)
+- **MudOS upgrade:** [Build from Source](/build) on `master`, then point a
   config at your existing mudlib. Do not stay on v2017.
-- **Org map:** [ecosystem](ecosystem)
+- **Org map:** [ecosystem](/ecosystem)
 
 ## FAQ
 

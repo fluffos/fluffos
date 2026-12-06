@@ -50,6 +50,7 @@ struct Request {
   int flags;
   int ret;
   int handle;
+  uint32_t db_generation = 0; /* db_t::generation of `handle` at submit */
   std::string data;
   function_to_call_t* fun; /* callback form; null in the promise form */
   /* Promise form (issue #1319): settled at delivery instead of calling a
@@ -269,7 +270,12 @@ void* dbexecthread(struct Request* req) {
   // see add_db_exec
   db_t* db = find_db_conn(req->handle);
   int ret = -1;
-  if (db && db->type->execute) {
+  if (!db || db->generation != req->db_generation) {
+    /* Closed while queued -- and the handle may already name a NEW
+     * connection (db_close() then db_connect() reuses the slot), which the
+     * query must not run on. */
+    req->path = std::string("Database handle was closed before the query ran");
+  } else if (db->type->execute) {
     if (db->type->cleanup) {
       db->type->cleanup(&(db->c));
     }
@@ -322,7 +328,15 @@ void* getdirthread(struct Request* req) {
     // pointer, ~8 bytes) undersized it and memcpy of the ~280-byte dirent
     // overflowed the heap once a directory held enough entries.
     req->data.resize(static_cast<size_t>(i + 1) * sizeof(struct dirent));
-    memcpy(&((dirent*)(req->data.data()))[i], de, sizeof(*de));
+    // Copy the name only. readdir() packs its records as tightly as their
+    // names allow, so a record near the end of opendir()'s buffer is shorter
+    // than sizeof(struct dirent): copying a whole struct read past the end
+    // of that buffer (an ASan heap over-read on any large directory).
+    // handle_getdir() reads nothing but d_name.
+    dirent* slot = &((dirent*)(req->data.data()))[i];
+    memset(slot, 0, sizeof(*slot));
+    size_t const len = strnlen(de->d_name, sizeof(slot->d_name) - 1);
+    memcpy(slot->d_name, de->d_name, len);
     i++;
   }
 
@@ -417,43 +431,48 @@ int add_write(const char* fname, const char* buf, int size, char flags, function
 }
 
 #ifdef F_ASYNC_DB_EXEC
-int add_db_exec(int handle, const char* sql, function_to_call_t* fun, array_t* bound_args) {
+int add_db_exec(int handle, uint32_t db_generation, const char* sql, function_to_call_t* fun,
+                array_t* bound_args, promise_t* prom) {
   auto* req = new Request();
   req->fun = fun;
+  req->prom = prom;
   req->bound_args = bound_args;
   req->type = ADBEXEC;
   capture_command_giver(req);
   req->handle = handle;
+  req->db_generation = db_generation;
   req->data = sql;
   return aio_db_exec(req);
 }
 #endif
 
-/* Deliver a finished request's result, already pushed on the stack: the
-   callback form calls req->fun with it, the promise form settles req->prom
-   (both forms consume the pushed value). */
-static void deliver_result(struct Request* req, int rejected) {
+/* Deliver a finished request's result, the one value pushed on `result`:
+   the callback form calls req->fun with it, the promise form settles
+   req->prom with it. The value stays on the stack while the promise
+   settles, so an error() in a cancel handler cannot leak it. */
+static void deliver_result(vm::Call& result, struct Request* req, int rejected) {
   if (req->prom) {
-    promise_settle(req->prom, sp, rejected);
-    pop_stack();
+    promise_claim_settle(req->prom, result.arg(0).sv(), rejected);
+    result.discard();
     return;
   }
   set_eval(max_eval_cost);
-  safe_call_efun_callback(req->fun, 1);
+  result.safe_call(req->fun);
 }
 
 void handle_read(struct Request* req) {
   int const val = req->ret;
+  vm::Call result;
   if (val < 0) {
-    push_number(val);
-    deliver_result(req, /*rejected=*/1);
+    result.push(val);
+    deliver_result(result, req, /*rejected=*/1);
     return;
   }
   char* file = new_string(val, "read_file_async: str");
   memcpy(file, (char*)(req->data.data()), val);
   file[val] = 0;
-  push_malloced_string(file);
-  deliver_result(req, 0);
+  result.push(vm::Value::str_malloced(file));
+  deliver_result(result, req, 0);
 }
 
 #ifdef F_ASYNC_GETDIR
@@ -483,31 +502,36 @@ void handle_getdir(struct Request* req) {
           });
   }
 
-  push_refed_array(ret);
-  deliver_result(req, 0);
+  vm::Call result;
+  result.push(vm::Value::refed(ret));
+  deliver_result(result, req, 0);
 }
 #endif
 
 void handle_write(struct Request* req) {
   int const val = req->ret;
+  vm::Call result;
   if (val < 0) {
-    push_number(val);
-    deliver_result(req, /*rejected=*/1);
+    result.push(val);
+    deliver_result(result, req, /*rejected=*/1);
     return;
   }
-  push_undefined();
-  deliver_result(req, 0);
+  result.push(vm::Value::undefined());
+  deliver_result(result, req, 0);
 }
 
 void handle_db_exec(struct Request* req) {
   int const val = req->ret;
+  vm::Call result;
   if (val == -1) {
-    copy_and_push_string(req->path.c_str());
+    result.push(vm::Value::str_copy(req->path.c_str()));
   } else {
-    push_number(val);
+    result.push(val);
   }
-  set_eval(max_eval_cost);
-  safe_call_efun_callback(req->fun, 1);
+  /* Promise form: -1 is a rejection (the error string), anything else is
+     the row count the callback would have been called with. The callback
+     form is unchanged -- it still receives either value as its argument. */
+  deliver_result(result, req, req->prom && val == -1);
 }
 
 void check_reqs() {
@@ -581,19 +605,42 @@ void check_reqs() {
 }
 
 void complete_all_asyncio() {
+  /* Wait for every request a worker still has, not only the queued ones: a
+   * worker moves a request from `reqs` to `current_works` as it starts on
+   * it, so an empty `reqs` used to let shutdown carry on (closing databases,
+   * freeing promises, destructing objects) under a request still running,
+   * whose completion was then never delivered. Both containers change under
+   * reqs_lock.
+   *
+   * Bounded, though: a request can block for good (an async_read() of a
+   * FIFO nobody writes, a database that stops answering), and shutdown must
+   * still finish. Past the deadline the stragglers are reported and left
+   * running, which is what happened to every in-flight request before. */
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (true) {
-    std::lock_guard<std::mutex> const lock(reqs_lock);
-
-    if (reqs.empty()) {
+    size_t queued;
+    size_t running;
+    {
+      std::lock_guard<std::mutex> const lock(reqs_lock);
+      queued = reqs.size();
+      running = current_works.size();
+    }
+    if (queued == 0 && running == 0) {
       break;
     }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      debug_message("async: shutting down with %zu queued and %zu running request(s) unfinished.\n",
+                    queued, running);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   check_reqs();
 }
 
 #ifdef F_ASYNC_READ
 
-void f_async_read() {
+vm::Value f_async_read(vm::EfunArgs& f, vm::StringArg file, std::optional<funptr_t*> callback) {
   function_to_call_t* fun = nullptr;
   promise_t* prom = nullptr;
 
@@ -602,29 +649,22 @@ void f_async_read() {
    * ref or a fresh promise in a raw local, that unwind would leak them
    * (AGENTS.md section 4). Nothing below this line applies, so the returned
    * string stays valid until add_read() copies it. The path is the FIRST
-   * argument -- sp itself is the optional callback when one was passed.
-   *
-   * st_num_arg is a bare global: ANY efun the master's valid_read calls
-   * overwrites it (the f_async_db_exec ordering comment below documents the
-   * crash). Latch it first and restore it after, so the form-detection
-   * branch and process_efun_callback() see this call's real arity. */
-  int const num_arg = st_num_arg;
-  const char* path =
-      check_valid_path((sp - (num_arg - 1))->u.string, current_object, "read_file", 0);
-  st_num_arg = num_arg;
-
-  if (num_arg >= 2) {
+   * argument -- the optional callback is the last when one was passed.
+   * The form is decided by the callback parameter (not a global), so the
+   * master apply cannot clobber form-detection or process_callback. */
+  vm::Value pathv = check_valid_path(file.c_str(), current_object, "read_file", 0);
+  if (!pathv.is(T_STRING)) {
+    error("permission denied\n");
+  }
+  const char* path = pathv->u.string;
+  if (callback) {
+    /* The callback parameter is typed funptr_t*: the efun thunk has already
+     * rejected a string (or anything else) there, so process_callback()
+     * always fills cb->f.fp, never the string-callback form. */
     std::unique_ptr<function_to_call_t> cb(new function_to_call_t);
-    process_efun_callback(1, cb.get(), F_ASYNC_READ);
-    // A `mixed` argument bypasses the spec's compile-time `function` check;
-    // process_efun_callback() then sets cb->ob (string-callback form) rather
-    // than cb->f.fp, and the ref++ below would type-confuse cb->f.str (a
-    // char*) as a funptr_t*.
-    if (cb->ob != nullptr) {
-      error("async_read: callback must be a function pointer, not a string.\n");
-    }
+    f.process_callback(1, cb.get());
     cb->f.fp->hdr.ref++;
-    pop_stack();
+    f.pop_back(1);
     fun = cb.release();
   } else {
     /* promise form: no callback, deliver by settling this (issue #1319) */
@@ -632,148 +672,166 @@ void f_async_read() {
   }
 
   add_read(path, fun, prom);
-  pop_stack();
   if (prom) {
     prom->ref++; /* the request's ref stays; this one is the return value */
-    push_refed_promise(prom);
-  } else {
-    push_number(0);
+    return vm::Value::refed(prom);
   }
+  return 0;
 }
 #endif
 
 #ifdef F_ASYNC_WRITE
-void f_async_write() {
+vm::Value f_async_write(vm::EfunArgs& f, vm::StringArg file, vm::StringArg buf, LPC_INT flags,
+                        std::optional<funptr_t*> callback) {
   function_to_call_t* fun = nullptr;
   promise_t* prom = nullptr;
 
-  /* before any ownership is taken, with st_num_arg latched across the
-   * master apply -- see f_async_read(); the path is the FIRST of 3 or 4
-   * arguments */
-  int const num_arg = st_num_arg;
-  const char* path =
-      check_valid_path((sp - (num_arg - 1))->u.string, current_object, "write_file", 1);
-  st_num_arg = num_arg;
-
-  if (num_arg >= 4) {
+  /* before any ownership is taken -- see f_async_read(); the path is the
+   * FIRST of 3 or 4 arguments */
+  vm::Value pathv = check_valid_path(file.c_str(), current_object, "write_file", 1);
+  if (!pathv.is(T_STRING)) {
+    error("permission denied\n");
+  }
+  const char* path = pathv->u.string;
+  if (callback) {
+    /* typed funptr_t*: see f_async_read() */
     std::unique_ptr<function_to_call_t> cb(new function_to_call_t);
-    process_efun_callback(3, cb.get(), F_ASYNC_WRITE);
-    if (cb->ob != nullptr) {
-      error("async_write: callback must be a function pointer, not a string.\n");
-    }
+    f.process_callback(3, cb.get());
     cb->f.fp->hdr.ref++;
-    pop_stack();
+    f.pop_back(1);
     fun = cb.release();
   } else {
     prom = promise_alloc();
   }
 
-  add_write(path, (sp - 1)->u.string, SVALUE_STRLEN((sp - 1)), sp->u.number, fun, prom);
-  pop_3_elems();
+  add_write(path, buf.c_str(), buf.size(), flags, fun, prom);
   if (prom) {
     prom->ref++;
-    push_refed_promise(prom);
-  } else {
-    push_number(0);
+    return vm::Value::refed(prom);
   }
+  return 0;
 }
 #endif
 
 #ifdef F_ASYNC_GETDIR
-void f_async_getdir() {
+vm::Value f_async_getdir(vm::EfunArgs& f, vm::StringArg dir, std::optional<funptr_t*> callback) {
   function_to_call_t* fun = nullptr;
   promise_t* prom = nullptr;
 
-  /* before any ownership is taken, with st_num_arg latched across the
-   * master apply -- see f_async_read(); the path is the FIRST argument */
-  int const num_arg = st_num_arg;
-  const char* path =
-      check_valid_path((sp - (num_arg - 1))->u.string, current_object, "get_dir", 0);
-  st_num_arg = num_arg;
-
-  if (num_arg >= 2) {
+  /* before any ownership is taken -- see f_async_read(); the path is the
+   * FIRST argument */
+  vm::Value pathv = check_valid_path(dir.c_str(), current_object, "get_dir", 0);
+  if (!pathv.is(T_STRING)) {
+    error("permission denied\n");
+  }
+  const char* path = pathv->u.string;
+  if (callback) {
+    /* typed funptr_t*: see f_async_read() */
     std::unique_ptr<function_to_call_t> cb(new function_to_call_t);
-    process_efun_callback(1, cb.get(), F_ASYNC_GETDIR);
-    if (cb->ob != nullptr) {
-      error("async_getdir: callback must be a function pointer, not a string.\n");
-    }
+    f.process_callback(1, cb.get());
     cb->f.fp->hdr.ref++;
-    pop_stack();
+    f.pop_back(1);
     fun = cb.release();
   } else {
     prom = promise_alloc();
   }
 
   add_getdir(path, fun, prom);
-  pop_stack();
   if (prom) {
     prom->ref++;
-    push_refed_promise(prom);
-  } else {
-    push_number(0);
+    return vm::Value::refed(prom);
   }
+  return 0;
 }
 #endif
 #ifdef F_ASYNC_DB_EXEC
-void f_async_db_exec() {
-  // process_efun_callback() locates the callback via the GLOBAL
-  // st_num_arg (arg = sp - st_num_arg + 1 + narg), so it MUST run before
-  // valid_database() below -- that apply runs master LPC which leaves
-  // st_num_arg clobbered. Reversing them made ftc->f.fp read the wrong
-  // stack slot and crash at the ref++ once a real db handle existed
-  // (found by async_db_exec.lpc on the SQLite CI build). unique_ptr owns
-  // the struct and a scope guard releases the funptr ref, so an error()
-  // unwind before hand-off leaks neither (AGENTS.md section 4).
-  std::unique_ptr<function_to_call_t> cb(new function_to_call_t);
-  process_efun_callback(2, cb.get(), F_ASYNC_DB_EXEC);
-
-  // async_db_exec's callback fires long after this stack frame is gone (a
-  // DB round trip on a worker thread, then a later game tick) -- unlike
-  // the synchronous consumers of function_to_call_t (pcre, array
-  // map/filter/sort), a string-named callback (cb->ob set) has no
-  // reference-counted lifetime of its own here. Reject that form cleanly
-  // instead of type-confusing cb->f.str (a char*) as a funptr_t*.
-  if (cb->ob != nullptr) {
-    error("async_db_exec: callback must be a function pointer, not a string.\n");
-  }
-
-  cb->f.fp->hdr.ref++;
-  funptr_t* cb_fp = cb->f.fp;
+// The funptr ref has to survive error() between the ref++ and hand-off.
+// A DEFER lambda is the wrong tool here: Cppcheck reads it as if it ran at
+// the macro, while the pointer is still null, and reports that the later
+// assignment is unused (Codacy on #1444). A destructor runs at scope exit,
+// which is the moment the flag and the pointer are actually set.
+struct AsyncCallbackRef {
+  funptr_t* fp = nullptr;
   bool handed_off = false;
-  DEFER {
-    if (!handed_off) free_funp(cb_fp);
-  };
-
-  // Bound args trailing the callback (the spec's `...`) are only safe to
-  // keep past this stack frame if their ownership is transferred off the
-  // VM stack -- mirroring call_out()'s cop->vs (call_out.cc): a bitwise
-  // copy, no ref bump (the copy IS the new owning reference).
-  array_t* bound_args = nullptr;
-  if (cb->narg > 0) {
-    bound_args = allocate_empty_array(cb->narg);
-    memcpy(bound_args->item, cb->args, sizeof(svalue_t) * cb->narg);
-    cb->args = bound_args->item;
+  ~AsyncCallbackRef() {
+    if (fp != nullptr && !handed_off) {
+      free_funp(fp);
+    }
   }
+  AsyncCallbackRef() = default;
+  AsyncCallbackRef(const AsyncCallbackRef&) = delete;
+  AsyncCallbackRef& operator=(const AsyncCallbackRef&) = delete;
+};
+
+vm::Value f_async_db_exec(vm::EfunArgs& f, LPC_INT handle, vm::StringArg sql,
+                          std::optional<vm::Arg> callback) {
+  // Two forms (issue #1319), same split as async_read():
+  //   async_db_exec(handle, sql, callback, ...)  -> classic, returns 0
+  //   async_db_exec(handle, sql)                 -> promise for the row count
+  //
+  // process_callback() locates the callback from the window's arity
+  // (arg = window base + narg). Parse the callback before
+  // valid_database() so ownership/ordering stays clear; the old
+  // global-arity bug is gone, but the promise vs callback form split still
+  // keys on the callback's presence before any apply.
+  std::unique_ptr<function_to_call_t> cb;
+  AsyncCallbackRef cb_ref;
+  array_t* bound_args = nullptr;
   bool bound_args_handed_off = false;
+  // Registered before any error() that can follow the array ref. The
+  // pointer stays null until that ref exists, and [&] sees the later
+  // assignment (AGENTS.md section 4).
   DEFER {
     if (bound_args && !bound_args_handed_off) free_array(bound_args);
   };
 
-  // The bound args' stack slots were bitwise-transferred into bound_args
-  // above (not ref-bumped), so skip past them without freeing -- same
-  // "args have been transfered; don't free them" idiom as int_call_out().
-  sp -= cb->narg;
-  pop_stack();  // remove the callback; now sp = sql, sp-1 = handle
+  if (callback) {
+    cb.reset(new function_to_call_t);
+    f.process_callback(2, cb.get());
+
+    // The callback fires long after this stack frame is gone (a DB round
+    // trip on a worker thread, then a later game tick) -- unlike the
+    // synchronous consumers of function_to_call_t (pcre, array
+    // map/filter/sort), a string-named callback (cb->ob set) has no
+    // reference-counted lifetime of its own here. Reject that form cleanly
+    // instead of type-confusing cb->f.str (a char*) as a funptr_t*.
+    if (cb->ob != nullptr) {
+      error("async_db_exec: callback must be a function pointer, not a string.\n");
+    }
+
+    cb->f.fp->hdr.ref++;
+    cb_ref.fp = cb->f.fp;
+
+    // Bound args trailing the callback (the spec's `...`) are only safe to
+    // keep past this stack frame if their ownership is transferred off the
+    // VM stack -- mirroring call_out()'s cop->vs (call_out.cc): a bitwise
+    // copy, no ref bump (the copy IS the new owning reference).
+    if (cb->narg > 0) {
+      bound_args = allocate_empty_array(cb->narg);
+      memcpy(bound_args->item, cb->args, sizeof(svalue_t) * cb->narg);
+      cb->args = bound_args->item;
+    }
+
+    // The bound args' stack slots were bitwise-transferred into bound_args
+    // above (not ref-bumped), so forget them before the pop so it does not
+    // free them -- same idiom as int_call_out().
+    for (int i = 3; i < f.argc(); i++) {
+      f.forget(i);
+    }
+    // remove the (forgotten) bound args and the callback; the window is
+    // handle, sql (`callback` pointed into a released slot from here on)
+    f.pop_back(f.argc() - 2);
+  }
 
   array_t* info;
   info = allocate_empty_array(1);
   info->item[0].type = T_STRING;
   info->item[0].subtype = STRING_MALLOC;
-  info->item[0].u.string = string_copy(sp->u.string, "f_db_exec");
+  info->item[0].u.string = string_copy(sql.c_str(), "f_db_exec");
   valid_database("exec", info);
 
   db_t* db;
-  db = find_db_conn((sp - 1)->u.number);
+  db = find_db_conn(handle);
   if (!db) {
     error("Attempt to exec on an invalid database handle\n");
   }
@@ -782,10 +840,23 @@ void f_async_db_exec() {
     db_mut = (pthread_mutex_t*)DMALLOC(sizeof(pthread_mutex_t), TAG_PERMANENT, "async_db_exec");
     pthread_mutex_init(db_mut, nullptr);
   }
-  handed_off = true;
+
+  // Allocated only after the calls that error(), so a bad handle or a
+  // denied valid_database() cannot leak it. The request holds this ref;
+  // the returned svalue gets its own below.
+  promise_t* prom = nullptr;
+  if (!cb) {
+    prom = promise_alloc();
+  }
+
+  cb_ref.handed_off = true;
   bound_args_handed_off = true;
-  add_db_exec((sp - 1)->u.number, sp->u.string, cb.release(), bound_args);
-  pop_2_elems();
+  add_db_exec(handle, db->generation, sql.c_str(), cb ? cb.release() : nullptr, bound_args, prom);
+  if (prom) {
+    prom->ref++;
+    return vm::Value::refed(prom);
+  }
+  return 0;
 }
 #endif
 
