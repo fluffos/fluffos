@@ -893,11 +893,16 @@ vm::Value check_all_blocks(int flag) {
                 EXTRA_REF(BLOCK(prog->function_table[i].funcname))++;
               }
             }
-            if (short** names = lpc_debugger_local_names(prog)) {
-              DO_MARK(names, TAG_LOCAL_NAMES);
+            if (lpc_local_names_t** table = lpc_debugger_local_names(prog)) {
+              DO_MARK(table, TAG_LOCAL_NAMES);
               for (i = 0; i < prog->num_functions_defined; i++) {
-                if (names[i]) {
-                  DO_MARK(names[i], TAG_LOCAL_NAMES);
+                if (lpc_local_names_t* names = table[i]) {
+                  DO_MARK(names, TAG_LOCAL_NAMES);
+                  for (int k = 0; k < names->count; k++) {
+                    if (names->names[k]) {
+                      EXTRA_REF(BLOCK(names->names[k]))++;
+                    }
+                  }
                 }
               }
             }

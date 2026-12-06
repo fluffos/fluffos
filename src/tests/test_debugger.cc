@@ -402,19 +402,19 @@ function_t* find_function(program_t* prog, const char* name) {
   return nullptr;
 }
 
-// The debugger's local-name table for `fn` (program_t::local_names, indexed
-// like function_table), or nullptr when none was captured.
-const short* names_of(program_t* prog, function_t* fn) {
-  short** table = lpc_debugger_local_names(prog);
+// The debugger's local-name table for `fn` (lpc_debugger_local_names(),
+// indexed like function_table), or nullptr when none was captured.
+const lpc_local_names_t* names_of(program_t* prog, function_t* fn) {
+  lpc_local_names_t** table = lpc_debugger_local_names(prog);
   return table ? table[fn - prog->function_table] : nullptr;
 }
 
 std::string local_name_str(program_t* prog, function_t* fn, int slot) {
-  short idx = names_of(prog, fn)[slot];
-  if (idx < 0 || idx >= prog->num_strings) {
+  const lpc_local_names_t* names = names_of(prog, fn);
+  if (!names || slot < 0 || slot >= names->count || !names->names[slot]) {
     return "";
   }
-  return prog->strings[idx];
+  return names->names[slot];
 }
 }  // namespace
 
@@ -471,6 +471,38 @@ TEST_F(DebuggerTest, LocalNamesNotCapturedWhenDebuggerPortIsZero) {
     EXPECT_EQ(names_of(prog, &prog->function_table[i]), nullptr);
   }
   deallocate_program(prog);
+}
+
+// Capturing names must not change the compiled program: the names live in the
+// debugger's own table, not this program's string table, so enabling the
+// debugger cannot shift string indexes, widen operands, or push a program
+// over the string-count limit (they used to be interned into prog->strings).
+TEST_F(DebuggerTest, LocalNamesLeaveTheCompiledProgramUnchanged) {
+  const char* src =
+      "string greet(string who, int times) { string out = \"\"; int i;\n"
+      "  for (i = 0; i < times; i++) out += \"hi \" + who; return out; }\n";
+  auto saved_port = CONFIG_INT(__RC_DEBUGGER_PORT__);
+  CONFIG_INT(__RC_DEBUGGER_PORT__) = 0;
+  program_t* off = compile_file(src, "dbgtest_names_identity");
+  CONFIG_INT(__RC_DEBUGGER_PORT__) = 47111;
+  program_t* on = compile_file(src, "dbgtest_names_identity");
+  CONFIG_INT(__RC_DEBUGGER_PORT__) = saved_port;
+
+  ASSERT_NE(off, nullptr);
+  ASSERT_NE(on, nullptr);
+  function_t* fn = find_function(on, "greet");
+  ASSERT_NE(fn, nullptr);
+  ASSERT_NE(names_of(on, fn), nullptr);  // names were captured...
+  EXPECT_EQ(local_name_str(on, fn, 2), "out");
+  // ...without touching the program itself.
+  ASSERT_EQ(off->num_strings, on->num_strings);
+  for (int i = 0; i < off->num_strings; i++) {
+    EXPECT_STREQ(off->strings[i], on->strings[i]) << "string " << i;
+  }
+  ASSERT_EQ(off->program_size, on->program_size);
+  EXPECT_EQ(memcmp(off->program, on->program, off->program_size), 0);
+  deallocate_program(off);
+  deallocate_program(on);
 }
 
 // Scoping caveat pinned by DESIGN.md §9's "Scoping honesty" note: a local

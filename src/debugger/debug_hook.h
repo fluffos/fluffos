@@ -61,15 +61,28 @@ void lpc_debugger_break();
 // already-running mud later.
 int lpc_debugger_wants_local_names();
 
-// The local-name tables themselves are owned by the debugger, keyed by
-// program, rather than stored in program_t or function_t: the interpreter's
-// hot structures stay exactly as they are without a debugger (DESIGN.md
-// section 18.2 -- even an unused field there measurably slowed the VM).
-// epilog() hands over a captured table (one entry per function_table slot,
-// each a strings[] index array or nullptr; blocks tagged TAG_LOCAL_NAMES);
-// it is freed when the program is (lpc_debugger_on_program_freed()).
-void lpc_debugger_adopt_local_names(program_t* prog, short** table);
+// One function's captured names: names[slot] for slot in [0, count) names
+// that frame slot (arguments first, then locals) as a SHARED string holding
+// its own reference, or is nullptr when that slot's name wasn't captured. The
+// names live here, not in the program's string table, so a program compiles
+// to exactly the same bytecode and string table whether or not a debugger is
+// configured. One DMALLOC block, tagged TAG_LOCAL_NAMES.
+struct lpc_local_names_t {
+  int count;
+  const char* names[];
+};
+// Releases the names' references and the block (nullptr is a no-op).
+void lpc_local_names_free(lpc_local_names_t* names);
+
+// The tables are owned by the debugger, keyed by program, rather than stored
+// in program_t or function_t: the interpreter's hot structures stay exactly as
+// they are without a debugger (DESIGN.md section 18.2 -- even an unused field
+// there measurably slowed the VM). epilog() hands over a captured table (one
+// entry per function_table slot, nullptr where nothing was captured; the
+// array itself is also TAG_LOCAL_NAMES); it is freed with the program
+// (lpc_debugger_on_program_freed()).
+void lpc_debugger_adopt_local_names(program_t* prog, lpc_local_names_t** table);
 // The table for `prog`, or nullptr when none was captured.
-short** lpc_debugger_local_names(const program_t* prog);
+lpc_local_names_t** lpc_debugger_local_names(const program_t* prog);
 
 #endif  // DEBUGGER_DEBUG_HOOK_H

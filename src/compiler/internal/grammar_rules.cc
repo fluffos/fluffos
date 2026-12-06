@@ -279,40 +279,37 @@ void rule_func(parse_node_t** function, LPC_INT type, LPC_INT optional_star, con
                               *func_types, PACKED_TYPE_BASIC(type) | optional_star);
     if (fun != -1) {
       // Snapshot local/argument names for the debugger's variable inspector
-      // (DESIGN.md §9) before free_all_local_names() discards them below.
-      // Captured here (top of the block, before the default-argument-closure
-      // loop) rather than right before free_all_local_names() so an early
-      // `return` from that loop on a compile error can't skip it.
+      // (DESIGN.md section 9) before free_all_local_names() discards them
+      // below. Captured at the top of this block, before the
+      // default-argument-closure loop, so an early `return` from that loop on
+      // a compile error can't skip it.
       //
-      // Interned via store_prog_string(), same as class member names in
-      // rule_define_class_members() above -- the strings ride on
-      // prog->strings[]'s own generic per-program free loop, so no per-entry
-      // free is needed, only a single FREE() of the backing short[] (see
-      // deallocate_program()).
+      // The names are SHARED strings held by the debugger's own table, never
+      // interned into this program's string table: the program compiles to
+      // the same bytecode and strings whether or not a debugger is configured.
       //
-      // Indexed by runtime_index, NOT array position: a local declared
-      // inside a for()/switch() block that already closed uses
-      // pop_n_locals(), which drops it from locals_ptr[] (so it can't be
-      // captured here) without giving its slot back to max_num_locals -- the
-      // slot number stays permanently reserved for this function. Those
-      // slots are left as -1 (falls back to argN/localN in the debugger).
+      // Indexed by runtime_index, NOT array position: a local declared inside
+      // a for()/switch() block that already closed was dropped from
+      // locals_ptr[] by pop_n_locals() (so it can't be captured here) without
+      // giving its slot back to max_num_locals -- the slot stays reserved for
+      // this function. Those slots stay nullptr (argN/localN in the debugger).
       if (max_num_locals > 0 && !FUNCTION_PROG(fun) && lpc_debugger_wants_local_names()) {
-        int total = max_num_locals;
-        auto* names = reinterpret_cast<short*>(
-            DMALLOC(total * sizeof(short), TAG_LOCAL_NAMES, "rule_func: local_names"));
+        int const total = max_num_locals;
+        auto* names = reinterpret_cast<lpc_local_names_t*>(
+            DMALLOC(sizeof(lpc_local_names_t) + total * sizeof(const char*), TAG_LOCAL_NAMES,
+                    "rule_func: local_names"));
+        names->count = total;
         for (int li = 0; li < total; li++) {
-          names[li] = -1;
+          names->names[li] = nullptr;
         }
         for (int li = 0; li < current_number_of_locals; li++) {
-          int slot = locals_ptr[li].runtime_index;
-          if (slot >= 0 && slot < total) {
-            names[slot] = store_prog_string(locals_ptr[li].ihe->name);
+          int const slot = locals_ptr[li].runtime_index;
+          if (slot >= 0 && slot < total && !names->names[slot]) {
+            names->names[slot] = make_shared_string(locals_ptr[li].ihe->name);
           }
         }
-        short*& slot_names = FUNC_LOCAL_NAMES(FUNCTION_TEMP(fun)->u.index);
-        if (slot_names) {
-          FREE(slot_names);  // a redefinition replaces an earlier capture
-        }
+        lpc_local_names_t*& slot_names = FUNC_LOCAL_NAMES(FUNCTION_TEMP(fun)->u.index);
+        lpc_local_names_free(slot_names);  // a redefinition replaces an earlier capture
         slot_names = names;
       }
 

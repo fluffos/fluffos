@@ -246,7 +246,8 @@ typedef struct compiler_temp_t {
 /* function_t from A_FUNCTIONS index */
 #define FUNC(n) ((function_t*)mem_block[A_FUNCTIONS].block + (n))
 /* debugger local-name table for an A_FUNCTIONS index (nullptr: none) */
-#define FUNC_LOCAL_NAMES(n) (reinterpret_cast<short**>(mem_block[A_LOCAL_NAMES].block)[n])
+#define FUNC_LOCAL_NAMES(n) \
+  (reinterpret_cast<struct lpc_local_names_t**>(mem_block[A_LOCAL_NAMES].block)[n])
 /* program for inherited entry from full function index */
 #define FUNCTION_PROG(n) (FUNCTION_TEMP(n)->prog)
 #define FUNCTION_ALIAS(n) (FUNCTION_TEMP(n)->alias_for)

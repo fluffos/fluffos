@@ -1876,7 +1876,7 @@ int define_new_function(const char* name, int num_arg, int num_local, int flags,
     funp = reinterpret_cast<function_t*>(allocate_in_mem_block(A_FUNCTIONS, sizeof(function_t)));
     memset(funp->default_args_findex, 0, sizeof(funp->default_args_findex));
     funp->funcname = make_shared_string(name);
-    short* no_local_names = nullptr;  // A_LOCAL_NAMES stays parallel to A_FUNCTIONS
+    lpc_local_names_t* no_local_names = nullptr;  // A_LOCAL_NAMES stays parallel to A_FUNCTIONS
     add_to_mem_block(A_LOCAL_NAMES, reinterpret_cast<char*>(&no_local_names),
                      sizeof no_local_names);
     argument_start_index = INDEX_START_NONE;
@@ -3602,15 +3602,15 @@ static program_t* epilog(void) {
   // table moves to the debugger's per-program store (and its area slot is
   // cleared, so the superseded-entry loop below frees only the leftovers).
   {
-    short** table = nullptr;
+    lpc_local_names_t** table = nullptr;
     for (i = 0; i < num_func; i++) {
-      short*& names = FUNC_LOCAL_NAMES(func_index_map[i]);
+      lpc_local_names_t*& names = FUNC_LOCAL_NAMES(func_index_map[i]);
       if (!names) {
         continue;
       }
       if (!table) {
-        table = reinterpret_cast<short**>(
-            DMALLOC(num_func * sizeof(short*), TAG_LOCAL_NAMES, "epilog: local_names"));
+        table = reinterpret_cast<lpc_local_names_t**>(DMALLOC(
+            num_func * sizeof(lpc_local_names_t*), TAG_LOCAL_NAMES, "epilog: local_names"));
         for (int k = 0; k < num_func; k++) {
           table[k] = nullptr;
         }
@@ -3636,11 +3636,8 @@ static program_t* epilog(void) {
         free_string(dead->funcname);
         dead->funcname = nullptr;
       }
-      short*& dead_names = FUNC_LOCAL_NAMES(func_index_map[i]);
-      if (dead_names) {
-        FREE(dead_names);
-        dead_names = nullptr;
-      }
+      lpc_local_names_free(FUNC_LOCAL_NAMES(func_index_map[i]));
+      FUNC_LOCAL_NAMES(func_index_map[i]) = nullptr;
     }
   }
 
@@ -3882,11 +3879,10 @@ static void clean_parser() {
     }
   }
   // An aborted compile still owns every captured debugger local-name table.
-  for (i = 0; i < static_cast<int>(mem_block[A_LOCAL_NAMES].current_size / sizeof(short*)); i++) {
-    if (FUNC_LOCAL_NAMES(i)) {
-      FREE(FUNC_LOCAL_NAMES(i));
-      FUNC_LOCAL_NAMES(i) = nullptr;
-    }
+  for (i = 0; i < static_cast<int>(mem_block[A_LOCAL_NAMES].current_size / sizeof(lpc_local_names_t*));
+       i++) {
+    lpc_local_names_free(FUNC_LOCAL_NAMES(i));
+    FUNC_LOCAL_NAMES(i) = nullptr;
   }
 
   for (i = 0; i < mem_block[A_FUNCTION_DEFS].current_size / sizeof(compiler_temp_t); i++) {

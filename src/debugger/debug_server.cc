@@ -30,8 +30,8 @@ Session g_session;
 // their tables must stay reachable for LeakSanitizer just as the programs
 // themselves do -- a static map's destructor would run before the leak check
 // and orphan every one of them.
-std::unordered_map<const program_t*, short**>& g_local_names =
-    *new std::unordered_map<const program_t*, short**>();
+std::unordered_map<const program_t*, lpc_local_names_t**>& g_local_names =
+    *new std::unordered_map<const program_t*, lpc_local_names_t**>();
 
 namespace {
 
@@ -616,22 +616,32 @@ void lpc_debugger_on_program_freed(program_t* prog) {
   dbg::breakpoints_on_program_freed(prog);
   auto it = dbg::g_local_names.find(prog);
   if (it != dbg::g_local_names.end()) {
-    short** table = it->second;
+    lpc_local_names_t** table = it->second;
     for (int i = 0; i < prog->num_functions_defined; i++) {
-      if (table[i]) {
-        FREE(table[i]);
-      }
+      lpc_local_names_free(table[i]);
     }
     FREE(table);
     dbg::g_local_names.erase(it);
   }
 }
 
-void lpc_debugger_adopt_local_names(program_t* prog, short** table) {
+void lpc_debugger_adopt_local_names(program_t* prog, lpc_local_names_t** table) {
   dbg::g_local_names[prog] = table;
 }
 
-short** lpc_debugger_local_names(const program_t* prog) {
+void lpc_local_names_free(lpc_local_names_t* names) {
+  if (!names) {
+    return;
+  }
+  for (int i = 0; i < names->count; i++) {
+    if (names->names[i]) {
+      free_string(names->names[i]);
+    }
+  }
+  FREE(names);
+}
+
+lpc_local_names_t** lpc_debugger_local_names(const program_t* prog) {
   if (dbg::g_local_names.empty()) {
     return nullptr;
   }

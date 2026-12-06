@@ -244,16 +244,12 @@ const char* local_name_for(const FrameRegs& f, int slot) {
   }
   int const findex = f.entry->fr.table_index;
   function_t* fn = &f.prog->function_table[findex];
-  short** table = lpc_debugger_local_names(f.prog);
-  const short* names = table ? table[findex] : nullptr;
-  if (!names || slot < 0 || slot >= fn->num_arg + fn->num_local) {
+  lpc_local_names_t** table = lpc_debugger_local_names(f.prog);
+  const lpc_local_names_t* names = table ? table[findex] : nullptr;
+  if (!names || slot < 0 || slot >= names->count || slot >= fn->num_arg + fn->num_local) {
     return nullptr;
   }
-  short idx = names[slot];
-  if (idx < 0 || idx >= f.prog->num_strings) {
-    return nullptr;
-  }
-  return f.prog->strings[idx];
+  return names->names[slot];
 }
 
 int make_handle(VarHandle h) {

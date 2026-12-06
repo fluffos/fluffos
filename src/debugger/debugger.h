@@ -17,6 +17,7 @@
 
 struct program_t;
 struct object_t;
+struct lpc_local_names_t;
 struct lws;
 struct lws_context;
 struct event_base;
@@ -171,7 +172,7 @@ struct Session {
 
 extern Session g_session;
 // program -> local-name table (lpc_debugger_adopt_local_names(), debug_hook.h)
-extern std::unordered_map<const program_t*, short**>& g_local_names;
+extern std::unordered_map<const program_t*, lpc_local_names_t**>& g_local_names;
 
 // ---- transport_lws.cc ----
 bool transport_init(int port, const char* address);
