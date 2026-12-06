@@ -26,7 +26,12 @@ uint32_t g_lpc_debug_flags = 0;
 namespace dbg {
 
 Session g_session;
-std::unordered_map<const program_t*, short**> g_local_names;
+// Immortal (never destroyed): programs alive at exit are never freed, and
+// their tables must stay reachable for LeakSanitizer just as the programs
+// themselves do -- a static map's destructor would run before the leak check
+// and orphan every one of them.
+std::unordered_map<const program_t*, short**>& g_local_names =
+    *new std::unordered_map<const program_t*, short**>();
 
 namespace {
 
