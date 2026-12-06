@@ -11,6 +11,7 @@
 #include <exception>
 
 #include "applies_table.autogen.h"
+#include "vm/internal/base/efun_args.h"
 #include "vm/internal/base/machine.h"
 #include "vm/internal/eval_limit.h"
 #include "vm/internal/master.h"
@@ -169,9 +170,13 @@ void handle_request(const djson& msg) try {
     // stop loop (a nested eval_instruction(), safe per DESIGN.md §2.1) --
     // there's no reason to double-invoke the veto for it.
     if (!s.attached) {
-      push_constant_string(s.client_addr.c_str());
-      svalue_t* mret = safe_apply_master_ob(APPLY_VALID_DEBUGGER, 1);
-      if (mret && !MASTER_APPROVED(mret, "valid_debugger")) {
+      vm::CallResult mret =
+          vm::Call(vm::Value::str_constant(s.client_addr.c_str())).safe_apply_master(
+              APPLY_VALID_DEBUGGER);
+      // Permissive only when valid_debugger() is not defined; an apply that
+      // errors denies, like every other master gate.
+      if (mret.status() != vm::CallResult::kNotFound &&
+          !master_approved(mret, "valid_debugger")) {
         debug_message("Debugger: attach denied by master::valid_debugger() for %s.\n",
                       s.client_addr.c_str());
         send_response(msg, false, nullptr, "attach denied");
