@@ -235,7 +235,7 @@ TEST_F(LPCStringBuilderTest, ReleaseHandsOverAnExactlySizedLPCString) {
   char* s = sb.release();
   ASSERT_NE(nullptr, s);
   EXPECT_STREQ("abc-42/x![07]", s);
-  EXPECT_EQ(strlen(s), MSTR_SIZE(s));  // trimmed to the text
+  EXPECT_EQ(sizeof("abc-42/x![07]") - 1, MSTR_SIZE(s));  // trimmed to the text
   EXPECT_TRUE(sb.empty());             // the builder no longer owns it
   EXPECT_EQ(nullptr, sb.release());
   FREE_MSTR(s);
