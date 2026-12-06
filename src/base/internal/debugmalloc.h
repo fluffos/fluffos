@@ -79,8 +79,8 @@ static const int TAG_SOCKETS = (TAG_PERMANENT + 39);
 static const int TAG_OBJ_VARS = (TAG_PERMANENT + 40);
 // Compiler-emitted local/argument name table for the source debugger
 // (compiler/internal/grammar_rules.cc rule_func(), src/debugger/DESIGN.md
-// §9): program_t::local_names, plus one block per function that captured
-// names.
+// §9): the per-program table the debugger owns (lpc_debugger_local_names()),
+// plus one block per function that captured names.
 // NOTE: the "+n" suffix is a GLOBAL id (line 35's comment) shared across
 // every TAG_* category via `blocks[tag & 0xff]` (packages/develop/
 // checkmemory.cc) -- +41 collided with TAG_MALLOC_STRING (TAG_DATA + 41)

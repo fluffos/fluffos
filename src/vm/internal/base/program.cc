@@ -14,7 +14,7 @@ void deallocate_program(program_t* progp) {
   debug(d_flag, "free_prog: /%s\n", progp->filename);
 
   // The bytecode is about to be freed: drop any debugger breakpoint
-  // addresses that point into it.
+  // addresses that point into it, and the debugger's local-name table.
   lpc_debugger_on_program_freed(progp);
 
   total_prog_block_size -= progp->total_size;
@@ -25,16 +25,6 @@ void deallocate_program(program_t* progp) {
     if (progp->function_table[i].funcname) {
       free_string(progp->function_table[i].funcname);
     }
-  }
-  /* And the debugger's local-name tables, if this program has them. */
-  if (progp->local_names) {
-    for (i = 0; i < progp->num_functions_defined; i++) {
-      if (progp->local_names[i]) {
-        FREE(progp->local_names[i]);
-      }
-    }
-    FREE(progp->local_names);
-    progp->local_names = nullptr;
   }
   /* Free all strings */
   for (i = 0; i < progp->num_strings; i++) {

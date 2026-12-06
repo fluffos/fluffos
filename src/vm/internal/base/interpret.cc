@@ -2854,7 +2854,8 @@ static void index_slot_op(int op, svalue_t* container) {
   slot_op(op, dest);
 }
 
-void eval_instruction(char* p) {
+template <bool kDebugger>
+static void eval_instruction_impl(char* p) {
   DEBUG_CHECK(current_error_context == nullptr, "No error context");
 
   ScopedTracer _tracer(__PRETTY_FUNCTION__);
@@ -2900,18 +2901,17 @@ void eval_instruction(char* p) {
   const bool trace_instr = CONFIG_INT(__RC_TRACE_INSTR__) != 0;
 
   while (true) {
-    // One test covers both the DBG_LPC line tracer and the source debugger
-    // (DBG_debugger_hook is set only while a client is attached), so the
-    // debugger adds nothing to this loop when it is not in use.
-    if (debug_level & (DBG_LPC | DBG_debugger_hook)) {
-      if (debug_level & DBG_LPC) {
-        char* f;
-        int l;
-        /* this could be much more efficient ... */
-        get_line_number_info((const char**)&f, &l);
-        show_lpc_line(f, l);
-      }
-      // Source-level debugger (src/debugger/): breakpoints, stepping, pause.
+    if (debug_level & DBG_LPC) {
+      char* f;
+      int l;
+      /* this could be much more efficient ... */
+      get_line_number_info((const char**)&f, &l);
+      show_lpc_line(f, l);
+    }
+    // Source-level debugger (src/debugger/): breakpoints, stepping, pause.
+    // Compiled only into the debugger-capable instantiation (see
+    // eval_instruction() below), so the ordinary loop carries no trace of it.
+    if constexpr (kDebugger) {
       if (g_lpc_debug_flags) {
         lpc_debugger_instruction_hook();
       }
@@ -5384,6 +5384,27 @@ void eval_instruction(char* p) {
     }
 #endif
   } /* while (1) */
+}
+
+/*
+ * The interpreter loop exists twice: eval_instruction_impl<false> is the
+ * ordinary one, and eval_instruction_impl<true> also calls the source
+ * debugger's per-instruction hook. Each entry picks one; the choice is not
+ * re-made per instruction. Without a debugger client attached the running loop
+ * is therefore exactly the ordinary interpreter -- even a never-taken hook test
+ * inside it measurably slowed dispatch (src/debugger/DESIGN.md section 18.2).
+ *
+ * A client can only attach while no LPC is running (its transport is serviced
+ * from the idle main loop until then), so every evaluation after an attach
+ * starts in the debugger-capable loop. One that is running when the client
+ * detaches just finishes there with the hook idle (g_lpc_debug_flags == 0).
+ */
+void eval_instruction(char* p) {
+  if (g_lpc_debug_flags) {
+    eval_instruction_impl<true>(p);
+  } else {
+    eval_instruction_impl<false>(p);
+  }
 }
 
 static void do_catch(char* pc, unsigned int new_pc_offset) {

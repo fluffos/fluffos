@@ -10,7 +10,7 @@
 mapping_t* debug_levels();
 
 mapping_t* debug_levels() {
-  int dl = debug_level & ~DBG_debugger_hook;  // internal bit, not a level
+  int dl = debug_level;
   mapping_t* ret = allocate_mapping(10);
   unsigned int i;
 

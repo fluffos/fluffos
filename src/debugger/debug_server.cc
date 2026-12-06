@@ -26,6 +26,7 @@ uint32_t g_lpc_debug_flags = 0;
 namespace dbg {
 
 Session g_session;
+std::unordered_map<const program_t*, short**> g_local_names;
 
 namespace {
 
@@ -356,12 +357,6 @@ void update_flags() {
     }
   }
   g_lpc_debug_flags = f;
-  // Route the eval loop's existing debug_level test to the hook (log.h).
-  if (f) {
-    debug_level |= DBG_debugger_hook;
-  } else {
-    debug_level &= ~DBG_debugger_hook;
-  }
 }
 
 void dispatch_message(const std::string& text) {
@@ -614,6 +609,29 @@ void lpc_debugger_on_program_loaded(program_t* prog) {
 
 void lpc_debugger_on_program_freed(program_t* prog) {
   dbg::breakpoints_on_program_freed(prog);
+  auto it = dbg::g_local_names.find(prog);
+  if (it != dbg::g_local_names.end()) {
+    short** table = it->second;
+    for (int i = 0; i < prog->num_functions_defined; i++) {
+      if (table[i]) {
+        FREE(table[i]);
+      }
+    }
+    FREE(table);
+    dbg::g_local_names.erase(it);
+  }
+}
+
+void lpc_debugger_adopt_local_names(program_t* prog, short** table) {
+  dbg::g_local_names[prog] = table;
+}
+
+short** lpc_debugger_local_names(const program_t* prog) {
+  if (dbg::g_local_names.empty()) {
+    return nullptr;
+  }
+  auto it = dbg::g_local_names.find(prog);
+  return it == dbg::g_local_names.end() ? nullptr : it->second;
 }
 
 int lpc_debugger_attached() { return dbg::g_session.attached ? 1 : 0; }

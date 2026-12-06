@@ -18,3 +18,6 @@ void lpc_debugger_on_program_freed(program_t* /*prog*/) {}
 int lpc_debugger_attached() { return 0; }
 void lpc_debugger_break() {}
 int lpc_debugger_wants_local_names() { return 0; }
+// Never called: nothing captures names when wants_local_names() is 0.
+void lpc_debugger_adopt_local_names(program_t* /*prog*/, short** /*table*/) {}
+short** lpc_debugger_local_names(const program_t* /*prog*/) { return nullptr; }

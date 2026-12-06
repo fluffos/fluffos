@@ -31,6 +31,7 @@
 
 #ifdef PACKAGE_MUDLIB_STATS
 #include "packages/mudlib_stats/mudlib_stats.h"
+#include "debugger/debug_hook.h"  // lpc_debugger_adopt_local_names
 #endif
 
 // Align to pointer-size boundary, this will work fine for both x86 & x86_64, because we don't use
@@ -3598,22 +3599,28 @@ static program_t* epilog(void) {
     // debug_message("Function table %d: %s\n", i, prog->function_table[i].funcname);
   }
   // Debugger local-name tables follow the same reordering; each captured
-  // table moves to the program (and its area slot is cleared, so the
-  // superseded-entry loop below frees only the leftovers).
-  for (i = 0; i < num_func; i++) {
-    short*& names = FUNC_LOCAL_NAMES(func_index_map[i]);
-    if (!names) {
-      continue;
-    }
-    if (!prog->local_names) {
-      prog->local_names = reinterpret_cast<short**>(
-          DMALLOC(num_func * sizeof(short*), TAG_LOCAL_NAMES, "epilog: local_names"));
-      for (int k = 0; k < num_func; k++) {
-        prog->local_names[k] = nullptr;
+  // table moves to the debugger's per-program store (and its area slot is
+  // cleared, so the superseded-entry loop below frees only the leftovers).
+  {
+    short** table = nullptr;
+    for (i = 0; i < num_func; i++) {
+      short*& names = FUNC_LOCAL_NAMES(func_index_map[i]);
+      if (!names) {
+        continue;
       }
+      if (!table) {
+        table = reinterpret_cast<short**>(
+            DMALLOC(num_func * sizeof(short*), TAG_LOCAL_NAMES, "epilog: local_names"));
+        for (int k = 0; k < num_func; k++) {
+          table[k] = nullptr;
+        }
+      }
+      table[i] = names;
+      names = nullptr;
     }
-    prog->local_names[i] = names;
-    names = nullptr;
+    if (table) {
+      lpc_debugger_adopt_local_names(prog, table);
+    }
   }
 
   // Entries sorted past num_func were excluded from the program table

@@ -45,6 +45,7 @@
 #include <functional>
 #include <unordered_map>
 #include <vector>
+#include "debugger/debug_hook.h"  // lpc_debugger_local_names
 
 #if (defined(DEBUGMALLOC) && defined(DEBUGMALLOC_EXTENSIONS))
 
@@ -892,11 +893,11 @@ vm::Value check_all_blocks(int flag) {
                 EXTRA_REF(BLOCK(prog->function_table[i].funcname))++;
               }
             }
-            if (prog->local_names) {
-              DO_MARK(prog->local_names, TAG_LOCAL_NAMES);
+            if (short** names = lpc_debugger_local_names(prog)) {
+              DO_MARK(names, TAG_LOCAL_NAMES);
               for (i = 0; i < prog->num_functions_defined; i++) {
-                if (prog->local_names[i]) {
-                  DO_MARK(prog->local_names[i], TAG_LOCAL_NAMES);
+                if (names[i]) {
+                  DO_MARK(names[i], TAG_LOCAL_NAMES);
                 }
               }
             }

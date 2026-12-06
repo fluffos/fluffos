@@ -436,8 +436,7 @@ void f_set_debug_level(vm::EfunArgs&, vm::Arg level) {
   if (level.is(T_STRING)) {
     debug_level_set(level.string().c_str());
   } else {
-    debug_level = (static_cast<unsigned int>(level.number()) & ~DBG_debugger_hook) |
-                  (debug_level & DBG_debugger_hook);
+    debug_level = level.number();
   }
 }
 

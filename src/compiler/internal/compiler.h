@@ -60,7 +60,7 @@ struct mem_block_t {
 #define A_FUNCTION_DEFS 18
 #define A_VAR_TEMP 19 /* table of variables */
 /* Debugger local-name tables (DESIGN.md section 9): one short* per A_FUNCTIONS
- * entry, kept in step with it. Moved into program_t::local_names by epilog().
+ * entry, kept in step with it. Handed to the debugger by epilog().
  * Kept out of function_t so the per-call record stays small (section 18.2). */
 #define A_LOCAL_NAMES 20
 #define NUMAREAS 21

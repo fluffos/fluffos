@@ -405,7 +405,8 @@ function_t* find_function(program_t* prog, const char* name) {
 // The debugger's local-name table for `fn` (program_t::local_names, indexed
 // like function_table), or nullptr when none was captured.
 const short* names_of(program_t* prog, function_t* fn) {
-  return prog->local_names ? prog->local_names[fn - prog->function_table] : nullptr;
+  short** table = lpc_debugger_local_names(prog);
+  return table ? table[fn - prog->function_table] : nullptr;
 }
 
 std::string local_name_str(program_t* prog, function_t* fn, int slot) {
@@ -420,7 +421,7 @@ std::string local_name_str(program_t* prog, function_t* fn, int slot) {
 // Regression coverage for the compiler-emitted local/argument name table
 // (DESIGN.md §9): captured in rule_func() (grammar_rules.cc) whenever
 // "debugger port" is set, consumed by inspect.cc's local_name_for().
-// Exercised at the compiler level (program_t::local_names)
+// Exercised at the compiler level (lpc_debugger_local_names())
 // rather than through a live stopped-VM session -- inspect.cc's own logic
 // for resolving it at a real breakpoint is a thin, separately-reviewed
 // lookup over this same table.

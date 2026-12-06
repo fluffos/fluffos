@@ -170,6 +170,8 @@ struct Session {
 };
 
 extern Session g_session;
+// program -> local-name table (lpc_debugger_adopt_local_names(), debug_hook.h)
+extern std::unordered_map<const program_t*, short**> g_local_names;
 
 // ---- transport_lws.cc ----
 bool transport_init(int port, const char* address);

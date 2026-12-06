@@ -29,6 +29,7 @@
 #include "vm/internal/simulate.h"
 #include "vm/internal/otable.h"
 
+#include "debugger/debug_hook.h"
 #include "debugger/debugger.h"
 
 namespace dbg {
@@ -243,7 +244,8 @@ const char* local_name_for(const FrameRegs& f, int slot) {
   }
   int const findex = f.entry->fr.table_index;
   function_t* fn = &f.prog->function_table[findex];
-  const short* names = f.prog->local_names ? f.prog->local_names[findex] : nullptr;
+  short** table = lpc_debugger_local_names(f.prog);
+  const short* names = table ? table[findex] : nullptr;
   if (!names || slot < 0 || slot >= fn->num_arg + fn->num_local) {
     return nullptr;
   }

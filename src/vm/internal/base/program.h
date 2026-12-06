@@ -276,16 +276,6 @@ struct program_t {
   //
   typedef std::unordered_map<intptr_t, lookup_entry_s> apply_lookup_table_type;
   std::unique_ptr<apply_lookup_table_type> apply_lookup_table;
-
-  // Debugger local/argument names (DESIGN.md section 9): local_names[i] names
-  // the frame slots of function_table[i] (args first, then locals), each a
-  // strings[] index or -1 when that slot's name wasn't captured; a null entry
-  // means nothing was captured for that function. The whole table is null
-  // unless "debugger port" was set when this program compiled. Kept here
-  // rather than in function_t: every LPC call reads function_t, and growing it
-  // cost ~3% interpreter throughput with the debugger disabled (section 18.2).
-  // Blocks are tagged TAG_LOCAL_NAMES and freed by deallocate_program().
-  short** local_names = nullptr;
 };
 
 void reference_prog(program_t*, const char*);

@@ -34,8 +34,9 @@ void lpc_debugger_shutdown();
 
 // Called at the top of the eval_instruction() dispatch loop when
 // g_lpc_debug_flags != 0.  pc points at the opcode about to be fetched.
-// Reached only through the loop's existing debug_level test (DBG_debugger_hook,
-// base/internal/log.h), so the loop pays nothing extra while detached.
+// Only the debugger-capable instantiation of the interpreter loop calls it;
+// eval_instruction() picks that one per entry while a client is attached, so
+// the ordinary loop pays nothing (interpret.cc, DESIGN.md section 18.2).
 void lpc_debugger_instruction_hook();
 
 // Called from the top of error_handler() while the control stack is still
@@ -59,5 +60,16 @@ void lpc_debugger_break();
 // into the program at compile time and a client may attach to an
 // already-running mud later.
 int lpc_debugger_wants_local_names();
+
+// The local-name tables themselves are owned by the debugger, keyed by
+// program, rather than stored in program_t or function_t: the interpreter's
+// hot structures stay exactly as they are without a debugger (DESIGN.md
+// section 18.2 -- even an unused field there measurably slowed the VM).
+// epilog() hands over a captured table (one entry per function_table slot,
+// each a strings[] index array or nullptr; blocks tagged TAG_LOCAL_NAMES);
+// it is freed when the program is (lpc_debugger_on_program_freed()).
+void lpc_debugger_adopt_local_names(program_t* prog, short** table);
+// The table for `prog`, or nullptr when none was captured.
+short** lpc_debugger_local_names(const program_t* prog);
 
 #endif  // DEBUGGER_DEBUG_HOOK_H

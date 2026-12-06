@@ -97,7 +97,7 @@ void debug_level_set(const char* level) {
 
   for (i = 0; i < NELEM(levels); i++) {
     if (strcmp(level, levels[i].name) == 0) {
-      debug_level |= levels[i].bit & ~DBG_debugger_hook;
+      debug_level |= levels[i].bit;
       return;
     }
   }
@@ -108,7 +108,7 @@ void debug_level_clear(const char* level) {
 
   for (i = 0; i < NELEM(levels); i++) {
     if (strcmp(level, levels[i].name) == 0) {
-      debug_level &= ~(levels[i].bit & ~DBG_debugger_hook);
+      debug_level &= ~levels[i].bit;
       return;
     }
   }
