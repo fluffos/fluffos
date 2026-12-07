@@ -437,6 +437,7 @@ void detach_client(bool close_socket) {
   auto& s = g_session;
   breakpoints_clear_all();
   s.step_mode = StepMode::kNone;
+  s.step_await_coro = 0;
   s.pause_pending = false;
   s.pause_reason = nullptr;
   s.pause_desc = nullptr;
@@ -489,6 +490,7 @@ void enter_stopped(const char* reason, int hit_bp_id, const char* desc, const ch
   }
   // One-shot arms are consumed by stopping.
   s.step_mode = StepMode::kNone;
+  s.step_await_coro = 0;
   s.pause_pending = false;
   update_flags();
 
@@ -701,6 +703,52 @@ lpc_local_names_t** lpc_debugger_local_names(const program_t* prog) {
 }
 
 int lpc_debugger_attached() { return dbg::g_session.attached ? 1 : 0; }
+
+void lpc_debugger_on_coroutine_parked(uint64_t id, intptr_t async_depth) {
+  auto& s = dbg::g_session;
+  // Only a step that started inside this body follows it: its baseline is at
+  // or above the body's async frame. A step that started in a CALLER (e.g.
+  // `next` over `x = f()` where f awaits) keeps its normal rule and stops on
+  // the caller's next line, which is right -- f() returned a promise.
+  if (s.step_mode == dbg::StepMode::kNone || s.step_mode == dbg::StepMode::kOut ||
+      s.step_depth < async_depth) {
+    return;
+  }
+  s.step_await_coro = id;
+  s.step_await_mode = s.step_mode;
+  s.step_mode = dbg::StepMode::kNone;  // nothing stops until it resumes
+  dbg::update_flags();
+}
+
+void lpc_debugger_on_coroutine_resumed(uint64_t id) {
+  auto& s = dbg::g_session;
+  if (s.step_await_coro == 0 || s.step_await_coro != id) {
+    return;
+  }
+  s.step_await_coro = 0;
+  // Continue the same step from the restored frame. The resume point is the
+  // tail of the `await` statement (its result is still being stored), so the
+  // step's line baseline (step_file/step_line, from when it was armed) is
+  // kept and only the depth is re-based: it stops when execution leaves the
+  // await's line, i.e. on the next line of this body.
+  s.step_mode = s.step_await_mode;
+  s.step_await_mode = dbg::StepMode::kNone;
+  s.step_depth = csp - &control_stack[0];
+  dbg::update_flags();
+}
+
+void lpc_debugger_on_coroutine_freed(uint64_t id) {
+  auto& s = dbg::g_session;
+  if (s.step_await_coro == 0 || s.step_await_coro != id) {
+    return;
+  }
+  s.step_await_coro = 0;
+  dbg::send_event("output",
+                  {{"category", "console"},
+                   {"output",
+                    "The async function being stepped will not resume (cancelled, or its object "
+                    "was destructed or recompiled); continuing.\n"}});
+}
 
 int lpc_debugger_held_values(struct svalue_t** out) {
   auto& d = dbg::g_session.displaced;

@@ -16,6 +16,9 @@ void lpc_debugger_on_error(const char* /*err*/, int /*caught*/) {}
 void lpc_debugger_on_program_loaded(program_t* /*prog*/) {}
 void lpc_debugger_on_program_freed(program_t* /*prog*/) {}
 int lpc_debugger_attached() { return 0; }
+void lpc_debugger_on_coroutine_parked(uint64_t /*id*/, intptr_t /*async_depth*/) {}
+void lpc_debugger_on_coroutine_resumed(uint64_t /*id*/) {}
+void lpc_debugger_on_coroutine_freed(uint64_t /*id*/) {}
 int lpc_debugger_held_values(struct svalue_t** out) {
   *out = nullptr;
   return 0;

@@ -13,6 +13,7 @@
 #include "vm/internal/hooks.h"
 #include "vm/internal/simulate.h"  // throw_error (cancellation raise)
 #include "include/promise.h"  // LPC-visible rejection reasons
+#include "debugger/debug_hook.h"  // async-aware stepping
 
 /*
  * Native LPC promises (issue #1319 phase 1). See promise.h for the ownership
@@ -1059,6 +1060,9 @@ void free_coroutine(lpc_coroutine_t* coro, svalue_t* reject_with, bool run_lpc,
    * as a key even once the object is gone (ids are unique, so an unrelated
    * object later reusing the address cannot have our id in its list). */
   object_t* const owner = coro->ob;
+  if (g_lpc_debug_flags) {
+    lpc_debugger_on_coroutine_freed(coro->id);  // a step waiting on it ends
+  }
   /* gather all pending defers, innermost region first, frame's last */
   struct defer_list* all = nullptr;
   struct defer_list** tail = &all;
@@ -1394,6 +1398,9 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
    * caller's evaluation. A resumption has no caller -- but the drain turn
    * that delivered it does read the flag, as a resumed frame that burned its
    * whole budget ends the turn. drain_promise_microtasks() clears it. */
+  if (g_lpc_debug_flags) {
+    lpc_debugger_on_coroutine_resumed(coro->id);  // a step over its await stops here
+  }
   (void)run_coroutine_body(entry, coro->result_promise, async_frame, resumed_temp_base);
   free_coroutine(coro, nullptr, false);
 }
@@ -2257,6 +2264,13 @@ void coroutine_await_pending(promise_t* awaited) {
   g_live_coroutines[coro->id] = coro;
   coro->registered = true;
   g_coroutines_by_owner[coro->ob].push_back(coro->id);
+
+  /* A debugger step inside this body follows it across the await. Told
+   * before promise_add_coroutine(), which can abandon (free) the coroutine
+   * at once, and while the async frame is still on the control stack. */
+  if (g_lpc_debug_flags) {
+    lpc_debugger_on_coroutine_parked(coro->id, async_frame - control_stack);
+  }
 
   /* hand the coroutine to the awaited promise, then drop the stack's ref
    * on it -- if that was the last ref the promise can never settle and the

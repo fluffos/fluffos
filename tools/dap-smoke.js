@@ -544,6 +544,28 @@ async function main() {
     }
     await c.request('continue', { threadId: 1 });
     check('the loop ends once the global is set', await waitFor(() => /Result = [0-9]+/.test(out), 10000), out.slice(-200));
+
+    // `next` over an `await` stops where THIS async body resumes (the line
+    // after the await), not in the caller that got the promise meanwhile.
+    c.clearMsgs();
+    await c.request('setBreakpoints', {
+      source: { path: fixturePath }, breakpoints: [{ line: fixLine('DAP_AWAIT_LINE') }],
+    });
+    telnet.write('eval return "/clone/dap_fixture"->waiter()\r\n');
+    const atAwait = await c.event('stopped', 15000).catch(() => null);
+    const fa = await topFrame();
+    check('stops on the await line', !!atAwait && fa.line === fixLine('DAP_AWAIT_LINE') &&
+          String(fa.name).startsWith('waiter ('), JSON.stringify(fa));
+    await c.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [] });
+    c.clearMsgs();
+    await c.request('next', { threadId: 1 });
+    const afterAwait = await c.event('stopped', 15000).catch(() => null);
+    const fb = await topFrame();
+    check('next over an await stops after it, in the same async body',
+          !!afterAwait && afterAwait.body.reason === 'step' &&
+          String(fb.name).startsWith('waiter (') && fb.line === fixLine('DAP_AFTER_AWAIT_LINE'),
+          JSON.stringify(fb));
+    await c.request('continue', { threadId: 1 });
     telnet.removeListener('data', onData);
   }
 

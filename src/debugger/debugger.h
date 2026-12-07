@@ -154,6 +154,11 @@ struct Session {
   int poll_countdown = kPollEvery;
 
   StepMode step_mode = StepMode::kNone;
+  // A step whose async body parked at an `await`: the coroutine id to stop in
+  // when it resumes (0 = none). While set, step_mode is kNone, so nothing
+  // stops in the LPC that runs in the meantime.
+  uint64_t step_await_coro = 0;
+  StepMode step_await_mode = StepMode::kNone;  // the step to continue on resume
   intptr_t step_depth = 0;
   const char* step_file = nullptr;  // shared-string ptr from prog->strings
   int step_line = 0;

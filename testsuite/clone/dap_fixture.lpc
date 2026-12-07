@@ -27,3 +27,12 @@ int spin() {
   }
   return i;
 }
+
+// Stepping over an await must stop where THIS body resumes, not in the
+// caller that received the promise in the meantime (DESIGN.md section 18.2).
+async int waiter() {
+  int a = 1;
+  await async_yield();  // DAP_AWAIT_LINE
+  a += 1;  // DAP_AFTER_AWAIT_LINE
+  return a;
+}

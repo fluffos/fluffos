@@ -55,6 +55,18 @@ void lpc_debugger_on_program_freed(program_t* prog);
 struct svalue_t;
 int lpc_debugger_held_values(struct svalue_t** out);
 
+// async/await (DESIGN.md section 18.2, M2). `await` parks the running async
+// body off the control stack and resumes it later, so a step over an await
+// must stop where THAT body resumes, not in whatever LPC runs meanwhile.
+// Called only while a client is attached (g_lpc_debug_flags != 0).
+//   parked:  coroutine `id` just left the stack; its async frame sat at
+//            control-stack depth `async_depth` (csp - control_stack).
+//   resumed: `id` is back on the stack, pc at its resume point.
+//   freed:   `id` will never resume (cancelled, owner destructed/recompiled).
+void lpc_debugger_on_coroutine_parked(uint64_t id, intptr_t async_depth);
+void lpc_debugger_on_coroutine_resumed(uint64_t id);
+void lpc_debugger_on_coroutine_freed(uint64_t id);
+
 // Efun backing (packages/debugger).
 int lpc_debugger_attached();
 void lpc_debugger_break();

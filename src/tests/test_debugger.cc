@@ -438,6 +438,39 @@ TEST_F(DebuggerTest, HotReloadReportsABreakpointWhoseLineMoved) {
   std::remove(file);
 }
 
+// A step that followed its async body across an `await` (the body parked) is
+// dropped, with a console note to the client, if that coroutine is freed
+// instead of resuming -- cancelled, or its object destructed or recompiled.
+// Only a step that started inside the body follows it (DESIGN.md 18.2, M2).
+TEST_F(DebuggerTest, StepWaitingOnACoroutineEndsWhenItIsFreed) {
+  auto& s = dbg::g_session;
+  s.outq.clear();
+  s.step_mode = dbg::StepMode::kOver;
+  s.step_depth = 3;
+
+  lpc_debugger_on_coroutine_parked(/*id=*/41, /*async_depth=*/5);  // started in a caller
+  EXPECT_EQ(s.step_await_coro, 0u);
+  EXPECT_EQ(s.step_mode, dbg::StepMode::kOver) << "a caller's step keeps its normal rule";
+
+  lpc_debugger_on_coroutine_parked(/*id=*/42, /*async_depth=*/3);  // started in the body
+  EXPECT_EQ(s.step_await_coro, 42u);
+  EXPECT_EQ(s.step_mode, dbg::StepMode::kNone) << "nothing stops while it is parked";
+
+  lpc_debugger_on_coroutine_freed(41);  // someone else's coroutine
+  EXPECT_EQ(s.step_await_coro, 42u);
+  lpc_debugger_on_coroutine_freed(42);
+  EXPECT_EQ(s.step_await_coro, 0u);
+  bool noted = false;
+  for (const auto& text : s.outq) {
+    dbg::djson m = dbg::djson::parse(text, nullptr, false);
+    noted |= m.is_object() && m.value("event", "") == "output";
+  }
+  EXPECT_TRUE(noted) << "the client is told the step ended";
+  s.outq.clear();
+  s.step_mode = dbg::StepMode::kNone;
+  dbg::update_flags();
+}
+
 // Companion regression test for the OTHER half of the fix: a function with
 // NO explicit return has only the IMPLICIT `return 0;` that rule_func()
 // itself synthesizes via CREATE_RETURN -- which deliberately keeps
