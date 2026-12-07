@@ -199,6 +199,44 @@ set_tests_properties(lpcshell-predefine PROPERTIES
         TIMEOUT 120
         LABELS "lpcshell")
 
+# The eval-cost budget is a one-shot OS timer that only the Linux build has
+# (eval_limit.cc), and lpcshell never re-armed it, so the one armed at boot
+# kept counting for the whole session:
+#   - eval-budget: four inputs of 0.4s each under a 1s limit. They used to
+#     share one budget, so the third and fourth failed with "Eval
+#     interrupted". Each input now gets a whole budget.
+#   - idle-wait: the timer used to expire while the shell was only waiting
+#     for input; its signal interrupted the read, which read as end of
+#     input, and the shell exited 0 without running what came next.
+#   - eval-runaway: the budget is still ENFORCED -- an endless loop is
+#     stopped at the limit and the following input still runs.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME lpcshell-eval-budget
+          COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/eval_budget.lpcs
+          WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(lpcshell-eval-budget PROPERTIES
+          PASS_REGULAR_EXPRESSION "ONE.*TWO.*THREE.*FOUR"
+          FAIL_REGULAR_EXPRESSION "Eval interrupted"
+          TIMEOUT 120
+          LABELS "lpcshell")
+
+  add_test(NAME lpcshell-idle-wait
+          COMMAND sh lpcshell/idle_wait.sh $<TARGET_FILE:lpcshell>
+          WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(lpcshell-idle-wait PROPERTIES
+          PASS_REGULAR_EXPRESSION "AFTER_WAIT"
+          TIMEOUT 120
+          LABELS "lpcshell")
+
+  add_test(NAME lpcshell-eval-runaway
+          COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/eval_runaway.lpcs
+          WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(lpcshell-eval-runaway PROPERTIES
+          PASS_REGULAR_EXPRESSION "cost limit reached.*STILL_ALIVE"
+          TIMEOUT 120
+          LABELS "lpcshell")
+endif ()
+
 # Regression guard for a heap-use-after-free at clean process exit: a
 # statement that compiles successfully but produces a warning WITH an
 # attached fix-it (compiler_pending_fixits -> Diagnostic::fixits, a

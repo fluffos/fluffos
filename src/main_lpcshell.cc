@@ -70,6 +70,7 @@
 #include "mainlib.h"
 #include "vm/vm.h"
 #include "vm/internal/apply.h"
+#include "vm/internal/eval_limit.h"
 #include "vm/internal/simulate.h"
 #include "vm/internal/base/interpret.h"
 #include "vm/internal/base/object.h"
@@ -383,9 +384,35 @@ std::string EnsureTrailingSemicolon(std::string s) {
   return s;
 }
 
+// The eval-cost budget is a real one-shot OS timer (eval_limit.cc), and
+// nothing re-arms it for lpcshell: the driver does that before every command
+// and heartbeat, lpcc --batch before every file. Left alone, the timer armed
+// at boot just keeps running, which breaks the shell twice over:
+//
+//   - Every input shares ONE budget, measured from boot rather than from the
+//     input. A long script runs out part-way and every input after that
+//     fails with "Too long evaluation", whatever its own cost.
+//   - The timer also expires while the shell is only WAITING for input. Its
+//     signal interrupts the blocked read, the stream reports that as end of
+//     input, and an interactive session left idle for `maximum evaluation
+//     cost` ends as if Ctrl-D had been typed.
+//
+// So each input gets a whole budget of its own, armed here, and the timer is
+// disarmed again while no LPC is running (a zero duration disarms it).
+struct EvalBudget {
+  EvalBudget() { set_eval(max_eval_cost); }
+  ~EvalBudget() { Disarm(); }
+  EvalBudget(const EvalBudget&) = delete;
+  EvalBudget& operator=(const EvalBudget&) = delete;
+
+  static void Disarm() { set_eval(0); }
+};
+
 // Returns false when the statement failed to compile or errored at
 // runtime, so script mode (issue #921) can report a nonzero exit status.
 bool Eval(Session* session, std::string stmt) {
+  EvalBudget const budget;
+
   // The previous evaluation's diagnostics have been rendered by now, so its
   // arena memory can go. Reclaiming here rather than at the end of the last
   // Eval() is what keeps those records readable for the whole of it.
@@ -520,6 +547,9 @@ int main(int argc, char** argv) try {
 
   vm_start();
   current_object = master_ob;
+
+  // The boot's own budget is still counting; stop it before the first read.
+  EvalBudget::Disarm();
 
   if (interactive) {
     std::cout << "lpcshell -- interactive LPC REPL. Ctrl-D to exit.\n";

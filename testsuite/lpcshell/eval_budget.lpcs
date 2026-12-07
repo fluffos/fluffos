@@ -1,0 +1,11 @@
+set_eval_limit(1000000)
+set_eval_limit(0)
+int n;
+for (int e = time_ns() + 400000000; time_ns() < e; ) n++;
+"ONE"
+for (int e = time_ns() + 400000000; time_ns() < e; ) n++;
+"TWO"
+for (int e = time_ns() + 400000000; time_ns() < e; ) n++;
+"THREE"
+for (int e = time_ns() + 400000000; time_ns() < e; ) n++;
+"FOUR"
