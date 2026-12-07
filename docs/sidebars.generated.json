@@ -2603,6 +2603,12 @@
           },
           {
             "type": "doc",
+            "id": "efun/promises/promise_info",
+            "key": "efun/promises/promise_info",
+            "label": "promise_info"
+          },
+          {
+            "type": "doc",
             "id": "efun/promises/promise_race",
             "key": "efun/promises/promise_race",
             "label": "promise_race"
