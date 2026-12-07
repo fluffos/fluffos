@@ -165,12 +165,18 @@ struct promise_t {
    * when the promise was allocated (ref held) and doubles as the "linked"
    * flag: non-null exactly while the promise is on the registry. The
    * registry itself holds NO reference to the promise, so it never keeps one
-   * alive -- promise_settle() and dealloc_promise() unlink it. */
+   * alive -- promise_settle() and dealloc_promise() unlink it.
+   *
+   * The links are stored ENCODED, as integers rather than pointers, so
+   * LeakSanitizer does not take the registry for a reference: with raw
+   * pointers every pending promise would be reachable from a global, and a
+   * leaked one could never be reported. Read them only through the
+   * registry's helpers in promise.cc. */
   PromiseKind kind;
   struct object_t* creator;
   time_t created;
-  struct promise_t* info_prev;
-  struct promise_t* info_next;
+  uintptr_t info_prev;
+  uintptr_t info_next;
 };
 
 void promise_set_cancel_handler(promise_t* p, void (*fn)(void*), void* data);

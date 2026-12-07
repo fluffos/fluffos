@@ -1474,39 +1474,61 @@ promise_t* promise_async_yield() {
  * is two pointer writes with no allocation. Each entry holds a reference to
  * its creator object, which the ref checker cannot see from here
  * (mark_promise_queue() marks them, AGENTS.md section 3). */
-static promise_t* g_pending_head = nullptr;
-static promise_t* g_pending_tail = nullptr;
+static uintptr_t g_pending_head = 0; /* encoded, see below */
+static uintptr_t g_pending_tail = 0;
+
+/* A registry that points at allocations makes every one of them reachable to
+ * LeakSanitizer, which would then never report a leaked pending promise --
+ * an unreachable adoption cycle, say. So neither the head and tail nor the
+ * links inside each promise are stored as pointers: they are XOR-mangled,
+ * the same way the DEBUGMALLOC table hides its chains (md_chain_encode(),
+ * base/internal/md.h; AGENTS.md section 3). The mask keeps a mangled value
+ * non-canonical so it cannot alias a live allocation, and 0 stays 0. */
+static const uintptr_t kPendingLinkMask = static_cast<uintptr_t>(0xA5A5A5A5A5A5A5A5ULL);
+
+static inline uintptr_t pending_encode(promise_t* p) {
+  return p != nullptr ? reinterpret_cast<uintptr_t>(p) ^ kPendingLinkMask : 0;
+}
+
+static inline promise_t* pending_decode(uintptr_t link) {
+  return link != 0 ? reinterpret_cast<promise_t*>(link ^ kPendingLinkMask) : nullptr;
+}
+
+static inline promise_t* pending_first() { return pending_decode(g_pending_head); }
+
+static inline promise_t* pending_next(promise_t* p) { return pending_decode(p->info_next); }
 
 static void pending_link(promise_t* p, object_t* creator) {
   p->creator = creator;
   add_ref(creator, "promise creator");
   p->created = get_current_time();
-  p->info_next = nullptr;
+  p->info_next = 0;
   p->info_prev = g_pending_tail;
-  if (g_pending_tail != nullptr) {
-    g_pending_tail->info_next = p;
+  if (g_pending_tail != 0) {
+    pending_decode(g_pending_tail)->info_next = pending_encode(p);
   } else {
-    g_pending_head = p;
+    g_pending_head = pending_encode(p);
   }
-  g_pending_tail = p;
+  g_pending_tail = pending_encode(p);
 }
 
 static void pending_unlink(promise_t* p) {
   if (p->creator == nullptr) {
     return;
   }
-  if (p->info_prev != nullptr) {
-    p->info_prev->info_next = p->info_next;
+  /* the stored links are already encoded, so they are copied as they are */
+  if (p->info_prev != 0) {
+    pending_decode(p->info_prev)->info_next = p->info_next;
   } else {
     g_pending_head = p->info_next;
   }
-  if (p->info_next != nullptr) {
-    p->info_next->info_prev = p->info_prev;
+  if (p->info_next != 0) {
+    pending_decode(p->info_next)->info_prev = p->info_prev;
   } else {
     g_pending_tail = p->info_prev;
   }
-  p->info_prev = nullptr;
-  p->info_next = nullptr;
+  p->info_prev = 0;
+  p->info_next = 0;
   /* free_object() poisons the pointer it is handed rather than nulling it,
    * and a null creator is this entry's "not linked" flag */
   object_t* creator = p->creator;
@@ -1544,8 +1566,8 @@ promise_t* promise_alloc(PromiseKind kind) {
   p->kind = kind;
   p->creator = nullptr;
   p->created = 0;
-  p->info_prev = nullptr;
-  p->info_next = nullptr;
+  p->info_prev = 0;
+  p->info_next = 0;
   if (kind != PromiseKind::kInternal && current_object != nullptr &&
       !(current_object->flags & O_DESTRUCTED)) {
     pending_link(p, current_object);
@@ -2589,7 +2611,7 @@ array_t* build_promise_info() {
   /* A destructed creator answers for nothing: its promises are left alone
    * (another object may still settle them) and simply stop being listed. */
   size_t n = 0;
-  for (promise_t* p = g_pending_head; p != nullptr; p = p->info_next) {
+  for (promise_t* p = pending_first(); p != nullptr; p = pending_next(p)) {
     if (!(p->creator->flags & O_DESTRUCTED)) {
       n++;
     }
@@ -2612,7 +2634,7 @@ array_t* build_promise_info() {
   time_t const now = get_current_time();
   int i = 0;
 
-  for (promise_t* p = g_pending_head; p != nullptr; p = p->info_next) {
+  for (promise_t* p = pending_first(); p != nullptr; p = pending_next(p)) {
     if (p->creator->flags & O_DESTRUCTED) {
       continue;
     }
@@ -2703,7 +2725,7 @@ void mark_promise_queue() {
     p->extra_ref++;
   }
   /* The pending registry's reference to each promise's creator object. */
-  for (promise_t* p = g_pending_head; p != nullptr; p = p->info_next) {
+  for (promise_t* p = pending_first(); p != nullptr; p = pending_next(p)) {
     p->creator->extra_ref++;
   }
   /* Combinators, likewise off-graph -- and marked ONCE per aggregate rather
