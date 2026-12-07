@@ -901,7 +901,11 @@ that want inspection without code execution.
 
 ### 18.6 Editor and transport extras
 
-**Status.** Raw-TCP DAP and TLS are DONE (`debugger tcp port`, `debugger tls`). The TCP
+**Status.** Disassembly is DONE: memory references are `(program id << 32) | offset`, with ids
+handed out on first use and dropped when the program is freed (a stale reference is refused, never
+resolved against a reused address); the rows come from the disassembler's JSON backend
+(`disassemble_program_rows()`), so there is still one decoder. `next`/`stepIn` with
+`granularity: "instruction"` stop on the next opcode. Raw-TCP DAP and TLS are DONE (`debugger tcp port`, `debugger tls`). The TCP
 framing is strict -- every header line must be `Content-Length` -- so an HTTP request from a web
 page is refused on its request line; TLS covers the websocket listener only. Pinned by
 `tools/dap-smoke.js` (TCP attach/stop/stack, an HTTP request refused, the single-client rule across

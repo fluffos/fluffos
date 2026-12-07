@@ -649,6 +649,36 @@ async function main() {
     const fc = await topFrame();
     check('a true condition stops', !!condStop && condStop.body.reason === 'breakpoint' &&
           String(fc.name).startsWith('add ('), JSON.stringify(condStop && condStop.body));
+    // Disassembly (DESIGN.md 18.6): the frame's instruction pointer, a window
+    // around it, and an instruction-granularity step.
+    {
+      const ip = fc.instructionPointerReference;
+      const dis = await c.request('disassemble', { memoryReference: ip || '0x0', instructionOffset: -4, instructionCount: 12 });
+      const ins = (dis.body && dis.body.instructions) || [];
+      const at = ins.findIndex((i) => i.address === ip);
+      check('disassemble returns the requested window around the frame\'s pc',
+            !!ip && dis.success && ins.length === 12 && at === 4 && ins[at].instruction.length > 0,
+            JSON.stringify(ins.slice(Math.max(0, at - 1), at + 2)));
+      const addrs = ins.map((i) => BigInt(i.address));
+      check('instruction addresses are strictly increasing', addrs.every((a, i) => i === 0 || a > addrs[i - 1]));
+      check('instructions carry their source line',
+            ins.some((i) => i.location && i.location.path === fixturePath && i.line === target),
+            JSON.stringify(ins.filter((i) => i.location)));
+      const before = await c.request('disassemble', { memoryReference: ip || '0x0', instructionOffset: -100000, instructionCount: 3 });
+      check('a window before the program is padded with invalid entries',
+            before.success && before.body.instructions.length === 3 &&
+            before.body.instructions.every((i) => i.presentationHint === 'invalid'));
+      const bogus = await c.request('disassemble', { memoryReference: '0x7fff00000000', instructionCount: 1 });
+      check('an unknown memory reference is refused', bogus.success === false);
+      c.clearMsgs();
+      await c.request('next', { threadId: 1, granularity: 'instruction' });
+      const istop = await c.event('stopped', 10000).catch(() => null);
+      const fi = await topFrame();
+      check('an instruction step moves one opcode, not one line',
+            !!istop && istop.body.reason === 'step' && fi.line === target &&
+            BigInt(fi.instructionPointerReference) > BigInt(ip),
+            `${ip} -> ${fi.instructionPointerReference} line ${fi.line}`);
+    }
     await c.request('continue', { threadId: 1 });
     await waitFor(() => out.includes('Result = 50'), 10000);
     await setBp({ line: target, condition: 'no_such_thing > 1' });

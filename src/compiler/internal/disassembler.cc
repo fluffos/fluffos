@@ -1093,6 +1093,27 @@ static nlohmann::json prog_details_json(program_t* prog, int flags) {
   return p;
 }
 
+nlohmann::json disassemble_program_rows(program_t* prog) {
+  nlohmann::json fns = nlohmann::json::array();
+  fns.push_back({{"sig", ""}, {"name", ""}, {"instructions", nlohmann::json::array()}});
+  DisSink sink;
+  sink.fns = &fns;
+  sink.cur = &fns.back()["instructions"];
+  disassemble(sink, prog->program, 0, prog->program_size, prog);
+  nlohmann::json rows = nlohmann::json::array();
+  for (auto& fn : fns) {
+    bool first = true;
+    for (auto& row : fn["instructions"]) {
+      if (first && fn["name"].is_string() && !fn["name"].get<std::string>().empty()) {
+        row["sym"] = fn["name"];
+      }
+      first = false;
+      rows.push_back(std::move(row));
+    }
+  }
+  return rows;
+}
+
 static void collect_programs_json(program_t* prog, int flags, nlohmann::json& out) {
   out.push_back(prog_details_json(prog, flags));
   for (int i = 0; i < prog->num_inherited; i++) {

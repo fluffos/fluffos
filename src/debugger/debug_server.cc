@@ -112,6 +112,8 @@ djson capabilities() {
       {"supportsEvaluateForHovers", true},
       {"supportsConditionalBreakpoints", true},
       {"supportsLogPoints", true},
+      {"supportsDisassembleRequest", true},
+      {"supportsSteppingGranularity", true},
       {"exceptionBreakpointFilters",
        djson::array({djson{{"filter", "uncaught"},
                            {"label", "Uncaught LPC Errors"},
@@ -135,9 +137,10 @@ void arm_pause(const char* reason, const char* desc) {
   update_flags();
 }
 
-void arm_step(StepMode mode) {
+void arm_step(StepMode mode, bool instruction) {
   auto& s = g_session;
   s.step_mode = mode;
+  s.step_instruction = instruction;
   s.step_depth = csp - &control_stack[0];
   s.step_file = nullptr;
   s.step_line = 0;
@@ -281,9 +284,22 @@ void handle_request(const djson& msg) try {
       send_response(msg, false, nullptr, "not stopped");
     } else {
       arm_step(cmd == "next" ? StepMode::kOver
-                             : (cmd == "stepIn" ? StepMode::kIn : StepMode::kOut));
+                             : (cmd == "stepIn" ? StepMode::kIn : StepMode::kOut),
+               args.is_object() && args.value("granularity", "") == "instruction");
       send_response(msg, true, djson::object(), nullptr);
       s.resume = true;
+    }
+  } else if (cmd == "disassemble") {
+    if (!s.stopped) {
+      send_response(msg, false, nullptr, "not stopped");
+    } else {
+      std::string err;
+      djson body = disassemble_request(args, err);
+      if (err.empty()) {
+        send_response(msg, true, std::move(body), nullptr);
+      } else {
+        send_response(msg, false, nullptr, err.c_str());
+      }
     }
   } else if (cmd == "stackTrace") {
     if (!s.stopped) {
@@ -470,6 +486,8 @@ void detach_client(bool close_socket) {
   s.authed = false;
   s.handles.clear();
   eval_cache_clear();  // frees programs only; runs no LPC
+  s.prog_ids.clear();
+  s.id_progs.clear();
   if (s.stopped) {
     // Never leave the mud frozen because the client went away.
     s.resume = true;
@@ -688,6 +706,8 @@ void lpc_debugger_instruction_hook() {
       stop = true;
     } else if (s.step_mode == dbg::StepMode::kIn && d > s.step_depth) {
       stop = true;  // stepped into a callee
+    } else if (d == s.step_depth && s.step_mode != dbg::StepMode::kOut && s.step_instruction) {
+      stop = true;  // granularity "instruction": every opcode is a step
     } else if (d == s.step_depth && s.step_mode != dbg::StepMode::kOut) {
       const char* file;
       int line;
@@ -736,6 +756,7 @@ void lpc_debugger_on_program_loaded(program_t* prog) {
 
 void lpc_debugger_on_program_freed(program_t* prog) {
   dbg::breakpoints_on_program_freed(prog);
+  dbg::program_ids_forget(prog);
   auto it = dbg::g_local_names.find(prog);
   if (it != dbg::g_local_names.end()) {
     lpc_local_names_t** table = it->second;

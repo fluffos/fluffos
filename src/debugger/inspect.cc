@@ -33,6 +33,7 @@
 #include "vm/internal/base/vm_stack.h"  // sp, push_svalue
 #include "vm/internal/apply.h"          // ORIGIN_DRIVER
 #include "compiler/internal/compiler.h"  // compile_file, g_compile, compiler_diags
+#include "compiler/internal/disassembler.h"  // disassemble_program_rows
 
 #include "debugger/debug_hook.h"
 #include "debugger/debugger.h"
@@ -668,6 +669,11 @@ djson render_frame(int id, const FrameRegs& f) {
                  {"source", {{"name", base}, {"path", path}}},
                  {"line", line},
                  {"column", 1}};
+  // A caller's saved pc is its return address: point into the call instead.
+  std::string const ip = instruction_reference(f.prog, f.top ? f.pc_ : f.pc_ - 1);
+  if (!ip.empty()) {
+    frame["instructionPointerReference"] = ip;
+  }
   short kind = frame_kind(f.entry->framekind);
   if (kind == FRAME_CATCH || kind == FRAME_FAKE) {
     frame["presentationHint"] = "subtle";
@@ -1396,6 +1402,132 @@ djson evaluate_request(const djson& args, std::string& err) {
     send_event("invalidated", {{"areas", djson::array({"variables"})}});
   }
   return body;
+}
+
+// ---------------------------------------------------------------------------
+// Disassembly (DESIGN.md 18.6)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+uint64_t program_base(program_t* prog) {
+  auto& s = g_session;
+  auto it = s.prog_ids.find(prog);
+  uint32_t id;
+  if (it != s.prog_ids.end()) {
+    id = it->second;
+  } else {
+    id = s.next_prog_id++;
+    s.prog_ids[prog] = id;
+    s.id_progs[id] = prog;
+  }
+  return static_cast<uint64_t>(id) << 32;
+}
+
+std::string hex_address(uint64_t a) {
+  char buf[32];
+  snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(a));
+  return buf;
+}
+
+}  // namespace
+
+std::string instruction_reference(program_t* prog, const char* addr) {
+  if (!prog || !addr || addr < prog->program || addr >= prog->program + prog->program_size) {
+    return std::string();
+  }
+  return hex_address(program_base(prog) + static_cast<uint64_t>(addr - prog->program));
+}
+
+void program_ids_forget(const program_t* prog) {
+  auto& s = g_session;
+  auto it = s.prog_ids.find(prog);
+  if (it != s.prog_ids.end()) {
+    s.id_progs.erase(it->second);
+    s.prog_ids.erase(it);
+  }
+}
+
+djson disassemble_request(const djson& args, std::string& err) {
+  auto& s = g_session;
+  std::string const ref = args.contains("memoryReference") && args["memoryReference"].is_string()
+                              ? args["memoryReference"].get<std::string>()
+                              : std::string();
+  char* end = nullptr;
+  errno = 0;
+  unsigned long long const base = strtoull(ref.c_str(), &end, 16);
+  if (ref.empty() || errno != 0 || !end || *end != '\0') {
+    err = "bad memoryReference";
+    return nullptr;
+  }
+  // Signed byte offset, then instruction offset, from that anchor.
+  int64_t const anchor = static_cast<int64_t>(base) + json_arg_int(args, "offset", 0);
+  int const ioff = json_arg_int(args, "instructionOffset", 0);
+  int const count = std::min(json_arg_int(args, "instructionCount", 0), 10000);
+  auto it = s.id_progs.find(static_cast<uint32_t>(static_cast<uint64_t>(anchor) >> 32));
+  if (anchor < 0 || it == s.id_progs.end()) {
+    err = "unknown memoryReference (the program was freed or never shown)";
+    return nullptr;
+  }
+  program_t* prog = it->second;
+  uint64_t const pbase = static_cast<uint64_t>(anchor) & ~0xffffffffull;
+  int64_t const aoff = static_cast<int64_t>(static_cast<uint64_t>(anchor) & 0xffffffffull);
+
+  djson const rows = disassemble_program_rows(prog);
+  int64_t const nrows = static_cast<int64_t>(rows.size());
+  // The row containing the anchor: the last one starting at or before it.
+  int64_t at = 0;
+  for (int64_t i = 0; i < nrows; i++) {
+    if (rows[i].value("a", static_cast<int64_t>(0)) > aoff) {
+      break;
+    }
+    at = i;
+  }
+
+  djson out = djson::array();
+  std::string last_file;
+  int last_line = -1;
+  for (int64_t k = 0; k < count; k++) {
+    int64_t const i = at + ioff + k;
+    if (i < 0 || i >= nrows) {
+      // DAP: always return instructionCount entries; fill outside the
+      // program with invalid ones at unique, ordered addresses.
+      uint64_t const a = i < 0 ? pbase - static_cast<uint64_t>(-i)
+                               : pbase + prog->program_size + static_cast<uint64_t>(i - nrows);
+      out.push_back({{"address", hex_address(a)}, {"instruction", ""},
+                     {"presentationHint", "invalid"}});
+      continue;
+    }
+    const djson& r = rows[i];
+    std::string text = r.value("m", "");
+    std::string const ops = r.value("o", "");
+    if (!ops.empty()) {
+      text += " " + ops;
+    }
+    std::string bytes = r.value("x", "");
+    while (!bytes.empty() && bytes.back() == ' ') {
+      bytes.pop_back();
+    }
+    djson ins = {{"address", hex_address(pbase + r.value("a", static_cast<uint64_t>(0)))},
+                 {"instructionBytes", bytes},
+                 {"instruction", text}};
+    if (r.contains("sym")) {
+      ins["symbol"] = r["sym"];
+    }
+    if (r.contains("f") && r.contains("l")) {
+      std::string const file = r["f"].get<std::string>();
+      int const line = r["l"].get<int>();
+      if (file != last_file || line != last_line) {
+        std::string path = "/" + file;
+        ins["location"] = {{"name", path.substr(path.rfind('/') + 1)}, {"path", path}};
+        ins["line"] = line;
+        last_file = file;
+        last_line = line;
+      }
+    }
+    out.push_back(std::move(ins));
+  }
+  return djson{{"instructions", out}};
 }
 
 }  // namespace dbg

@@ -193,6 +193,7 @@ struct Session {
   intptr_t step_depth = 0;
   const char* step_file = nullptr;  // shared-string ptr from prog->strings
   int step_line = 0;
+  bool step_instruction = false;  // granularity "instruction": stop on the next opcode
 
   bool break_uncaught = false;
   bool break_all = false;
@@ -204,6 +205,14 @@ struct Session {
   // canonical path ("std/room", extension-blind, no leading '/') -> bps
   std::map<std::string, std::vector<SrcBp>> bps;
   std::vector<FuncBp> fbps;                 // function breakpoints
+
+  // ---- disassembly (DESIGN.md 18.6) ----
+  // A memory reference is (program id << 32) | bytecode offset. Ids are
+  // handed out on first use and dropped when the program is freed, so a
+  // stale reference finds nothing rather than a reused program_t address.
+  std::unordered_map<const program_t*, uint32_t> prog_ids;
+  std::unordered_map<uint32_t, program_t*> id_progs;
+  uint32_t next_prog_id = 1;
   std::unordered_map<char*, int> bp_addrs;  // live code address -> bp id
   std::unordered_map<program_t*, std::vector<char*>> bp_by_prog;
   // bp id -> the owning SrcBp, for the instruction hook's hit-count check.
@@ -315,6 +324,10 @@ bool evaluate_in_frame(int frame_id, const std::string& expr, svalue_t* out, std
 bool lpc_value_is_true(const svalue_t* v);
 djson evaluate_request(const djson& args, std::string& err);  // DAP evaluate
 void eval_cache_clear();
+// "0x..." memory reference for a bytecode address in `prog`.
+std::string instruction_reference(program_t* prog, const char* addr);
+void program_ids_forget(const program_t* prog);
+djson disassemble_request(const djson& args, std::string& err);
 djson build_objects_list(const std::string& filter, int start, int count);
 djson build_object_info(const std::string& name);
 djson build_file_list(const std::string& path);
