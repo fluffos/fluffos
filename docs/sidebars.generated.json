@@ -3997,6 +3997,12 @@
       },
       {
         "type": "doc",
+        "id": "cli/lpcshell",
+        "key": "cli/lpcshell",
+        "label": "lpcshell — interactive LPC shell"
+      },
+      {
+        "type": "doc",
         "id": "cli/symbol",
         "key": "cli/symbol",
         "label": "symbol — LPC inspector"

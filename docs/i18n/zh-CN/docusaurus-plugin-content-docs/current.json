@@ -2687,6 +2687,10 @@
     "message": "lpcc — LPC compiler",
     "description": "The label for the doc item 'lpcc — LPC compiler' in sidebar 'docs', linking to the doc cli/lpcc"
   },
+  "sidebar.docs.doc.cli/lpcshell": {
+    "message": "lpcshell — interactive LPC shell",
+    "description": "The label for the doc item 'lpcshell — interactive LPC shell' in sidebar 'docs', linking to the doc cli/lpcshell"
+  },
   "sidebar.docs.doc.cli/symbol": {
     "message": "symbol — LPC inspector",
     "description": "The label for the doc item 'symbol — LPC inspector' in sidebar 'docs', linking to the doc cli/symbol"
