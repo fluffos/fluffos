@@ -502,6 +502,41 @@ async function main() {
   check('fluffos_objects finds the loaded master object',
         objs.body.objects.some((o) => o.name === '/single/master'), JSON.stringify(objs.body));
 
+  // The VS Code "LPC Objects" view (tools/vscode-lpc-debug/objects_view.js),
+  // driven against this driver through a stub of the vscode classes it uses.
+  {
+    const { createObjectsView } = require('./vscode-lpc-debug/objects_view');
+    class TreeItem { constructor(label, collapsibleState) { this.label = label; this.collapsibleState = collapsibleState; } }
+    const fakeVscode = {
+      EventEmitter: class { constructor() { this.event = () => {}; } fire() {} },
+      TreeItem,
+      TreeItemCollapsibleState: { None: 0, Collapsed: 1 },
+      ThemeIcon: class { constructor(id) { this.id = id; } },
+      Uri: { file: (f) => ({ fsPath: f }) },
+    };
+    const session = { customRequest: async (cmd, a) => (await c.request(cmd, a)).body };
+    const view = createObjectsView(fakeVscode, { session: () => session, toLocal: (p) => '/local' + p });
+    view.setFilter('single/master');
+    const roots = await view.provider.getChildren();
+    const master = roots.find((n) => n.name === '/single/master');
+    check('the objects view lists filtered objects', !!master && master.item.collapsibleState === 1,
+          JSON.stringify(roots.map((n) => n.item.label)));
+    const kids = master ? await view.provider.getChildren(master) : [];
+    const vars = kids.find((n) => String(n.item.label).startsWith('variables'));
+    const varKids = vars ? await view.provider.getChildren(vars) : [];
+    check('expanding an object shows its program (openable) and variables',
+          kids.length >= 2 && kids[0].item.label === 'program /single/master.lpc' &&
+          kids[0].item.command && kids[0].item.command.arguments[0].fsPath === '/local/single/master.lpc' &&
+          varKids.some((v) => v.item.label === 'has_error'),
+          JSON.stringify(kids.map((k) => k.item.label)));
+    view.setFilter('');
+    const all = await view.provider.getChildren();
+    check('an unfiltered object list pages with a "more" node',
+          all.length > 1 && (all[all.length - 1].kind === 'more' || all.length < 200),
+          `${all.length} nodes`);
+    view.dispose();
+  }
+
   const files = await c.request('fluffos_files', { path: '/single' });
   check('fluffos_files lists testsuite/single', files.body.files.length > 0);
 

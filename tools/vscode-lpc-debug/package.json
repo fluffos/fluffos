@@ -1,7 +1,7 @@
 {
   "name": "fluffos-lpc-debug",
   "displayName": "FluffOS LPC Debugger",
-  "description": "Attach to a running FluffOS driver's WebSocket LPC debugger: breakpoints, stepping, call stack, and variable inspection for LPC.",
+  "description": "Attach to a running FluffOS driver's LPC debugger: breakpoints (conditional, logpoints, function), stepping, call stack, variables, evaluate, disassembly, and a browser for loaded objects.",
   "version": "0.1.0",
   "publisher": "fluffos",
   "license": "MIT",
@@ -18,7 +18,8 @@
   ],
   "main": "./extension.js",
   "activationEvents": [
-    "onDebugResolve:fluffos"
+    "onDebugResolve:fluffos",
+    "onView:fluffosObjects"
   ],
   "contributes": {
     "breakpoints": [
@@ -46,7 +47,7 @@
               },
               "port": {
                 "type": "number",
-                "description": "The driver's \"debugger port\" (see the config file)."
+                "description": "The driver's \"debugger port\" (websocket; see the config file). For \"debugger tcp port\", use a plain \"debugServer\" launch configuration instead -- no extension needed."
               },
               "token": {
                 "type": "string",
@@ -66,6 +67,16 @@
               "breakOnAttach": {
                 "type": "boolean",
                 "description": "Break on uncaught LPC errors as soon as the session attaches.",
+                "default": true
+              },
+              "tls": {
+                "type": "boolean",
+                "description": "Connect with wss:// (the driver has \"debugger tls\" set).",
+                "default": false
+              },
+              "rejectUnauthorized": {
+                "type": "boolean",
+                "description": "With tls: verify the driver's certificate. Turn off for a self-signed one.",
                 "default": true
               }
             }
@@ -100,6 +111,76 @@
           }
         ]
       }
-    ]
+    ],
+    "views": {
+      "debug": [
+        {
+          "id": "fluffosObjects",
+          "name": "LPC Objects",
+          "when": "debugType == 'fluffos'"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "fluffos.objects.refresh",
+        "title": "Refresh",
+        "icon": "$(refresh)",
+        "category": "FluffOS"
+      },
+      {
+        "command": "fluffos.objects.filter",
+        "title": "Filter Objects...",
+        "icon": "$(filter)",
+        "category": "FluffOS"
+      },
+      {
+        "command": "fluffos.objects.pin",
+        "title": "Auto-refresh (pin)",
+        "icon": "$(pin)",
+        "category": "FluffOS"
+      },
+      {
+        "command": "fluffos.objects.unpin",
+        "title": "Stop auto-refresh",
+        "icon": "$(pinned)",
+        "category": "FluffOS"
+      },
+      {
+        "command": "fluffos.objects.more",
+        "title": "Show more objects",
+        "category": "FluffOS"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "fluffos.objects.filter",
+          "when": "view == fluffosObjects",
+          "group": "navigation@1"
+        },
+        {
+          "command": "fluffos.objects.pin",
+          "when": "view == fluffosObjects && !fluffos.objectsPinned",
+          "group": "navigation@2"
+        },
+        {
+          "command": "fluffos.objects.unpin",
+          "when": "view == fluffosObjects && fluffos.objectsPinned",
+          "group": "navigation@2"
+        },
+        {
+          "command": "fluffos.objects.refresh",
+          "when": "view == fluffosObjects",
+          "group": "navigation@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "fluffos.objects.more",
+          "when": "false"
+        }
+      ]
+    }
   }
 }

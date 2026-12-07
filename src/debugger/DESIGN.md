@@ -901,7 +901,9 @@ that want inspection without code execution.
 
 ### 18.6 Editor and transport extras
 
-**Status.** Disassembly is DONE: memory references are `(program id << 32) | offset`, with ids
+**Status.** All four items are DONE. The Objects view is `tools/vscode-lpc-debug/objects_view.js`,
+written against an injected `vscode` so `dap-smoke.js` drives the real provider against a running
+driver. Disassembly is DONE: memory references are `(program id << 32) | offset`, with ids
 handed out on first use and dropped when the program is freed (a stale reference is refused, never
 resolved against a reused address); the rows come from the disassembler's JSON backend
 (`disassemble_program_rows()`), so there is still one decoder. `next`/`stepIn` with

@@ -16,8 +16,10 @@
 
 const vscode = require('vscode');
 const net = require('net');
+const tls = require('tls');
 const crypto = require('crypto');
 const path = require('path');
+const { createObjectsView } = require('./objects_view');
 
 // ---- tiny websocket client (RFC6455 client side, no deps) ---------------
 // Same minimal implementation as tools/dap-smoke.js / tools/dap-ws-bridge.js
@@ -227,9 +229,13 @@ class FluffosDebugAdapter {
 
   _connect(firstMessage) {
     const { host, port } = this.config;
-    this.outputChannel.appendLine(`Connecting to ${host}:${port} ...`);
-    const sock = net.connect(port, host);
-    sock.once('connect', () => {
+    const secure = !!this.config.tls;
+    this.outputChannel.appendLine(`Connecting to ${secure ? 'wss' : 'ws'}://${host}:${port} ...`);
+    const sock = secure
+      ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host,
+                      rejectUnauthorized: this.config.rejectUnauthorized !== false })
+      : net.connect(port, host);
+    sock.once(secure ? 'secureConnect' : 'connect', () => {
       this.ws = new WSClient(sock, host, port);
       this.ws.onFrame = (payload) => {
         let msg;
@@ -276,10 +282,20 @@ class FluffosDebugAdapter {
   }
 }
 
+// Adapters by session id, for the objects view's path mapping.
+const adapters = new Map();
+
 class FluffosDebugAdapterDescriptorFactory {
   createDebugAdapterDescriptor(session) {
-    return new vscode.DebugAdapterInlineImplementation(new FluffosDebugAdapter(session.configuration));
+    const adapter = new FluffosDebugAdapter(session.configuration);
+    adapters.set(session.id, adapter);
+    return new vscode.DebugAdapterInlineImplementation(adapter);
   }
+}
+
+function fluffosSession() {
+  const s = vscode.debug.activeDebugSession;
+  return s && s.type === 'fluffos' ? s : undefined;
 }
 
 class FluffosConfigurationProvider {
@@ -304,9 +320,47 @@ class FluffosConfigurationProvider {
 }
 
 function activate(context) {
+  const objects = createObjectsView(vscode, {
+    session: fluffosSession,
+    toLocal: (p) => {
+      const s = fluffosSession();
+      const a = s && adapters.get(s.id);
+      return a ? a.mapper.toLocal(p) : undefined;
+    },
+  });
+  const setPinned = (pinned) => {
+    objects.setPinned(pinned);
+    vscode.commands.executeCommand('setContext', 'fluffos.objectsPinned', pinned);
+  };
   context.subscriptions.push(
     vscode.debug.registerDebugConfigurationProvider('fluffos', new FluffosConfigurationProvider()),
-    vscode.debug.registerDebugAdapterDescriptorFactory('fluffos', new FluffosDebugAdapterDescriptorFactory())
+    vscode.debug.registerDebugAdapterDescriptorFactory('fluffos', new FluffosDebugAdapterDescriptorFactory()),
+    vscode.window.registerTreeDataProvider('fluffosObjects', objects.provider),
+    vscode.commands.registerCommand('fluffos.objects.refresh', () => objects.refresh()),
+    vscode.commands.registerCommand('fluffos.objects.more', () => objects.more()),
+    vscode.commands.registerCommand('fluffos.objects.pin', () => setPinned(true)),
+    vscode.commands.registerCommand('fluffos.objects.unpin', () => setPinned(false)),
+    vscode.commands.registerCommand('fluffos.objects.filter', async () => {
+      const f = await vscode.window.showInputBox({
+        prompt: 'Show objects whose name contains (empty for all)',
+        value: objects.filter,
+      });
+      if (f !== undefined) objects.setFilter(f);
+    }),
+    vscode.debug.onDidStartDebugSession(() => objects.refresh()),
+    vscode.debug.onDidChangeActiveDebugSession(() => objects.refresh()),
+    vscode.debug.onDidTerminateDebugSession((s) => {
+      adapters.delete(s.id);
+      objects.refresh();
+    }),
+    vscode.debug.registerDebugAdapterTrackerFactory('fluffos', {
+      createDebugAdapterTracker: () => ({
+        onDidSendMessage: (m) => {
+          if (m && m.type === 'event' && m.event === 'stopped') objects.refresh();
+        },
+      }),
+    }),
+    { dispose: () => objects.dispose() }
   );
 }
 

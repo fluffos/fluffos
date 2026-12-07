@@ -1,7 +1,9 @@
 # FluffOS LPC Debugger (VS Code)
 
 Attach VS Code to a running FluffOS driver's WebSocket LPC debugger:
-breakpoints, single-stepping, call stack, and variable inspection for LPC.
+breakpoints (conditional, logpoints, function breakpoints), stepping,
+call stack (async functions parked on an `await` show as threads),
+variables, evaluate/watch, disassembly, and an "LPC Objects" view.
 See `src/debugger/DESIGN.md` for the driver-side architecture.
 
 This extension is a thin bridge — the driver speaks the [Debug Adapter
@@ -57,17 +59,38 @@ panel):
 | `token` | Shared secret, if the driver sets `debugger password`. |
 | `remoteRoot` | The mudlib-absolute root the driver's paths are relative to (usually `/`). |
 | `localRoot` | The local folder that mirrors `remoteRoot` — defaults to the workspace root. |
+| `tls` | Connect with `wss://` (the driver sets `debugger tls`). |
+| `rejectUnauthorized` | With `tls`: set to `false` for a self-signed certificate. |
 
 Set a breakpoint in an `.lpc`/`.c` file and start the "Attach to FluffOS"
 configuration. Breakpoints set before attaching are sent once the session
 initializes; breakpoints on a file the driver hasn't loaded yet stay
 "unverified" until it is.
 
+### LPC Objects view
+
+While a session is active, the Run and Debug panel shows **LPC Objects**:
+every loaded object (200 at a time, filterable from the view's title bar),
+each expandable to its program (click to open it), inherits and variables.
+It works while the mud is running; it refreshes at every stop, on demand,
+or every two seconds when pinned.
+
 ## Non-VS-Code clients
+
+With `debugger tcp port` set, the driver speaks standard DAP framing over
+plain TCP and any client can connect directly -- in VS Code too, with no
+extension, via a `debugServer` configuration (any debug type works, since
+`debugServer` bypasses the adapter):
+
+```json
+{ "type": "node", "request": "attach", "name": "FluffOS (TCP)", "debugServer": 4712 }
+```
+
+For a stdio-only client and a websocket-only driver, use the bridge:
 
 Because the driver speaks plain DAP, any DAP-capable editor works too. For
 one that expects the standard stdio transport (`nvim-dap`, for example)
-rather than a raw WebSocket, point it at
+rather than a raw WebSocket, you can also point it at
 [`tools/dap-ws-bridge.js`](../dap-ws-bridge.js):
 
 ```lua
