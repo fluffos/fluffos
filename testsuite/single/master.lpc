@@ -295,6 +295,13 @@ string *epilog(int) {
   debug_message("LPCSHELL_PREDEFINED\n");
 #endif
 
+#ifdef __DRIVER_TOOL__
+  // The same proof for __DRIVER_TOOL__, which every tool binary that boots
+  // the mudlib defines (lpcc, symbol, lpcshell). The live driver does not,
+  // and the testsuite run fails if this marker ever shows up in it.
+  debug_message("DRIVER_TOOL_PREDEFINED\n");
+#endif
+
   items = update_file(CONFIG_DIR + "/preload");
   return items;
 }

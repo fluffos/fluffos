@@ -512,11 +512,16 @@ int main(int argc, char** argv) try {
   // master does not exist until vm_start() loads it, and vm_start() runs
   // preload_objects() -> master::epilog() in the same breath, so there is
   // no window in between from which to apply to it. A predefine registered
-  // here is in place when vm_start() compiles the master -- add_predefines()
-  // (vm.cc, called from vm_start) only ever adds to the table, never clears
-  // it, so this survives. Defined to 1 so both `#ifdef __LPCSHELL__` and
-  // `#if __LPCSHELL__` work.
+  // here is in place when vm_start() compiles the master: the driver's own
+  // predefines were registered by init_main() above (vm_init() ->
+  // add_predefines()), and nothing clears the table afterwards. Defined to
+  // 1 so both `#ifdef __LPCSHELL__` and `#if __LPCSHELL__` work.
   add_predefine("__LPCSHELL__", -1, "1");
+
+  // The same signal under the name every tool binary shares (lpcc, symbol,
+  // the fuzz harnesses), so a mudlib can test one symbol for "not a live
+  // driver" and keep __LPCSHELL__ for what is specific to the shell.
+  add_predefine("__DRIVER_TOOL__", -1, "1");
 
   vm_start();
   current_object = master_ob;

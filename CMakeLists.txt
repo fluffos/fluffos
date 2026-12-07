@@ -126,7 +126,7 @@ add_test(NAME testsuite
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
 set_tests_properties(testsuite PROPERTIES
         PASS_REGULAR_EXPRESSION "Checks succeeded\\."
-        FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\]"
+        FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\];DRIVER_TOOL_PREDEFINED"
         TIMEOUT 600
         LABELS "testsuite"
         RESOURCE_LOCK "fluffos_external_ports")
@@ -198,6 +198,27 @@ set_tests_properties(lpcshell-predefine PROPERTIES
         PASS_REGULAR_EXPRESSION "LPCSHELL_PREDEFINED"
         TIMEOUT 120
         LABELS "lpcshell")
+
+# Every tool binary that boots the mudlib also predefines __DRIVER_TOOL__,
+# the one name a mudlib tests for "not a live driver" whichever tool it is.
+# single/master.lpc's epilog() prints this marker under the guard; the
+# `testsuite` run above fails on the same marker, which pins that the live
+# driver does NOT define it.
+add_test(NAME driver-tool-predefine-lpcshell
+        COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/eval.lpcs
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+add_test(NAME driver-tool-predefine-lpcc
+        COMMAND $<TARGET_FILE:lpcc> etc/config.test single/void.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+add_test(NAME driver-tool-predefine-symbol
+        COMMAND $<TARGET_FILE:symbol> etc/config.test single/void.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(driver-tool-predefine-lpcshell
+                     driver-tool-predefine-lpcc
+                     driver-tool-predefine-symbol PROPERTIES
+        PASS_REGULAR_EXPRESSION "DRIVER_TOOL_PREDEFINED"
+        TIMEOUT 120
+        LABELS "tools")
 
 # Regression guard for a heap-use-after-free at clean process exit: a
 # statement that compiles successfully but produces a warning WITH an

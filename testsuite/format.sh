@@ -29,6 +29,10 @@
 # extension, so a genuine C file has to be excluded by path or the LPC
 # formatter reformats it. A future C helper under testsuite/ needs the same.
 #
+# testsuite/log/ is runtime output, not corpus: `symbol` writes its dumps
+# there as log/symbol/*.lpc (the ctest `driver-tool-predefine-symbol` runs
+# it), and those are not LPC source. The whole directory is pruned.
+#
 # Every write is guarded by format-corpus.mjs: a file is only touched if
 # the input lexes cleanly (no unterminated string/char/template/comment/
 # text block) and the output is token-sequence-equivalent to the input
@@ -53,6 +57,7 @@ cd -- "${REPO_ROOT}"
 EXCLUDE_ARGS=()
 for x in "${EXCLUDES[@]}"; do EXCLUDE_ARGS+=(-e "${x}"); done
 
-find testsuite \( -name '*.lpc' -o -name '*.c' \) -type f | sort |
+find testsuite -path testsuite/log -prune -o \
+  \( -name '*.lpc' -o -name '*.c' \) -type f -print | sort |
   grep -Fxv "${EXCLUDE_ARGS[@]}" |
   node "${REPO_ROOT}/tools/lpc-syntax/bin/format-corpus.mjs" "$@"
