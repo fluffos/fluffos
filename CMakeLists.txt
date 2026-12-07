@@ -199,6 +199,22 @@ set_tests_properties(lpcshell-predefine PROPERTIES
         TIMEOUT 120
         LABELS "lpcshell")
 
+# Which inputs lpcshell takes for a session-variable declaration
+# (MatchSingleDeclaration, main_lpcshell.cc). An assignment to a variable
+# whose name begins with a type keyword used to read as a declaration of the
+# rest of the name: `interval = 5;` declared and assigned `erval`, leaving
+# `interval` at its old value. And `int a = 1, b2 = 2;` used to fail with
+# "Undefined variable 'b2'" while still registering `a`; it now runs as a
+# statement, so `a` is a local and the last input does not know it.
+add_test(NAME lpcshell-declarations
+        COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/declarations.lpcs
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(lpcshell-declarations PROPERTIES
+        PASS_REGULAR_EXPRESSION "PREFIX_OK.*POINTER_OK.*NESTED_COMMA_OK.*Undefined variable 'a'"
+        FAIL_REGULAR_EXPRESSION "_BAD;Undefined variable 'b2'"
+        TIMEOUT 120
+        LABELS "lpcshell")
+
 # Regression guard for a heap-use-after-free at clean process exit: a
 # statement that compiles successfully but produces a warning WITH an
 # attached fix-it (compiler_pending_fixits -> Diagnostic::fixits, a

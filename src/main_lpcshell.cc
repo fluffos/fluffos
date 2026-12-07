@@ -205,15 +205,67 @@ struct Session {
   }
 };
 
+// True when `text` holds a ',' outside every bracket, string and character
+// literal -- the separator of a multi-variable declaration, as opposed to
+// one inside the initializer (`f(1, 2)`, `({ 1, 2 })`, `"a, b"`).
+bool HasTopLevelComma(const std::string& text) {
+  int depth = 0;
+  char quote = 0;
+  for (size_t i = 0; i < text.size(); i++) {
+    char const c = text[i];
+    if (quote) {
+      if (c == '\\') {
+        i++;
+      } else if (c == quote) {
+        quote = 0;
+      }
+      continue;
+    }
+    switch (c) {
+      case '"':
+      case '\'':
+        quote = c;
+        break;
+      case '(':
+      case '[':
+      case '{':
+        depth++;
+        break;
+      case ')':
+      case ']':
+      case '}':
+        depth--;
+        break;
+      case ',':
+        if (depth == 0) return true;
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
 // Recognizes a single-variable declaration line: `<type> [*] name [= rest];`
 // Returns true and fills `name`/`rest_stmt` (the same statement with the
 // leading type keyword stripped, so it becomes a plain assignment/no-op
 // targeting a global instead of redeclaring a function-local) on match.
+//
+// The type keyword has to END before the name starts -- whitespace or a
+// '*' between them -- or an assignment to a variable whose name merely
+// begins with one (`interval = 5;`, `objects = ({});`) reads as a
+// declaration of what is left of the name (`erval`, `s`).
+//
+// A declaration of several variables (`int a = 1, b = 2;`) is not a single
+// declaration: stripping its type would leave `a = 1, b = 2;`, which
+// assigns an undeclared `b`. It is left alone and runs as an ordinary
+// statement, declaring locals, exactly like `int a, b;`.
 bool MatchSingleDeclaration(const std::string& stmt, std::string* name, std::string* rest_stmt) {
   static const std::regex re(
-      R"(^\s*(?:int|float|string|object|mixed|mapping|function|buffer)\s*\*?\s*([A-Za-z_]\w*)\s*(=.*)?;\s*$)");
+      R"(^\s*(?:int|float|string|object|mixed|mapping|function|buffer)(?:\s+|\s*\*\s*)([A-Za-z_]\w*)\s*(=.*)?;\s*$)");
   std::smatch m;
   if (!std::regex_match(stmt, m, re)) return false;
+  if (m[2].matched && HasTopLevelComma(m[2].str())) return false;
   *name = m[1].str();
   *rest_stmt = m[2].matched ? (*name + " " + m[2].str() + ";") : (*name + ";");
   return true;
