@@ -24,6 +24,7 @@ const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const tls = require('tls');
 const { spawn } = require('child_process');
 
 const repoRoot = path.resolve(__dirname, '..');
@@ -42,6 +43,8 @@ const BP_LINE = (() => {
 })();
 const DEBUGGER_PORT = 47110;
 const DEBUGGER_PASSWORD = 'dap-smoke-secret';
+const DEBUGGER_TCP_PORT = 47112;  // 'debugger tcp port': Content-Length framing
+const DEBUGGER_TLS_PORT = 47113;  // second boot: 'debugger tls'
 
 // ---- tiny websocket client (RFC6455 client side, no deps) ---------------
 
@@ -172,6 +175,83 @@ function rawUpgrade(port, subprotocol, extraHeaders) {
   });
 }
 
+// DAP base-protocol framing over a plain socket ('debugger tcp port'); the
+// same onFrame/sendText/close surface as WSClient so DapClient runs over
+// either transport.
+class TcpClient {
+  constructor(socket) {
+    this.sock = socket;
+    this.buf = Buffer.alloc(0);
+    this._onFrame = null;
+    this._pending = [];
+    this.onClose = () => {};
+    socket.on('data', (d) => this.feed(d));
+    socket.on('close', () => this.onClose());
+    socket.on('error', () => this.onClose());
+  }
+  feed(d) {
+    this.buf = Buffer.concat([this.buf, d]);
+    for (;;) {
+      const end = this.buf.indexOf('\r\n\r\n');
+      if (end === -1) return;
+      const m = /content-length:\s*(\d+)/i.exec(this.buf.slice(0, end).toString('latin1'));
+      if (!m) throw new Error('bad DAP header from driver');
+      const len = parseInt(m[1], 10);
+      if (this.buf.length < end + 4 + len) return;
+      const payload = this.buf.slice(end + 4, end + 4 + len);
+      this.buf = this.buf.slice(end + 4 + len);
+      if (this._onFrame) this._onFrame(payload);
+      else this._pending.push(payload);
+    }
+  }
+  get onFrame() { return this._onFrame; }
+  set onFrame(fn) {
+    this._onFrame = fn;
+    const q = this._pending;
+    this._pending = [];
+    for (const payload of q) fn(payload);
+  }
+  sendText(str) {
+    const body = Buffer.from(str, 'utf8');
+    this.sock.write(Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]));
+  }
+  close() { try { this.sock.destroy(); } catch (_) {} }
+}
+
+function connectTCP(port) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1', () => resolve(new TcpClient(sock)));
+    sock.on('error', reject);
+  });
+}
+
+// Sends raw bytes and resolves to whatever came back before the server
+// closed ('' if nothing) -- for inputs the TCP transport must refuse.
+function rawExchange(port, bytes) {
+  return new Promise((resolve) => {
+    let got = '';
+    let closed = false;
+    const sock = net.connect(port, '127.0.0.1', () => sock.write(bytes));
+    sock.on('data', (d) => { got += d.toString('latin1'); });
+    const done = (c) => { closed = c; try { sock.destroy(); } catch (_) {} resolve({ got, closed }); };
+    sock.on('close', () => done(true));
+    sock.on('error', () => done(true));
+    setTimeout(() => done(false), 3000);
+  });
+}
+
+function connectWSS(port, subprotocol) {
+  return new Promise((resolve, reject) => {
+    const to = setTimeout(() => reject(new Error('wss connect timeout')), 15000);
+    // testsuite/etc/cert.pem is self-signed.
+    const sock = tls.connect({ port, host: '127.0.0.1', rejectUnauthorized: false }, () => {
+      clearTimeout(to);
+      resolve(new WSClient(sock, '127.0.0.1', port, subprotocol));
+    });
+    sock.on('error', (e) => { clearTimeout(to); reject(e); });
+  });
+}
+
 // ---- minimal DAP request/response/event client --------------------------
 
 class DapClient {
@@ -251,7 +331,8 @@ async function main() {
   // never drifts from the real port layout.
   const baseConfig = fs.readFileSync(path.join(suiteDir, baseConfigRel), 'utf8');
   const dapConfig = baseConfig +
-    `\ndebugger port : ${DEBUGGER_PORT}\ndebugger password : ${DAP_ESCAPE(DEBUGGER_PASSWORD)}\n`;
+    `\ndebugger port : ${DEBUGGER_PORT}\ndebugger password : ${DAP_ESCAPE(DEBUGGER_PASSWORD)}\n` +
+    `debugger tcp port : ${DEBUGGER_TCP_PORT}\n`;
   fs.writeFileSync(path.join(suiteDir, dapConfigRel), dapConfig);
   const telnet_port = telnetPort(dapConfig);
 
@@ -460,18 +541,18 @@ async function main() {
   // 5c. Stepping, exception stops and pausing a runaway loop, driven through
   // the first telnet session's `eval` command against
   // testsuite/clone/dap_fixture.lpc (lines found by their marker comments).
+  const fixLines = fs.readFileSync(path.join(suiteDir, 'clone/dap_fixture.lpc'), 'utf8').split('\n');
+  const fixLine = (marker) => {
+    const i = fixLines.findIndex((l) => l.includes(marker));
+    if (i < 0) throw new Error('dap-smoke: marker ' + marker + ' not in dap_fixture.lpc');
+    return i + 1;
+  };
+  const fixturePath = '/clone/dap_fixture.lpc';
   {
-    const fixLines = fs.readFileSync(path.join(suiteDir, 'clone/dap_fixture.lpc'), 'utf8').split('\n');
-    const fixLine = (marker) => {
-      const i = fixLines.findIndex((l) => l.includes(marker));
-      if (i < 0) throw new Error('dap-smoke: marker ' + marker + ' not in dap_fixture.lpc');
-      return i + 1;
-    };
     const topFrame = async () => {
       const t = await c.request('stackTrace', {});
       return (t.body && t.body.stackFrames && t.body.stackFrames[0]) || {};
     };
-    const fixturePath = '/clone/dap_fixture.lpc';
 
     // A breakpoint in a file nothing has loaded yet stays pending, then binds
     // (with a `breakpoint` changed event) when the program compiles.
@@ -724,10 +805,66 @@ async function main() {
   await c2.request('setBreakpoints', { source: { path: '/single/master.c' }, breakpoints: [] });
   const stillAlive = await waitFor(() => driverLog.includes('Initializations complete'), 2000);
   check('mud is not frozen after client death', stillAlive);
+  // 7. the raw-TCP transport ('debugger tcp port'), and the single-client
+  // rule spanning both transports (c2 is still attached over websocket).
+  {
+    const busy = await rawExchange(DEBUGGER_TCP_PORT, 'Content-Length: 2\r\n\r\n{}');
+    check('a TCP client is refused while a websocket client is attached', busy.closed && busy.got === '');
+  }
   await c2.request('disconnect', {});
   c2.ws.close();
+  await sleep(500);
+  {
+    // What a web page's cross-origin fetch() to the port looks like: refused
+    // on the request line, before any body is read.
+    const post = await rawExchange(DEBUGGER_TCP_PORT,
+      'POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}');
+    check('an HTTP request to the TCP port is closed unanswered', post.closed && post.got === '', JSON.stringify(post));
+    const t = new DapClient(await connectTCP(DEBUGGER_TCP_PORT));
+    const tinit = await t.request('initialize', {});
+    check('initialize over TCP', tinit.success === true);
+    const tattach = await t.request('attach', { token: DEBUGGER_PASSWORD });
+    check('attach over TCP', tattach.success === true);
+    await t.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [{ line: fixLine('DAP_STEP_INTO_TARGET') }] });
+    t.clearMsgs();
+    telnet.write('eval return "/clone/dap_fixture"->caller()\r\n');
+    const tstop = await t.event('stopped', 15000).catch(() => null);
+    check('a breakpoint stops over TCP', !!tstop && tstop.body.reason === 'breakpoint');
+    const tst = await t.request('stackTrace', { threadId: 1 });
+    check('stackTrace over TCP', tst.success && String(tst.body.stackFrames[0].name).startsWith('add ('));
+    await t.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [] });
+    await t.request('continue', { threadId: 1 });
+    await t.request('disconnect', {});
+    t.ws.close();
+  }
 
   kill();
+  await waitFor(() => driver.exitCode !== null || driver.signalCode !== null, 10000);
+
+  // 8. 'debugger tls': a second boot serving the websocket port as wss://.
+  {
+    const tlsConfig = baseConfig + `\ndebugger port : ${DEBUGGER_TLS_PORT}\n` +
+      `debugger password : ${DAP_ESCAPE(DEBUGGER_PASSWORD)}\n` +
+      'debugger tls : cert=etc/cert.pem key=etc/key.pem\n';
+    fs.writeFileSync(path.join(suiteDir, dapConfigRel), tlsConfig);
+    const d2 = spawn(driverPath, [dapConfigRel], { cwd: suiteDir, stdio: ['ignore', 'pipe', 'pipe'] });
+    let log2 = '';
+    d2.stdout.on('data', (d) => { log2 += d; });
+    d2.stderr.on('data', (d) => { log2 += d; });
+    process.on('exit', () => { try { d2.kill('SIGKILL'); } catch (_) {} });
+    const up2 = await waitFor(() => log2.includes('Initializations complete'), 60000);
+    check('the TLS listener came up',
+          up2 && log2.includes(`Debugger: listening on 127.0.0.1:${DEBUGGER_TLS_PORT} (DAP over TLS websocket`),
+          log2.split('\n').filter((l) => l.includes('Debugger')).join(' | '));
+    const w = new DapClient(await connectWSS(DEBUGGER_TLS_PORT, 'dap'));
+    const winit = await w.request('initialize', {});
+    const wattach = await w.request('attach', { token: DEBUGGER_PASSWORD });
+    check('initialize and attach over wss://', winit.success === true && wattach.success === true);
+    await w.request('disconnect', {});
+    w.ws.close();
+    try { d2.kill('SIGKILL'); } catch (_) {}
+  }
+
   cleanupConfig();
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} debugger smoke checks passed`);
@@ -746,7 +883,7 @@ function DAP_ESCAPE(s) {
 const watchdog = setTimeout(() => {
   console.error('dap-smoke: global timeout');
   process.exit(2);
-}, 120000);
+}, 240000);
 watchdog.unref();
 
 main().catch((e) => {

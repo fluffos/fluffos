@@ -901,6 +901,12 @@ that want inspection without code execution.
 
 ### 18.6 Editor and transport extras
 
+**Status.** Raw-TCP DAP and TLS are DONE (`debugger tcp port`, `debugger tls`). The TCP
+framing is strict -- every header line must be `Content-Length` -- so an HTTP request from a web
+page is refused on its request line; TLS covers the websocket listener only. Pinned by
+`tools/dap-smoke.js` (TCP attach/stop/stack, an HTTP request refused, the single-client rule across
+transports, a wss:// attach on a second boot) and the `RawFraming*` GTests.
+
 | Item | Plan |
 |---|---|
 | Disassembly | `supportsDisassembleRequest`; stack frames carry `instructionPointerReference` (`prog#offset`); `disassemble` renders instructions through the existing disassembler (refactored to emit per-instruction records instead of only writing a file). Instruction-granularity `stepIn` (`granularity: "instruction"`) comes for free from the hook. |

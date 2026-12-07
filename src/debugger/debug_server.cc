@@ -8,7 +8,10 @@
 
 #include <cstring>
 #include <ctime>
+#include <cstdio>
 #include <exception>
+
+#include "ghc/filesystem.hpp"
 
 #include "applies_table.autogen.h"
 #include "vm/internal/base/efun_args.h"
@@ -424,9 +427,10 @@ void dispatch_message(const std::string& text) {
   }
 }
 
-void on_client_established(struct lws* wsi) {
+void on_client_established(struct lws* wsi, bool raw) {
   auto& s = g_session;
   s.client = wsi;
+  s.client_raw = raw;
   s.authed = false;
   s.connect_time = time(nullptr);
   s.inbuf.clear();
@@ -555,8 +559,10 @@ void enter_stopped(const char* reason, int hit_bp_id, const char* desc, const ch
 // ---------------------------------------------------------------------------
 
 void lpc_debugger_init() {
-  int port = CONFIG_INT(__RC_DEBUGGER_PORT__);
-  if (port <= 0) {
+  dbg::TransportConfig cfg;
+  cfg.ws_port = CONFIG_INT(__RC_DEBUGGER_PORT__);
+  cfg.tcp_port = CONFIG_INT(__RC_DEBUGGER_TCP_PORT__);
+  if (cfg.ws_port <= 0 && cfg.tcp_port <= 0) {
     return;
   }
   const char* addr = CONFIG_STR(__RC_DEBUGGER_ADDRESS__);
@@ -571,8 +577,29 @@ void lpc_debugger_init() {
         addr);
     return;
   }
-  if (!dbg::transport_init(port, addr)) {
-    debug_message("Debugger: failed to listen on %s:%d; debugger disabled.\n", addr, port);
+  cfg.address = addr;
+  const char* tls = CONFIG_STR(__RC_DEBUGGER_TLS__);
+  if (tls && *tls) {
+    // Same syntax and path rules as external_port_N_tls.
+    char cert[256] = {0}, key[256] = {0};
+    if (sscanf(tls, "cert=%255s key=%255s", cert, key) != 2) {
+      debug_message("Debugger: 'debugger tls' must be 'cert=<file> key=<file>'; debugger disabled.\n");
+      return;
+    }
+    std::error_code ec;
+    auto const root = ghc::filesystem::u8path(CONFIG_STR(__MUD_LIB_DIR__));
+    auto const cert_path = ghc::filesystem::absolute(root / cert, ec);
+    auto const key_path = ghc::filesystem::absolute(root / key, ec);
+    if (ec || !ghc::filesystem::exists(cert_path, ec) || !ghc::filesystem::exists(key_path, ec)) {
+      debug_message("Debugger: 'debugger tls' cert or key file missing; debugger disabled.\n");
+      return;
+    }
+    cfg.tls_cert = cert_path.string();
+    cfg.tls_key = key_path.string();
+  }
+  if (!dbg::transport_init(cfg)) {
+    debug_message("Debugger: failed to listen on %s (port %d, tcp port %d); debugger disabled.\n",
+                  addr, cfg.ws_port, cfg.tcp_port);
     return;
   }
   auto& s = dbg::g_session;
@@ -589,8 +616,14 @@ void lpc_debugger_init() {
       nullptr);
   struct timeval tv = {0, 50 * 1000};
   event_add(s.pump_ev, &tv);
-  debug_message("Debugger: listening on %s:%d (DAP over websocket, subprotocol \"dap\").\n", addr,
-                port);
+  if (cfg.ws_port > 0) {
+    debug_message("Debugger: listening on %s:%d (DAP over %s, subprotocol \"dap\").\n", addr,
+                  cfg.ws_port, cfg.tls_cert.empty() ? "websocket" : "TLS websocket");
+  }
+  if (cfg.tcp_port > 0) {
+    debug_message("Debugger: listening on %s:%d (DAP over TCP, Content-Length framing).\n", addr,
+                  cfg.tcp_port);
+  }
 }
 
 void lpc_debugger_shutdown() {
@@ -798,7 +831,7 @@ int lpc_debugger_wants_local_names() {
   // port' is set", independent of whether the listener actually managed to
   // bind. Keeping this a pure config predicate also makes it exercisable
   // from a unit test without standing up a real socket.
-  return CONFIG_INT(__RC_DEBUGGER_PORT__) > 0 ? 1 : 0;
+  return CONFIG_INT(__RC_DEBUGGER_PORT__) > 0 || CONFIG_INT(__RC_DEBUGGER_TCP_PORT__) > 0 ? 1 : 0;
 }
 
 void lpc_debugger_break() {

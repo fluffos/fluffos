@@ -16,7 +16,8 @@ design rationale.
 
 ## Enabling the debugger
 
-The debugger is disabled unless `debugger port` is set in your config file.
+The debugger is disabled unless `debugger port` (websocket) or
+`debugger tcp port` (plain TCP) is set in your config file.
 Disabled, it costs nothing: no listener, no session, and the interpreter runs
 exactly the same loop and data structures as a driver without it (it switches
 to a debugger-aware copy of the loop only while a client is attached).
@@ -46,6 +47,23 @@ debugger address : 0.0.0.0
 debugger password : change-me
 ```
 
+To serve the websocket port as `wss://` instead, add `debugger tls` with the
+same syntax as `external_port_N_tls` (paths relative to the mudlib):
+
+```
+debugger tls : cert=etc/cert.pem key=etc/key.pem
+```
+
+Editors that speak DAP natively (VS Code's `debugServer`, nvim-dap, ...)
+can skip the websocket and connect to `debugger tcp port`, which uses the
+standard `Content-Length` framing. It shares `debugger address`,
+`debugger password` and the one-client-at-a-time rule with the websocket
+port, and is never encrypted: keep it on loopback or behind an SSH tunnel.
+
+```
+debugger tcp port : 4712
+```
+
 See [Configuration](/driver/config) for the full option reference
 (category "Debugger").
 
@@ -65,7 +83,24 @@ See [Configuration](/driver/config) for the full option reference
   carry a hit count condition (VS Code's "Edit Breakpoint" → "Hit Count"):
   an optional comparator (`> >= < <= == !=` or `%`) followed by a number,
   e.g. `>= 3` or `% 2`; a bare number means `>= N`. Breakpoints work inside
-  `#include`d header files too, not just the top-level source file.
+  `#include`d header files too, not just the top-level source file, and
+  follow their code when a file is hot-reloaded with `recompile_object()`.
+- A breakpoint can carry an LPC **condition** (stop only when it is true)
+  or be a **logpoint** (`sum is {a + b}` prints to the debug console without
+  stopping). Both are evaluated in the hitting frame; a condition that does
+  not compile or errors stops with reason "exception" and says why.
+- **Function breakpoints** stop at the first line of a named function:
+  `create` (every program that defines it) or `/std/room::create` (that
+  program only). They bind to files loaded later, too.
+- **Evaluate** (watch expressions, the debug console, hover) runs an LPC
+  expression in the stopped frame: the object's globals (private ones
+  included), its functions, efuns and simul_efuns, and the frame's arguments
+  and locals, which an assignment writes back (`i = 5`). Hover only reads
+  plain variables. Errors come back as the result's message; the stop is
+  not disturbed.
+- **Async functions** appear as extra threads while they are parked on an
+  `await`, with their stack and variables. Stepping over an `await` stops
+  where that function resumes, not in whatever ran in the meantime.
 - Object and file browsing (`fluffos/objects`, `fluffos/object`,
   `fluffos/files` custom DAP requests) work while the VM is **running** —
   you don't need to pause the mud to inspect what's loaded.
@@ -77,9 +112,8 @@ See [Configuration](/driver/config) for the full option reference
   including object variables — always shows real names.)
 - Values can be edited while stopped (DAP `setVariable`): frame arguments
   and locals, object variables, array elements, and mapping values accept a
-  new integer, float, or double-quoted string literal. Arrays, mappings,
-  objects, and function values aren't assignable this way (that needs a real
-  expression evaluator, not yet implemented).
+  new integer, float, or double-quoted string literal. For anything else,
+  assign through evaluate (`m["key"] = ({ 1, 2 })`).
 
 ## Connecting from VS Code
 
@@ -119,14 +153,16 @@ void process_order(mapping order) {
 
 The debugger operates at driver level: it can read and write any object's
 variables regardless of mudlib `valid_read`/`valid_write` policy (see
-`setVariable` above), and will be able to execute arbitrary code once
-expression evaluation ships. Treat `debugger port` like a root shell on the
-mudlib:
+`setVariable` above), and evaluate, conditions and logpoints execute
+arbitrary LPC as the stopped object. Treat `debugger port` like a root shell
+on the mudlib:
 
 - Leave it disabled (the default) on production/shared servers.
 - Prefer loopback-only binding plus an SSH tunnel over exposing it
   directly, even with a password set.
 - Rotate `debugger password` like any other credential.
+- `debugger eval : 0` turns off evaluate, conditions and logpoints, for
+  inspection without code execution.
 - Your master object decides who may attach:
   [valid_debugger](/apply/master/valid_debugger) is required, and is the
   place for an IP allowlist, logging or rate-limiting on top of the password
@@ -134,7 +170,9 @@ mudlib:
 - Web pages cannot attach: the debugger refuses any websocket handshake that
   carries an `Origin` header, which browsers always send and DAP clients never
   do. Without this, any page open in your browser could reach a loopback
-  debugger port.
+  debugger port. The TCP port refuses anything that does not start with a
+  DAP `Content-Length` header, so a page's cross-origin HTTP request is
+  closed unread.
 
 ## See Also
 

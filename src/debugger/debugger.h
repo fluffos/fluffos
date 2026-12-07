@@ -8,6 +8,7 @@
 #include <climits>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -156,10 +157,11 @@ struct Session {
   struct event* pump_ev = nullptr;  // recurring pump on the MAIN base
   struct event* tick_ev = nullptr;  // recurring wakeup on the private base
   struct lws* client = nullptr;     // the single attached client, if any
+  bool client_raw = false;          // client came in on 'debugger tcp port' (Content-Length framing)
   std::string client_addr;          // peer IP (lws_get_peer_simple), for valid_debugger()
   bool authed = false;
   int64_t connect_time = 0;
-  std::string inbuf;                // ws fragment reassembly
+  std::string inbuf;                // ws fragment reassembly / raw-TCP framing buffer
   std::deque<std::string> outq;     // complete outbound DAP messages
   size_t outq_bytes = 0;            // bytes queued in outq (capped: kMaxOutqBytes)
   int pre_auth_msgs = 0;            // messages received before a successful attach
@@ -244,7 +246,22 @@ extern Session g_session;
 extern std::unordered_map<const program_t*, lpc_local_names_t**>& g_local_names;
 
 // ---- transport_lws.cc ----
-bool transport_init(int port, const char* address);
+// ws_port / tcp_port: 0 = that listener is off (at least one is > 0).
+// tls_cert/tls_key: absolute paths, both empty for a plain-ws listener.
+struct TransportConfig {
+  int ws_port = 0;
+  int tcp_port = 0;
+  const char* address = "127.0.0.1";
+  std::string tls_cert;
+  std::string tls_key;
+};
+bool transport_init(const TransportConfig& cfg);
+// Content-Length framing for the raw-TCP transport. Appends `data` to `buf`
+// and hands every complete message to `deliver`; returns false (close the
+// connection) on anything that is not well-formed DAP framing -- including
+// an HTTP request a web page might send to the port (see transport_lws.cc).
+bool raw_frame_feed(std::string& buf, const char* data, size_t len,
+                    const std::function<bool(std::string&&)>& deliver);
 void transport_shutdown();
 void transport_pump();  // non-blocking service pass over the private base
 void transport_wait();  // one blocking pass (stop loop; bounded by tick_ev)
@@ -253,7 +270,7 @@ void transport_kill_client(bool flush);
 
 // ---- debug_server.cc ----
 void dispatch_message(const std::string& text);
-void on_client_established(struct lws* wsi);
+void on_client_established(struct lws* wsi, bool raw);
 void on_client_closed(struct lws* wsi);
 void debugger_tick();  // housekeeping: auth timeout
 void update_flags();

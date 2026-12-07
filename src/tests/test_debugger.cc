@@ -1461,3 +1461,83 @@ TEST_F(DebuggerTest, FunctionBreakpointsBindToDefiningProgramsAndWaitForLoads) {
   std::remove(child_file);
   std::remove(base_file);
 }
+
+// ---- raw-TCP transport framing ('debugger tcp port') ----------------------
+
+namespace {
+struct FrameRun {
+  std::string buf;
+  std::vector<std::string> got;
+  bool feed(std::string_view bytes) {
+    return dbg::raw_frame_feed(buf, bytes.data(), bytes.size(), [this](std::string&& m) {
+      got.push_back(std::move(m));
+      return true;
+    });
+  }
+};
+}  // namespace
+
+TEST_F(DebuggerTest, RawFramingDeliversWholeMessagesAcrossArbitrarySplits) {
+  std::string const wire =
+      "Content-Length: 2\r\n\r\n{}content-length:7\r\n\r\n{\"a\":1}CONTENT-LENGTH:  0\r\n\r\n";
+  for (size_t chunk = 1; chunk <= wire.size(); chunk++) {
+    FrameRun r;
+    for (size_t i = 0; i < wire.size(); i += chunk) {
+      ASSERT_TRUE(r.feed(std::string_view(wire).substr(i, chunk))) << "chunk " << chunk;
+    }
+    ASSERT_EQ(r.got.size(), 3u) << "chunk " << chunk;
+    EXPECT_EQ(r.got[0], "{}");
+    EXPECT_EQ(r.got[1], "{\"a\":1}");
+    EXPECT_EQ(r.got[2], "");
+    EXPECT_TRUE(r.buf.empty());
+  }
+}
+
+TEST_F(DebuggerTest, RawFramingRefusesAnythingButAContentLengthHeader) {
+  // A web page's cross-origin fetch() reaches a loopback port as an HTTP
+  // request whose body could be a DAP message: refused on the request line,
+  // before any of it is delivered -- even when it arrives a byte at a time.
+  std::string const http =
+      "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}";
+  FrameRun r;
+  bool ok = true;
+  for (char ch : http) {
+    ok = r.feed(std::string_view(&ch, 1));
+    if (!ok) {
+      break;
+    }
+  }
+  EXPECT_FALSE(ok);
+  EXPECT_LE(r.buf.size(), 1u);  // refused on the first wrong byte
+  EXPECT_TRUE(r.got.empty());
+
+  for (const char* bad : {
+           "Content-Length: 2\r\nContent-Type: x\r\n\r\n{}",  // a second header
+           "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+           "Content-Length: -1\r\n\r\n",
+           "Content-Length: 0x10\r\n\r\n",
+           "Content-Length:\r\n\r\n",
+           "Content-Length: 99999999999\r\n\r\n",  // over the inbound cap
+           "Content-Length 2\r\n\r\n{}",
+       }) {
+    FrameRun b;
+    EXPECT_FALSE(b.feed(bad)) << bad;
+    EXPECT_TRUE(b.got.empty()) << bad;
+  }
+
+  // An endless header line is not buffered without bound.
+  FrameRun endless;
+  EXPECT_TRUE(endless.feed("Content-Length: "));
+  EXPECT_FALSE(endless.feed(std::string(2048, ' ')));
+}
+
+TEST_F(DebuggerTest, RawFramingStopsDeliveringWhenTheSessionEnds) {
+  std::string buf;
+  int delivered = 0;
+  std::string const two = "Content-Length: 2\r\n\r\n{}Content-Length: 2\r\n\r\n{}";
+  EXPECT_TRUE(dbg::raw_frame_feed(buf, two.data(), two.size(), [&](std::string&&) {
+    delivered++;
+    return false;  // e.g. a bad token closed the connection
+  }));
+  EXPECT_EQ(delivered, 1);
+}
