@@ -336,6 +336,8 @@ djson set_breakpoints_request(const djson& args) {
   struct ReqBp {
     int line = 0;
     std::string hit_condition;
+    std::string condition;
+    std::string log_message;
   };
   std::vector<ReqBp> reqs;
   if (args.contains("breakpoints")) {
@@ -344,11 +346,13 @@ djson set_breakpoints_request(const djson& args) {
       // reaches nlohmann's static_cast<int>(float) UB, which aborts under the
       // sanitizer/CI build and is NOT catchable by dispatch's try/catch.
       reqs.push_back({json_arg_int(b, "line", 0),
-                      b.is_object() ? b.value("hitCondition", "") : std::string()});
+                      b.is_object() ? b.value("hitCondition", "") : std::string(),
+                      b.is_object() ? b.value("condition", "") : std::string(),
+                      b.is_object() ? b.value("logMessage", "") : std::string()});
     }
   } else if (args.contains("lines")) {
     for (const auto& l : args["lines"]) {
-      reqs.push_back({json_to_int(l, 0), ""});
+      reqs.push_back({json_to_int(l, 0), "", "", ""});
     }
   }
 
@@ -364,9 +368,17 @@ djson set_breakpoints_request(const djson& args) {
       bp.id = s.next_bp_id++;
       bp.req_line = req.line;
       bp.hit_condition = req.hit_condition;
+      bp.condition = req.condition;
+      bp.log_message = req.log_message;
       std::string op, err;
       long n = 0;
       bp.hit_condition_valid = parse_hit_condition(req.hit_condition, op, n, err);
+      if (bp.hit_condition_valid && (!bp.condition.empty() || !bp.log_message.empty()) &&
+          !CONFIG_INT(__RC_DEBUGGER_EVAL__)) {
+        // Both run LPC; never silently degrade one to an unconditional stop.
+        bp.hit_condition_valid = false;
+        err = "conditions and logpoints are disabled ('debugger eval : 0')";
+      }
       hit_errs.push_back(bp.hit_condition_valid ? "" : err);
       list.push_back(bp);
     }
@@ -412,9 +424,14 @@ djson set_function_breakpoints_request(const djson& args) {
       }
       fb.bp.id = s.next_bp_id++;
       fb.bp.hit_condition = b.is_object() ? b.value("hitCondition", "") : std::string();
+      fb.bp.condition = b.is_object() ? b.value("condition", "") : std::string();
       std::string op, err;
       long n = 0;
       fb.bp.hit_condition_valid = parse_hit_condition(fb.bp.hit_condition, op, n, err);
+      if (fb.bp.hit_condition_valid && !fb.bp.condition.empty() && !CONFIG_INT(__RC_DEBUGGER_EVAL__)) {
+        fb.bp.hit_condition_valid = false;
+        err = "conditions are disabled ('debugger eval : 0')";
+      }
       if (fb.fn.empty()) {
         fb.bp.hit_condition_valid = false;  // nothing to bind: permanently unverified
         err = "expected a function name, or path::function";
@@ -442,6 +459,78 @@ bool is_function_breakpoint(int bp_id) {
     }
   }
   return false;
+}
+
+namespace {
+
+// A logpoint message as an LPC template literal: `{expr}` interpolates,
+// everything else is literal text (backtick, backslash and $ escaped; a
+// newline kept as \n, since a raw one inside a template literal collapses).
+std::string logpoint_expression(const std::string& msg) {
+  std::string e = "`";
+  for (size_t i = 0; i < msg.size(); i++) {
+    char const c = msg[i];
+    if (c == '{') {
+      int depth = 1;
+      size_t j = i + 1;
+      while (j < msg.size() && depth > 0) {
+        depth += msg[j] == '{' ? 1 : (msg[j] == '}' ? -1 : 0);
+        j++;
+      }
+      if (depth == 0) {
+        e += "${" + msg.substr(i + 1, j - i - 2) + "}";
+        i = j - 1;
+        continue;
+      }
+    }
+    if (c == '`' || c == '\\' || c == '$') {
+      e += '\\';
+    }
+    if (c == '\n') {
+      e += "\\n";
+      continue;
+    }
+    e += c;
+  }
+  return e + "`";
+}
+
+}  // namespace
+
+BpAction breakpoint_hit(int bp_id, std::string& err) {
+  auto& s = g_session;
+  auto it = s.bp_by_id.find(bp_id);
+  if (it == s.bp_by_id.end() || !it->second) {
+    return BpAction::kStop;  // shouldn't happen; fail open rather than never stopping
+  }
+  SrcBp& bp = *it->second;
+  if (!bp.condition.empty()) {
+    svalue_t v{};
+    if (!evaluate_in_frame(0, bp.condition, &v, err)) {
+      err = "breakpoint condition `" + bp.condition + "`: " + err;
+      return BpAction::kStopError;
+    }
+    bool const holds = lpc_value_is_true(&v);
+    free_svalue(&v, "breakpoint condition");
+    if (!holds) {
+      return BpAction::kSkip;
+    }
+  }
+  if (!breakpoint_hit_should_stop(bp_id)) {  // counts the hit
+    return BpAction::kSkip;
+  }
+  if (!bp.log_message.empty()) {
+    svalue_t v{};
+    if (!evaluate_in_frame(0, logpoint_expression(bp.log_message), &v, err)) {
+      err = "logpoint `" + bp.log_message + "`: " + err;
+      return BpAction::kStopError;
+    }
+    std::string line = v.type == T_STRING ? std::string(v.u.string) : std::string("?");
+    free_svalue(&v, "logpoint");
+    send_event("output", {{"category", "console"}, {"output", line + "\n"}});
+    return BpAction::kSkip;
+  }
+  return BpAction::kStop;
 }
 
 bool breakpoint_hit_should_stop(int bp_id) {

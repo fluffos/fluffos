@@ -548,6 +548,46 @@ async function main() {
     check('the resumed code uses the written value', await waitFor(() => out.includes('Result = 430'), 10000),
           out.slice(-200));
 
+    // Conditional breakpoints and logpoints (DESIGN.md 18.5), evaluated in
+    // the hitting frame.
+    const target = fixLine('DAP_STEP_INTO_TARGET');
+    const setBp = (bp) => c.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [bp] });
+    const runCaller = async () => {
+      out = '';
+      c.clearMsgs();
+      telnet.write('eval return "/clone/dap_fixture"->caller()\r\n');
+    };
+    await setBp({ line: target, condition: 'a == 99' });
+    await runCaller();
+    const noStop = await c.event('stopped', 3000).catch(() => null);
+    check('a false condition does not stop', noStop === null && (await waitFor(() => out.includes('Result = 50'), 10000)),
+          JSON.stringify(noStop && noStop.body));
+    await setBp({ line: target, condition: 'a == 2 && b == 3' });
+    await runCaller();
+    const condStop = await c.event('stopped', 15000).catch(() => null);
+    const fc = await topFrame();
+    check('a true condition stops', !!condStop && condStop.body.reason === 'breakpoint' &&
+          String(fc.name).startsWith('add ('), JSON.stringify(condStop && condStop.body));
+    await c.request('continue', { threadId: 1 });
+    await waitFor(() => out.includes('Result = 50'), 10000);
+    await setBp({ line: target, condition: 'no_such_thing > 1' });
+    await runCaller();
+    const badStop = await c.event('stopped', 15000).catch(() => null);
+    check('a broken condition stops and says why',
+          !!badStop && badStop.body.reason === 'exception' && String(badStop.body.text).includes('no_such_thing'),
+          JSON.stringify(badStop && badStop.body));
+    await c.request('continue', { threadId: 1 });
+    await waitFor(() => out.includes('Result = 50'), 10000);
+    await setBp({ line: target, logMessage: 'add({a}, {b})' });
+    await runCaller();
+    const logged = await waitFor(() => c.msgs.some((m) => m.type === 'event' && m.event === 'output' &&
+                                                          m.body.output === 'add(2, 3)\n'), 10000);
+    const logStop = c.msgs.find((m) => m.type === 'event' && m.event === 'stopped');
+    check('a logpoint logs its interpolated message and does not stop', logged && !logStop,
+          JSON.stringify(c.msgs.filter((m) => m.type === 'event').map((m) => [m.event, m.body && m.body.output])));
+    await waitFor(() => out.includes('Result = 50'), 10000);
+    await c.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [] });
+
     // Break on an uncaught LPC error.
     c.clearMsgs();
     await c.request('setExceptionBreakpoints', { filters: ['uncaught'] });

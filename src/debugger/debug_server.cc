@@ -624,11 +624,27 @@ void lpc_debugger_instruction_hook() {
     reason = s.pause_reason ? s.pause_reason : "pause";
     desc = s.pause_desc;
   }
+  std::string bp_error;
   if (!reason && (flags & LPC_DEBUG_BREAKPOINTS)) {
     auto it = s.bp_addrs.find(pc);
-    if (it != s.bp_addrs.end() && dbg::breakpoint_hit_should_stop(it->second)) {
-      reason = dbg::is_function_breakpoint(it->second) ? "function breakpoint" : "breakpoint";
-      hit_bp = it->second;
+    if (it != s.bp_addrs.end()) {
+      int const id = it->second;  // `it` may not survive a condition's LPC
+      switch (dbg::breakpoint_hit(id, bp_error)) {
+        case dbg::BpAction::kStop:
+          reason = dbg::is_function_breakpoint(id) ? "function breakpoint" : "breakpoint";
+          hit_bp = id;
+          break;
+        case dbg::BpAction::kStopError:
+          // A broken condition or log message stops, with the reason, rather
+          // than silently never (or always) stopping.
+          reason = "exception";
+          desc = "Breakpoint condition failed";
+          s.last_error = bp_error;
+          s.last_error_caught = true;
+          break;
+        case dbg::BpAction::kSkip:
+          break;
+      }
     }
   }
   if (!reason && (flags & LPC_DEBUG_STEPPING) && s.step_mode != dbg::StepMode::kNone) {
@@ -653,7 +669,7 @@ void lpc_debugger_instruction_hook() {
   }
 
   if (reason) {
-    dbg::enter_stopped(reason, hit_bp, desc, nullptr);
+    dbg::enter_stopped(reason, hit_bp, desc, bp_error.empty() ? nullptr : bp_error.c_str());
   } else if (flags & LPC_DEBUG_ATTACHED) {
     // Service the transport from inside long evaluations so `pause` can
     // interrupt a runaway loop that never returns to the main event loop.

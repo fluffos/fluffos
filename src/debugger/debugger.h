@@ -88,6 +88,20 @@ struct SrcBp {
   std::string hit_condition;
   bool hit_condition_valid = true;
   int hit_count = 0;
+
+  // DAP `condition` (an LPC expression: stop only when it is true) and
+  // `logMessage` (a logpoint: log, never stop; `{expr}` interpolates), both
+  // evaluated in the hitting frame (DESIGN.md 18.5). A hit counts toward
+  // hitCondition only when the condition holds.
+  std::string condition;
+  std::string log_message;
+};
+
+// What a breakpoint hit should do (breakpoint_hit()).
+enum class BpAction {
+  kSkip,       // condition false, hit count not reached, or a logpoint
+  kStop,       // stop normally
+  kStopError,  // the condition (or log message) failed to compile or errored
 };
 
 // One DAP function breakpoint (setFunctionBreakpoints): `fn`, or `path::fn`
@@ -258,6 +272,9 @@ void breakpoints_clear_all();
 // unconditional). Called from the instruction hook on every address match;
 // false means "matched the address, but the condition says don't stop yet."
 bool breakpoint_hit_should_stop(int bp_id);
+// The full decision for a hit at bp_id's address, in the hitting frame:
+// condition, then hit count, then logpoint. On kStopError `err` says why.
+BpAction breakpoint_hit(int bp_id, std::string& err);
 djson set_function_breakpoints_request(const djson& args);
 // True when bp_id is a function breakpoint (stop reason "function breakpoint").
 bool is_function_breakpoint(int bp_id);

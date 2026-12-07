@@ -855,6 +855,13 @@ one real thread). Lets you see what a suspended `await` chain is holding.
 
 ### 18.5 Evaluate, conditional breakpoints, logpoints
 
+**DONE.** As designed, with two simplifications: the evaluation budget is the driver's own
+`maximum evaluation cost` (no separate option), and a condition is compiled when the breakpoint
+is first hit in a given program rather than when it is set (the breakpoint may not have a program
+yet), so a condition that does not compile stops with reason `exception` and the diagnostic, the
+same as one that errors at run time. Pinned by `tools/dap-smoke.js` (evaluate, hover, writes back
+to locals, privates, conditions true/false/broken, logpoints).
+
 **Design (improves §8.4).** Compile the expression into a throwaway *program* (`compile_file()`,
 no object created) that **inherits the stopped frame's object program** and defines
 `mixed *__dbg_eval(<args and locals by real name>) { return ({ (EXPR), <args and locals> }); }`.
