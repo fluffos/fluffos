@@ -7,5 +7,9 @@ sizeof(arr) == 2 && sizeof(names) == 1 ? "POINTER_OK" : "POINTER_BAD"
 mapping m = ([ "a": 1, "b": 2 ]);
 string s = "x, y";
 sizeof(m) == 2 && s == "x, y" ? "NESTED_COMMA_OK" : "NESTED_COMMA_BAD"
+string greeting = `Hello, world!`;
+int commented = 1 /* a, b */;
+int quote = ',';
+greeting == "Hello, world!" && commented == 1 && quote == 44 ? "LITERAL_COMMA_OK" : "LITERAL_COMMA_BAD"
 int a = 1, b2 = 2;
 a

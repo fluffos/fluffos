@@ -66,6 +66,7 @@
 
 #include "compiler/internal/compiler.h"
 #include "base/internal/scratchpad.h"
+#include "compiler/internal/lexer_scan.h"
 #include "compiler/internal/lexer_utils.h"
 #include "mainlib.h"
 #include "vm/vm.h"
@@ -205,27 +206,33 @@ struct Session {
   }
 };
 
-// True when `text` holds a ',' outside every bracket, string and character
-// literal -- the separator of a multi-variable declaration, as opposed to
-// one inside the initializer (`f(1, 2)`, `({ 1, 2 })`, `"a, b"`).
+// True when `text` holds a ',' outside every bracket, literal and comment --
+// the separator of a multi-variable declaration, as opposed to one inside
+// the initializer (`f(1, 2)`, `({ 1, 2 })`, `"a, b"`, `` `Hello, world` ``,
+// `1 /* a, b */`).
+//
+// Where a literal or a comment starts and ends is the compiler's own
+// classifier's call (lexer_scan.h, which is tested against the scanner),
+// not a second hand-written guess at it: a template literal, a block
+// comment and a lone apostrophe are exactly the cases a guess gets wrong.
 bool HasTopLevelComma(const std::string& text) {
-  int depth = 0;
-  char quote = 0;
-  for (size_t i = 0; i < text.size(); i++) {
-    char const c = text[i];
-    if (quote) {
-      if (c == '\\') {
-        i++;
-      } else if (c == quote) {
-        quote = 0;
-      }
-      continue;
+  struct Src {
+    const std::string& text;
+    size_t pos = 0;
+    int peek(int k) const {
+      size_t const at = pos + static_cast<size_t>(k);
+      return at < text.size() ? static_cast<unsigned char>(text[at]) : 0;
     }
-    switch (c) {
-      case '"':
-      case '\'':
-        quote = c;
-        break;
+    void advance() { pos++; }
+    void keep(int) {}
+  } src{text};
+
+  int depth = 0;
+  for (;;) {
+    lpc_lex::UnitInfo const unit = lpc_lex::scan_one_unit(src);
+    if (unit.unit == lpc_lex::Unit::kEof) return false;
+    if (unit.unit != lpc_lex::Unit::kOrdinary) continue;
+    switch (unit.ch) {
       case '(':
       case '[':
       case '{':
@@ -243,7 +250,6 @@ bool HasTopLevelComma(const std::string& text) {
         break;
     }
   }
-  return false;
 }
 
 // Recognizes a single-variable declaration line: `<type> [*] name [= rest];`

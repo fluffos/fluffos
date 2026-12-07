@@ -205,12 +205,14 @@ set_tests_properties(lpcshell-predefine PROPERTIES
 # rest of the name: `interval = 5;` declared and assigned `erval`, leaving
 # `interval` at its old value. And `int a = 1, b2 = 2;` used to fail with
 # "Undefined variable 'b2'" while still registering `a`; it now runs as a
-# statement, so `a` is a local and the last input does not know it.
+# statement, so `a` is a local and the last input does not know it. A comma
+# inside the initializer's brackets, literals (template literals included)
+# or comments is not a separator.
 add_test(NAME lpcshell-declarations
         COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/declarations.lpcs
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
 set_tests_properties(lpcshell-declarations PROPERTIES
-        PASS_REGULAR_EXPRESSION "PREFIX_OK.*POINTER_OK.*NESTED_COMMA_OK.*Undefined variable 'a'"
+        PASS_REGULAR_EXPRESSION "PREFIX_OK.*POINTER_OK.*NESTED_COMMA_OK.*LITERAL_COMMA_OK.*Undefined variable 'a'"
         FAIL_REGULAR_EXPRESSION "_BAD;Undefined variable 'b2'"
         TIMEOUT 120
         LABELS "lpcshell")
