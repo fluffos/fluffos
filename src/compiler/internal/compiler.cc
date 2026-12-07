@@ -2375,8 +2375,8 @@ int validate_function_call(int f, parse_node_t* args) {
     pn = pn->r.expr;
   }
 
-  /* Make sure it isn't private */
-  if (funflags & DECL_HIDDEN) {
+  /* Make sure it isn't private (a debugger expression may: g_compile.debugger_eval) */
+  if ((funflags & DECL_HIDDEN) && !g_compile.debugger_eval) {
     yyerror("Illegal to call inherited private function '%s'", funp->funcname);
   }
 

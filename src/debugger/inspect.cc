@@ -29,9 +29,17 @@
 #include "vm/internal/base/promise.h"  // parked coroutines (coroutine threads)
 #include "vm/internal/simulate.h"
 #include "vm/internal/otable.h"
+#include "vm/internal/eval_limit.h"
+#include "vm/internal/base/vm_stack.h"  // sp, push_svalue
+#include "vm/internal/apply.h"          // ORIGIN_DRIVER
+#include "compiler/internal/compiler.h"  // compile_file, g_compile, compiler_diags
 
 #include "debugger/debug_hook.h"
 #include "debugger/debugger.h"
+
+#ifdef DEBUG
+extern int stack_in_use_as_temporary;  // interpret.cc (foreach temporaries)
+#endif
 
 namespace dbg {
 
@@ -1052,6 +1060,342 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
     return false;
   }
   return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// Expression evaluation (DESIGN.md section 18.5): watch / debug console,
+// conditional breakpoints and logpoints.
+//
+// An expression is compiled into a throwaway PROGRAM (no object) that
+// inherits the stopped object's own program and defines
+//   mixed *__dbg_eval(<the frame's arguments and locals, by name>)
+//       { return ({ (EXPR), <the same names> }); }
+// and that function runs with current_object = the stopped object, the way a
+// functional closure runs its program's code against its owner. The object's
+// globals therefore resolve by name and live (no copies), its functions and
+// every efun/simul_efun are callable as in its own source, inherited private
+// names are usable (g_compile.debugger_eval), and the returned array carries
+// the locals' final values so `i = 5` writes back. When inheriting would not
+// reach the object's very program (a virtual object, replace_program(), a
+// master copy that is gone), the program inherits nothing: locals only.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr size_t kEvalCacheMax = 128;
+
+bool is_identifier(const std::string& s) {
+  if (s.empty() || !(isalpha(static_cast<unsigned char>(s[0])) || s[0] == '_')) {
+    return false;
+  }
+  for (char c : s) {
+    if (!(isalnum(static_cast<unsigned char>(c)) || c == '_')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Runs `fn` inside a catch frame, so an error is CAUGHT (its text comes back
+// in `err`) rather than reported to the mudlib's error handler, and the VM is
+// restored exactly. The caller owns the eval budget; flags are reset here.
+template <typename Fn>
+bool run_caught(Fn&& fn, std::string& err) {
+  error_context_t econ;
+#ifdef DEBUG
+  int const saved_temporaries = stack_in_use_as_temporary;
+#endif
+  save_context(&econ);
+  push_control_stack(FRAME_CATCH);
+  csp->num_local_variables = csp > control_stack ? (csp - 1)->num_local_variables : 0;
+  assign_svalue(&catch_value, &const1);
+  bool ok = true;
+  try {
+    fn();
+    pop_control_stack();  // the catch frame (fn's own frames are popped)
+  } catch (const char*) {
+    restore_context(&econ);
+#ifdef DEBUG
+    stack_in_use_as_temporary = saved_temporaries;
+#endif
+    ok = false;
+    if (catch_value.type == T_STRING) {
+      err = catch_value.u.string;
+      if (!err.empty() && err[0] == '*') {
+        err.erase(0, 1);  // the driver's "system error" marker
+      }
+      while (!err.empty() && err.back() == '\n') {
+        err.pop_back();
+      }
+    } else {
+      err = "error";
+    }
+    free_svalue(&catch_value, "debugger eval");
+    catch_value = const1;
+  }
+  pop_context(&econ);
+  eval_note_caught_error();
+  eval_budget_reset();  // the debugger owns this budget
+  return ok;
+}
+
+// "clone/dap_fixture.lpc" -> "clone/dap_fixture" (the object-table key).
+std::string object_key_for(const program_t* p) {
+  std::string n = p && p->filename ? p->filename : "";
+  if (n.size() > 4 && n.compare(n.size() - 4, 4, ".lpc") == 0) {
+    n.erase(n.size() - 4);
+  } else if (n.size() > 2 && n.compare(n.size() - 2, 2, ".c") == 0) {
+    n.erase(n.size() - 2);
+  }
+  return n;
+}
+
+// The frame's argument and local slots, with the names an expression uses for
+// them: the captured source name, else argN / localN (as `variables` shows).
+void frame_slots(const FrameRegs& f, std::vector<std::string>& names,
+                 std::vector<svalue_t*>& slots) {
+  std::string fname;
+  int na, nl;
+  frame_func(f, fname, na, nl);
+  if (na < 0 || !f.fp_) {
+    return;
+  }
+  std::unordered_set<std::string> seen;
+  for (int pass = 0; pass < 2; pass++) {
+    bool const args = pass == 0;
+    int const n = slot_count(f, args, na, nl);
+    for (int i = 0; i < n; i++) {
+      int const slot = args ? i : na + i;
+      const char* real = local_name_for(f, slot);
+      std::string name = real ? real : ((args ? "arg" : "local") + std::to_string(i));
+      if (!seen.insert(name).second) {
+        name = "__dbg_slot" + std::to_string(slot);  // a shadowed duplicate
+      }
+      names.push_back(name);
+      slots.push_back(f.fp_ + slot);
+    }
+  }
+}
+
+// Compiles (or reuses) the eval program; *runtime_index is __dbg_eval's.
+program_t* eval_program(object_t* ob, const FrameRegs& f, const std::vector<std::string>& names,
+                        const std::string& expr, int* runtime_index, std::string& err) {
+  auto& s = g_session;
+  std::string const base = object_key_for(ob->prog);
+  object_t* holder = base.empty() ? nullptr : ObjectTable::instance().find(base);
+  bool const inherit = holder && !(holder->flags & O_DESTRUCTED) && holder->prog == ob->prog;
+
+  std::string src;
+  if (inherit) {
+    src += "inherit \"/" + base + "\";\n";
+  }
+  src += "mixed *__dbg_eval(";
+  for (size_t i = 0; i < names.size(); i++) {
+    src += (i ? ", mixed " : "mixed ") + names[i];
+  }
+  src += ") {\n  return ({ (\n" + expr + "\n  )";
+  for (const auto& n : names) {
+    src += ", " + n;
+  }
+  src += " });\n}\n";
+
+  char keybuf[64];
+  snprintf(keybuf, sizeof(keybuf), "%p/%p/%d/", static_cast<const void*>(ob->prog),
+           static_cast<const void*>(f.prog), static_cast<int>(f.entry->fr.table_index));
+  std::string const key = keybuf + src;
+  auto hit = s.eval_cache.find(key);
+  program_t* prog = hit != s.eval_cache.end() ? hit->second : nullptr;
+  if (!prog) {
+    if (s.eval_cache.size() >= kEvalCacheMax) {
+      eval_cache_clear();
+    }
+    compiler_diags_quiet = true;
+    g_compile.debugger_eval = true;
+    std::string thrown;
+    bool const ran = run_caught([&] { prog = compile_file(src, "__debugger_eval"); }, thrown);
+    g_compile.debugger_eval = false;
+    compiler_diags_quiet = false;
+    if (!prog) {
+      for (const auto& d : compiler_diags) {
+        if (!d.is_warning) {
+          err = std::string(d.message.data(), d.message.size());
+          break;
+        }
+      }
+      if (err.empty()) {
+        err = ran ? "the expression does not compile" : thrown;
+      }
+      return nullptr;
+    }
+    s.eval_cache[key] = prog;
+  }
+  for (int i = 0; i < prog->num_functions_defined; i++) {
+    if (prog->function_table[i].funcname &&
+        !strcmp(prog->function_table[i].funcname, "__dbg_eval")) {
+      *runtime_index = prog->last_inherited + i;
+      return prog;
+    }
+  }
+  err = "internal: __dbg_eval not found";
+  return nullptr;
+}
+
+}  // namespace
+
+void eval_cache_clear() {
+  for (auto& [key, prog] : g_session.eval_cache) {
+    free_prog(&prog);
+  }
+  g_session.eval_cache.clear();
+}
+
+bool evaluate_in_frame(int frame_id, const std::string& expr, svalue_t* out, std::string& err,
+                       bool* wrote_back) {
+  if (wrote_back) {
+    *wrote_back = false;
+  }
+  FrameRegs f;
+  if (!get_frame(frame_id, f)) {
+    err = "no such frame";
+    return false;
+  }
+  object_t* ob = f.ob;
+  if (!ob || (ob->flags & O_DESTRUCTED) || !ob->prog) {
+    err = "the frame's object is gone";
+    return false;
+  }
+  std::vector<std::string> names;
+  std::vector<svalue_t*> slots;
+  frame_slots(f, names, slots);
+
+  int runtime_index = -1;
+  program_t* prog = eval_program(ob, f, names, expr, &runtime_index, err);
+  if (!prog) {
+    return false;
+  }
+
+  // Its own budget: the mud's evaluation limit. While stopped the VM's timer
+  // is disarmed; from a breakpoint condition it is the running evaluation's,
+  // whose remaining budget is put back afterwards.
+  int64_t const outer_budget = get_eval();
+  set_eval(max_eval_cost > 0 ? max_eval_cost : 1000000);
+  svalue_t result{};
+  result.type = T_NUMBER;
+  bool const ok = run_caught(
+      [&] {
+        for (svalue_t* v : slots) {
+          push_svalue(v);
+        }
+        push_control_stack(FRAME_FUNCTION | FRAME_OB_CHANGE);
+        caller_type = ORIGIN_DRIVER;
+        csp->num_local_variables = static_cast<int>(slots.size());
+        current_prog = prog;
+        previous_ob = current_object;
+        current_object = ob;
+        function_t* fn = setup_new_frame(runtime_index);
+        call_program(current_prog, fn->address);
+        result = *sp--;  // take the returned array
+      },
+      err);
+  set_eval(g_session.stopped ? 0 : (outer_budget > 0 ? outer_budget : 1));
+  if (!ok) {
+    return false;
+  }
+  if (result.type != T_ARRAY || result.u.arr->size != static_cast<int>(slots.size()) + 1) {
+    free_svalue(&result, "debugger eval");
+    err = "internal: unexpected evaluation result";
+    return false;
+  }
+  assign_svalue_no_free(out, &result.u.arr->item[0]);
+  // Write back the locals the expression changed (`i = 5`). A displaced
+  // compound value is kept alive like setVariable's (Session::displaced).
+  for (size_t i = 0; i < slots.size(); i++) {
+    svalue_t* now = &result.u.arr->item[i + 1];
+    svalue_t* slot = slots[i];
+    if (now->type == slot->type && now->u.number == slot->u.number) {
+      continue;
+    }
+    if (slot->type != T_NUMBER && slot->type != T_REAL) {
+      svalue_t keep;
+      assign_svalue_no_free(&keep, slot);
+      g_session.displaced.push_back(keep);
+    }
+    assign_svalue(slot, now);
+    if (wrote_back) {
+      *wrote_back = true;
+    }
+  }
+  free_svalue(&result, "debugger eval");
+  return true;
+}
+
+bool lpc_value_is_true(const svalue_t* v) { return !(v->type == T_NUMBER && v->u.number == 0); }
+
+djson evaluate_request(const djson& args, std::string& err) {
+  std::string const expr = args.value("expression", "");
+  std::string const context = args.value("context", "");
+  int const frame_id = json_arg_int(args, "frameId", 0);
+
+  if (context == "hover") {
+    // Plain names only, through the inspector: hovering never runs code.
+    if (!is_identifier(expr)) {
+      err = "hover shows plain variables";
+      return djson();
+    }
+    FrameRegs f;
+    if (!get_frame(frame_id, f)) {
+      err = "no such frame";
+      return djson();
+    }
+    std::vector<std::string> names;
+    std::vector<svalue_t*> slots;
+    frame_slots(f, names, slots);
+    svalue_t* target = nullptr;
+    for (size_t i = 0; i < names.size() && !target; i++) {
+      if (names[i] == expr) {
+        target = slots[i];
+      }
+    }
+    if (!target) {
+      std::string ignored;
+      target = resolve_global(f.ob, expr, ignored);
+    }
+    if (!target) {
+      err = "not a variable here";
+      return djson();
+    }
+    djson var = render_var(expr, target);
+    return djson{{"result", var["value"]},
+                 {"type", var["type"]},
+                 {"variablesReference", var["variablesReference"]}};
+  }
+
+  if (!CONFIG_INT(__RC_DEBUGGER_EVAL__)) {
+    err = "expression evaluation is disabled ('debugger eval : 0')";
+    return djson();
+  }
+  svalue_t value{};
+  bool wrote = false;
+  if (!evaluate_in_frame(frame_id, expr, &value, err, &wrote)) {
+    return djson();
+  }
+  // Kept alive until detach: its children are expandable through handles.
+  g_session.displaced.push_back(value);
+  djson var = render_var("", &g_session.displaced.back());
+  djson body = {{"result", var["value"]},
+                {"type", var["type"]},
+                {"variablesReference", var["variablesReference"]}};
+  if (var.contains("indexedVariables")) {
+    body["indexedVariables"] = var["indexedVariables"];
+  }
+  if (var.contains("namedVariables")) {
+    body["namedVariables"] = var["namedVariables"];
+  }
+  if (wrote) {
+    send_event("invalidated", {{"areas", djson::array({"variables"})}});
+  }
+  return body;
 }
 
 }  // namespace dbg

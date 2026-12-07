@@ -222,6 +222,10 @@ const FlagEntry INT_FLAGS[] = {
     {"debugger port", __RC_DEBUGGER_PORT__, 0, 0, 65535, "Debugger",
      "WebSocket (DAP) source-level debugger listen port; 0 (the default) disables the debugger "
      "entirely, including compiler local/argument name capture (see src/debugger/DESIGN.md)."},
+    {"debugger eval", __RC_DEBUGGER_EVAL__, 1, 0, 1, "Debugger",
+     "1 (the default) lets an attached debugger evaluate LPC expressions in a stopped frame "
+     "(watch, debug console), break on conditions and log from logpoints. 0 disables all three, "
+     "for inspection without code execution; hover still shows plain variables."},
 };
 
 /*

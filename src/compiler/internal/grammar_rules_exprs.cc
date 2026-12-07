@@ -603,7 +603,7 @@ void rule_primary_expr_defined_name(parse_node_t** result, ident_hash_elem_t* ih
   } else if ((i = ihe->dn.global_num) != -1) {
     if (current_function_context) current_function_context->bindable = FP_NOT_BINDABLE;
     CREATE_OPCODE_1(*result, F_GLOBAL, VAR_TEMP(i)->type & ~DECL_MODS, i);
-    if (VAR_TEMP(i)->type & DECL_HIDDEN) {
+    if ((VAR_TEMP(i)->type & DECL_HIDDEN) && !g_compile.debugger_eval) {
       char buf[256];
       char* end = EndOf(buf);
       char* p;
@@ -1022,7 +1022,7 @@ void rule_primary_expr_functional_1(parse_node_t** result, LPC_INT val) {
     case FP_G_VAR:
       CREATE_OPCODE_1((*result)->l.expr, F_GLOBAL, 0, val >> 8);
       (*result)->v.number = FP_FUNCTIONAL | FP_NOT_BINDABLE;
-      if (VAR_TEMP((*result)->l.expr->l.number)->type & DECL_HIDDEN) {
+      if ((VAR_TEMP((*result)->l.expr->l.number)->type & DECL_HIDDEN) && !g_compile.debugger_eval) {
         char buf[256];
         char* end = EndOf(buf);
         char* p;
@@ -1283,7 +1283,7 @@ void rule_function_call_defined_name(parse_node_t** result, ident_hash_elem_t* i
 
     CREATE_OPCODE_1(func_node, F_GLOBAL, global_type, i);
 
-    if (VAR_TEMP(i)->type & DECL_HIDDEN) {
+    if ((VAR_TEMP(i)->type & DECL_HIDDEN) && !g_compile.debugger_eval) {
       char buf[256];
       char* end = EndOf(buf);
       char* p;

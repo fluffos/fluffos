@@ -4,6 +4,7 @@
 // the marker comments, so lines may move freely.
 
 int stop;  // spin() runs until a debugger sets this (dap-smoke: setVariable)
+private int secret = 7;  // a debugger expression may read privates
 
 int add(int a, int b) {
   int sum = a + b;  // DAP_STEP_INTO_TARGET

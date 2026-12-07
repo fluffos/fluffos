@@ -219,6 +219,9 @@ they always match the options it actually recognizes.
 |---------|------|---------|-------------|
 | `debugger port` | int | 0 | WebSocket (DAP) source-level debugger listen port; 0 (the default) disables the debugger "
      "entirely, including compiler local/argument name capture (see src/debugger/DESIGN.md). _(max 65535)_ |
+| `debugger eval` | int | 1 | 1 (the default) lets an attached debugger evaluate LPC expressions in a stopped frame "
+     "(watch, debug console), break on conditions and log from logpoints. 0 disables all three, "
+     "for inspection without code execution; hover still shows plain variables. _(max 1)_ |
 | `debugger address` | string | — | Bind address for 'debugger port'; defaults to 127.0.0.1 (loopback only). A non-loopback "
      "address additionally requires 'debugger password'. |
 | `debugger password` | string | — | Shared secret a debugger client must present in its attach request; required when "

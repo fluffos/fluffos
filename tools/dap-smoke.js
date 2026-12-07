@@ -510,6 +510,44 @@ async function main() {
     await c.request('continue', { threadId: 1 });
     check('the stepped call completes with the right result', await waitFor(() => out.includes('Result = 50'), 10000), out.slice(-200));
 
+    // Expression evaluation in a stopped frame (DESIGN.md 18.5): arguments,
+    // globals (private ones too), calls into the object, errors, hover, and
+    // a write to an argument that the resumed code then uses.
+    c.clearMsgs();
+    await c.request('setBreakpoints', {
+      source: { path: fixturePath }, breakpoints: [{ line: fixLine('DAP_STEP_INTO_TARGET') }],
+    });
+    out = '';
+    telnet.write('eval return "/clone/dap_fixture"->caller()\r\n');
+    const inAdd = await c.event('stopped', 15000).catch(() => null);
+    const fe = await topFrame();
+    check('stops in add() for evaluation', !!inAdd && String(fe.name).startsWith('add ('), JSON.stringify(fe));
+    const ev = async (expression, context) =>
+      c.request('evaluate', { expression, frameId: fe.id, context: context || 'watch' });
+    const e1 = await ev('a + b');
+    check('evaluate an expression over the arguments', e1.success && e1.body.result === '5', JSON.stringify(e1));
+    const e2 = await ev('secret + stop + 1');
+    check('evaluate reads object globals, private ones included',
+          e2.success && e2.body.result === '8', JSON.stringify(e2));
+    const e3 = await ev('query_parked_result() + 1');
+    check("evaluate calls the object's own functions", e3.success && e3.body.result === '1', JSON.stringify(e3));
+    const e4 = await ev('no_such_variable + 1');
+    check('a compile error comes back as the message',
+          !e4.success && /no_such_variable|[Uu]ndefined/.test(e4.message || ''), JSON.stringify(e4));
+    const e5 = await ev('error("dap-smoke eval boom")');
+    check('a runtime error comes back as the message',
+          !e5.success && String(e5.message).includes('dap-smoke eval boom'), JSON.stringify(e5));
+    const h1 = await ev('b', 'hover');
+    check('hover shows a plain variable', h1.success && h1.body.result === '3', JSON.stringify(h1));
+    const h2 = await ev('b + 1', 'hover');
+    check('hover never evaluates an expression', !h2.success, JSON.stringify(h2));
+    const e6 = await ev('a = 40', 'repl');
+    check('an assignment in the console writes the argument', e6.success && e6.body.result === '40', JSON.stringify(e6));
+    await c.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [] });
+    await c.request('continue', { threadId: 1 });
+    check('the resumed code uses the written value', await waitFor(() => out.includes('Result = 430'), 10000),
+          out.slice(-200));
+
     // Break on an uncaught LPC error.
     c.clearMsgs();
     await c.request('setExceptionBreakpoints', { filters: ['uncaught'] });

@@ -106,6 +106,9 @@ djson capabilities() {
       {"supportsSetVariable", true},
       {"supportsHitConditionalBreakpoints", true},
       {"supportsFunctionBreakpoints", true},
+      {"supportsEvaluateForHovers", true},
+      {"supportsConditionalBreakpoints", true},
+      {"supportsLogPoints", true},
       {"exceptionBreakpointFilters",
        djson::array({djson{{"filter", "uncaught"},
                            {"label", "Uncaught LPC Errors"},
@@ -318,6 +321,18 @@ void handle_request(const djson& msg) try {
         send_response(msg, true, body, nullptr);
       }
     }
+  } else if (cmd == "evaluate") {
+    if (!s.stopped) {
+      send_response(msg, false, nullptr, "evaluation is available while the VM is stopped");
+    } else {
+      std::string err;
+      djson body = evaluate_request(args, err);
+      if (body.is_null()) {
+        send_response(msg, false, nullptr, err.c_str());
+      } else {
+        send_response(msg, true, body, nullptr);
+      }
+    }
   } else if (cmd == "exceptionInfo") {
     send_response(msg, true,
                   djson{{"exceptionId", "LPC Error"},
@@ -450,6 +465,7 @@ void detach_client(bool close_socket) {
   s.attached = false;
   s.authed = false;
   s.handles.clear();
+  eval_cache_clear();  // frees programs only; runs no LPC
   if (s.stopped) {
     // Never leave the mud frozen because the client went away.
     s.resume = true;

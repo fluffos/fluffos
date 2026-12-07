@@ -217,6 +217,11 @@ struct Session {
   // checker via lpc_debugger_held_values().
   std::vector<svalue_t> displaced;
 
+  // Compiled expression programs (DESIGN.md 18.5), keyed by the object's
+  // program, the frame's function and the generated source. Each holds a
+  // program reference; freed at detach and when the cache fills.
+  std::map<std::string, program_t*> eval_cache;
+
   uint64_t saved_eval = 0;
 };
 
@@ -268,6 +273,14 @@ djson build_variables(int ref, int start, int count);
 // turns that into a DAP error response instead of a success body.
 djson set_variable_request(const djson& args, std::string& err);
 djson build_loaded_sources();
+// Expression evaluation (DESIGN.md 18.5). evaluate_in_frame() runs `expr` in
+// frame `frame_id`: on success *out holds the value (the caller owns it) and
+// *wrote_back says whether a frame local changed; on failure `err` says why.
+bool evaluate_in_frame(int frame_id, const std::string& expr, svalue_t* out, std::string& err,
+                       bool* wrote_back = nullptr);
+bool lpc_value_is_true(const svalue_t* v);
+djson evaluate_request(const djson& args, std::string& err);  // DAP evaluate
+void eval_cache_clear();
 djson build_objects_list(const std::string& filter, int start, int count);
 djson build_object_info(const std::string& name);
 djson build_file_list(const std::string& path);
