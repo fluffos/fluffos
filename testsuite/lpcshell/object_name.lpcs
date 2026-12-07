@@ -1,0 +1,2 @@
+find_object(file_name(this_object())) == this_object() ? "LOOKUP_OK" : "LOOKUP_BAD"
+file_name(this_object())[0..1] == "//" ? "SLASH_BAD" : "SLASH_OK"

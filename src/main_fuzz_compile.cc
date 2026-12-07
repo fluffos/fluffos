@@ -73,7 +73,7 @@ constexpr size_t kMaxChunks = 8;  // compiles are heavier than restores
 // make LeakSanitizer flag ordinary "still reachable, by design" state as a
 // leak, drowning out real findings.
 void compile_one(int index, const std::string& src) {
-  std::string name = "/fuzz_compile#" + std::to_string(index);
+  std::string name = "fuzz_compile#" + std::to_string(index);
 
   error_context_t econ{};
   save_context(&econ);
