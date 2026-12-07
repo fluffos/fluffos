@@ -545,6 +545,23 @@ async function main() {
     await c.request('continue', { threadId: 1 });
     check('the loop ends once the global is set', await waitFor(() => /Result = [0-9]+/.test(out), 10000), out.slice(-200));
 
+    // A function breakpoint stops on entry to the named function, wherever
+    // it is called from (DESIGN.md 18.3).
+    c.clearMsgs();
+    const fbp = await c.request('setFunctionBreakpoints', { breakpoints: [{ name: 'add' }] });
+    check('setFunctionBreakpoints binds a loaded function',
+          fbp.success && fbp.body.breakpoints[0].verified === true, JSON.stringify(fbp.body));
+    out = '';
+    telnet.write('eval return "/clone/dap_fixture"->caller()\r\n');
+    const atFn = await c.event('stopped', 15000).catch(() => null);
+    const ff = await topFrame();
+    check('a function breakpoint stops on entry, reason "function breakpoint"',
+          !!atFn && atFn.body.reason === 'function breakpoint' && String(ff.name).startsWith('add ('),
+          JSON.stringify(atFn && atFn.body) + ' ' + JSON.stringify(ff));
+    await c.request('setFunctionBreakpoints', { breakpoints: [] });
+    await c.request('continue', { threadId: 1 });
+    check('the call completes after it', await waitFor(() => out.includes('Result = 50'), 10000), out.slice(-200));
+
     // `next` over an `await` stops where THIS async body resumes (the line
     // after the await), not in the caller that got the promise meanwhile.
     c.clearMsgs();
@@ -566,6 +583,46 @@ async function main() {
           String(fb.name).startsWith('waiter (') && fb.line === fixLine('DAP_AFTER_AWAIT_LINE'),
           JSON.stringify(fb));
     await c.request('continue', { threadId: 1 });
+
+    // A parked async function is a thread of its own (DESIGN.md 18.4): its
+    // saved frame is its stack, its saved arguments and locals its scopes,
+    // and a write to one takes effect when it resumes.
+    out = '';
+    telnet.write('eval "/clone/dap_fixture"->make_gate()\r\n');
+    await waitFor(() => out.includes('Result'), 10000);
+    telnet.write('eval "/clone/dap_fixture"->parked_waiter(21)\r\n');
+    await sleep(500);
+    c.clearMsgs();
+    await c.request('pause', { threadId: 1 });
+    telnet.write('eval return 1\r\n');
+    await c.event('stopped', 10000).catch(() => null);
+    const thr = await c.request('threads', {});
+    const ct = (thr.body.threads || []).find((t) => String(t.name).startsWith('async parked_waiter()'));
+    check('a parked async function is listed as a thread', !!ct, JSON.stringify(thr.body));
+    if (ct) {
+      const cs = await c.request('stackTrace', { threadId: ct.id });
+      const cf = (cs.body.stackFrames || [])[0] || {};
+      check("its stack is the parked frame, at the await", cf.line === fixLine('DAP_PARKED_LINE'),
+            JSON.stringify(cs.body));
+      const sc = await c.request('scopes', { frameId: cf.id });
+      const byName = {};
+      for (const scope of sc.body.scopes || []) {
+        const v = await c.request('variables', { variablesReference: scope.variablesReference });
+        for (const x of v.body.variables || []) byName[x.name] = x.value;
+      }
+      check('its saved argument and local are shown by name',
+            byName.seed === '21' && byName.doubled === '42', JSON.stringify(byName));
+      const lsc = (sc.body.scopes || []).find((x) => x.name === 'Locals');
+      const w = await c.request('setVariable', { variablesReference: lsc.variablesReference, name: 'doubled', value: '99' });
+      check('setVariable writes the parked frame', w.success, JSON.stringify(w));
+    }
+    await c.request('continue', { threadId: 1 });
+    out = '';
+    telnet.write('eval "/clone/dap_fixture"->open_gate()\r\n');
+    await sleep(500);
+    telnet.write('eval return "/clone/dap_fixture"->query_parked_result()\r\n');
+    check('the write took effect when it resumed', await waitFor(() => out.includes('Result = 99'), 10000),
+          out.slice(-200));
     telnet.removeListener('data', onData);
   }
 

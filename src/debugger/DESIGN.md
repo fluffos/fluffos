@@ -831,7 +831,7 @@ LPC suite 2x, GTest, `dap-smoke.js`) before the next.
 | M3 | **Measured disabled cost** -- DONE | Measured, it was a real regression: an LPC hot loop ran 9-28% slower with `debugger port : 0`. Bisected to (a) the `local_names` pointer in `function_t`, which every call reads (~3%); (b) the never-taken hook test reshaping the whole dispatch loop (~2% under forced alignment, more in some layouts); (c) code placement (an unused 8-byte field at the end of `program_t` moved master ~10%). Fixed structurally: the debugger owns the local-name tables in a side map keyed by program (no VM struct changes), and `eval_instruction()` is instantiated twice -- `<false>` is master's loop exactly, `<true>` adds the hook, chosen once per entry (a client can only attach while no LPC runs). Result on `/command/speed` (97 ops, 3 alternating runs, RelWithDebInfo): geometric mean 1.019x master, with individual ops swinging -16%..+43% both ways -- placement noise, not added work. Method note: a single tight loop is dominated by code placement; judge with a broad benchmark, and with `-falign-functions=64 -falign-loops=64` builds to cancel placement when isolating a change. |
 | M4 | **Code-review findings** | Fix every blocker/should-fix from the independent review of the merged branch (tracked in the PR). |
 
-### 18.3 Function breakpoints (new)
+### 18.3 Function breakpoints (new) -- DONE
 
 DAP `setFunctionBreakpoints`, capability `supportsFunctionBreakpoints`. Names: `fn` (every program
 that defines `fn`) or `path::fn` (`/std/room::init`, extension-blind like source breakpoints).
@@ -843,7 +843,7 @@ reload exactly like source breakpoints -- the two kinds share one address store 
 way to debug event-driven mudlib code (`init`, `heart_beat`, `receive_message`) without knowing
 which file implements it.
 
-### 18.4 Async visibility (new)
+### 18.4 Async visibility (new) -- DONE
 
 Each parked async function becomes a DAP thread (`threads` returns thread 1 "LPC" plus one per
 parked coroutine, named `async fn() @ /obj#N`, ids stable for the coroutine's lifetime). For those

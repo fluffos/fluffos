@@ -105,6 +105,7 @@ djson capabilities() {
       {"supportsVariablePaging", true},
       {"supportsSetVariable", true},
       {"supportsHitConditionalBreakpoints", true},
+      {"supportsFunctionBreakpoints", true},
       {"exceptionBreakpointFilters",
        djson::array({djson{{"filter", "uncaught"},
                            {"label", "Uncaught LPC Errors"},
@@ -238,6 +239,8 @@ void handle_request(const djson& msg) try {
     send_response(msg, true, djson::object(), nullptr);
   } else if (cmd == "setBreakpoints") {
     send_response(msg, true, set_breakpoints_request(args), nullptr);
+  } else if (cmd == "setFunctionBreakpoints") {
+    send_response(msg, true, set_function_breakpoints_request(args), nullptr);
   } else if (cmd == "setExceptionBreakpoints") {
     s.break_uncaught = false;
     s.break_all = false;
@@ -256,8 +259,7 @@ void handle_request(const djson& msg) try {
     }
     send_response(msg, true, djson::object(), nullptr);
   } else if (cmd == "threads") {
-    send_response(msg, true, djson{{"threads", djson::array({djson{{"id", 1}, {"name", "LPC"}}})}},
-                  nullptr);
+    send_response(msg, true, build_threads(), nullptr);
   } else if (cmd == "pause") {
     arm_pause("pause", nullptr);
     send_response(msg, true, djson::object(), nullptr);
@@ -281,9 +283,11 @@ void handle_request(const djson& msg) try {
     if (!s.stopped) {
       send_response(msg, false, nullptr, "not stopped");
     } else {
+      int const tid = json_arg_int(args, "threadId", 1);
       send_response(msg, true,
-                    build_stack_trace(json_arg_int(args, "startFrame", 0),
-                                      json_arg_int(args, "levels", 0)),
+                    tid == 1 ? build_stack_trace(json_arg_int(args, "startFrame", 0),
+                                                 json_arg_int(args, "levels", 0))
+                             : build_coroutine_stack(tid),
                     nullptr);
     }
   } else if (cmd == "scopes") {
@@ -607,7 +611,7 @@ void lpc_debugger_instruction_hook() {
   if (!reason && (flags & LPC_DEBUG_BREAKPOINTS)) {
     auto it = s.bp_addrs.find(pc);
     if (it != s.bp_addrs.end() && dbg::breakpoint_hit_should_stop(it->second)) {
-      reason = "breakpoint";
+      reason = dbg::is_function_breakpoint(it->second) ? "function breakpoint" : "breakpoint";
       hit_bp = it->second;
     }
   }

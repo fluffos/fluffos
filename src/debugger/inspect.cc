@@ -26,6 +26,7 @@
 
 #include "vm/internal/base/machine.h"
 #include "vm/internal/base/mapping.h"
+#include "vm/internal/base/promise.h"  // parked coroutines (coroutine threads)
 #include "vm/internal/simulate.h"
 #include "vm/internal/otable.h"
 
@@ -58,6 +59,10 @@ inline int page_end(int size, int start, int count) {
 // Clamp a client-supplied paging `start` to a sane non-negative value.
 inline int page_start(int start) { return start < 0 ? 0 : start; }
 
+// A frame to inspect: a live control-stack frame, or the single saved frame
+// of a parked async function (a coroutine thread, DESIGN.md 18.4). Filled in
+// place by get_frame() and never copied -- for a coroutine `entry` points at
+// `synth`, this struct's own synthetic control-stack entry.
 struct FrameRegs {
   control_stack_t* entry = nullptr;  // identity: framekind + fr live here
   program_t* prog = nullptr;         // live registers of this frame:
@@ -65,9 +70,35 @@ struct FrameRegs {
   char* pc_ = nullptr;
   svalue_t* fp_ = nullptr;
   bool top = false;
+  int nslots = INT_MAX;  // valid slots at fp_ (a parked frame saved only so many)
+  control_stack_t synth{};
+  FrameRegs() = default;
+  FrameRegs(const FrameRegs&) = delete;
+  FrameRegs& operator=(const FrameRegs&) = delete;
 };
 
+lpc_coroutine_t* coroutine_for_tid(int tid) {
+  auto it = g_session.tid_coros.find(tid);
+  return it == g_session.tid_coros.end() ? nullptr : find_parked_coroutine(it->second);
+}
+
 bool get_frame(int idx, FrameRegs& out) {
+  if (idx >= kCoroFrameBase) {
+    lpc_coroutine_t* coro = coroutine_for_tid(idx - kCoroFrameBase);
+    if (!coro || !coro->prog) {
+      return false;
+    }
+    out.synth.framekind = FRAME_FUNCTION;
+    out.synth.fr.table_index = coro->table_index;
+    out.entry = &out.synth;
+    out.prog = coro->prog;  // the DEFINING program, which table_index indexes
+    out.ob = coro->ob;
+    out.pc_ = coro->prog->program + coro->pc_offset;  // next opcode, like a top frame
+    out.fp_ = coro->frame;
+    out.top = true;
+    out.nslots = coro->frame_size;
+    return true;
+  }
   if (idx < 0 || idx >= frame_count()) {
     return false;
   }
@@ -238,6 +269,14 @@ std::string preview(const svalue_t* sv) {
 // capture site), or the slot belonged to a for/switch-scoped local whose
 // block had already closed by the time the function finished compiling
 // (see the "Scoping honesty" note in the design doc).
+// How many argument (or local) slots of frame `f` can be read: all of them for
+// a live frame, never more than a parked frame actually saved.
+int slot_count(const FrameRegs& f, bool args, int na, int nl) {
+  int n = args ? na : (nl < 0 ? 0 : nl);
+  int const avail = args ? f.nslots : f.nslots - na;
+  return n < avail ? n : (avail < 0 ? 0 : avail);
+}
+
 const char* local_name_for(const FrameRegs& f, int slot) {
   if (frame_kind(f.entry->framekind) != FRAME_FUNCTION) {
     return nullptr;
@@ -401,7 +440,7 @@ svalue_t* resolve_lvalue(int ref, const std::string& name, std::string& err) {
         return nullptr;
       }
       bool args = (h.kind == VarHandle::kScopeArgs);
-      int n = args ? na : (nl < 0 ? 0 : nl);
+      int n = slot_count(f, args, na, nl);
       const char* prefix = args ? "arg" : "local";
       svalue_t* base = args ? f.fp_ : f.fp_ + na;
       for (int i = 0; i < n; i++) {
@@ -606,6 +645,28 @@ int frame_count() {
   return static_cast<int>(csp - &control_stack[0]) + 1;
 }
 
+djson render_frame(int id, const FrameRegs& f) {
+  std::string fname;
+  int na, nl;
+  frame_func(f, fname, na, nl);
+  const char* file;
+  int line;
+  frame_line(f, &file, &line);
+
+  std::string path = std::string("/") + file;
+  std::string base = path.substr(path.rfind('/') + 1);
+  djson frame = {{"id", id},
+                 {"name", fname + " (/" + (f.ob ? f.ob->obname : "?") + ")"},
+                 {"source", {{"name", base}, {"path", path}}},
+                 {"line", line},
+                 {"column", 1}};
+  short kind = frame_kind(f.entry->framekind);
+  if (kind == FRAME_CATCH || kind == FRAME_FAKE) {
+    frame["presentationHint"] = "subtle";
+  }
+  return frame;
+}
+
 djson build_stack_trace(int start, int levels) {
   int total = frame_count();
   if (levels <= 0) {
@@ -618,27 +679,55 @@ djson build_stack_trace(int start, int levels) {
     if (!get_frame(i, f)) {
       continue;
     }
-    std::string fname;
-    int na, nl;
-    frame_func(f, fname, na, nl);
-    const char* file;
-    int line;
-    frame_line(f, &file, &line);
-
-    std::string path = std::string("/") + file;
-    std::string base = path.substr(path.rfind('/') + 1);
-    djson frame = {{"id", i},
-                   {"name", fname + " (/" + (f.ob ? f.ob->obname : "?") + ")"},
-                   {"source", {{"name", base}, {"path", path}}},
-                   {"line", line},
-                   {"column", 1}};
-    short kind = frame_kind(f.entry->framekind);
-    if (kind == FRAME_CATCH || kind == FRAME_FAKE) {
-      frame["presentationHint"] = "subtle";
-    }
-    frames.push_back(frame);
+    frames.push_back(render_frame(i, f));
   }
   return djson{{"stackFrames", frames}, {"totalFrames", total}};
+}
+
+// Every parked async function is a DAP thread (DESIGN.md 18.4): thread 1 is
+// the VM, and each parked coroutine gets a stable thread id for as long as it
+// stays parked.
+djson build_threads() {
+  auto& s = g_session;
+  djson threads = djson::array({djson{{"id", 1}, {"name", "LPC"}}});
+  std::map<uint64_t, int> seen;
+  struct Ctx {
+    Session* s;
+    std::map<uint64_t, int>* seen;
+    djson* threads;
+  } ctx{&s, &seen, &threads};
+  visit_parked_coroutines(
+      [](lpc_coroutine_t* coro, void* p) {
+        auto* c = static_cast<Ctx*>(p);
+        auto it = c->s->coro_tids.find(coro->id);
+        int const tid = it != c->s->coro_tids.end() ? it->second : c->s->next_tid++;
+        (*c->seen)[coro->id] = tid;
+        std::string fn = "?";
+        if (coro->prog && coro->table_index >= 0 &&
+            coro->table_index < coro->prog->num_functions_defined &&
+            coro->prog->function_table[coro->table_index].funcname) {
+          fn = coro->prog->function_table[coro->table_index].funcname;
+        }
+        std::string ob = coro->ob && !(coro->ob->flags & O_DESTRUCTED) ? coro->ob->obname : "?";
+        c->threads->push_back({{"id", tid}, {"name", "async " + fn + "() (/" + ob + ")"}});
+      },
+      &ctx);
+  s.coro_tids = seen;  // forget coroutines that resumed or went away
+  s.tid_coros.clear();
+  for (const auto& [id, tid] : seen) {
+    s.tid_coros[tid] = id;
+  }
+  return djson{{"threads", threads}};
+}
+
+// stackTrace for a coroutine thread: its one parked frame.
+djson build_coroutine_stack(int tid) {
+  djson frames = djson::array();
+  FrameRegs f;
+  if (get_frame(kCoroFrameBase + tid, f)) {
+    frames.push_back(render_frame(kCoroFrameBase + tid, f));
+  }
+  return djson{{"stackFrames", frames}, {"totalFrames", static_cast<int>(frames.size())}};
 }
 
 djson build_scopes(int frame_id) {
@@ -698,7 +787,7 @@ djson build_variables(int ref, int start, int count) {
         break;
       }
       bool args = (h.kind == VarHandle::kScopeArgs);
-      int n = args ? na : (nl < 0 ? 0 : nl);
+      int n = slot_count(f, args, na, nl);
       const char* prefix = args ? "arg" : "local";
       svalue_t* base = args ? f.fp_ : f.fp_ + na;
       int end = page_end(n, start, count);

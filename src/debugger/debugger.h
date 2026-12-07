@@ -90,6 +90,18 @@ struct SrcBp {
   int hit_count = 0;
 };
 
+// One DAP function breakpoint (setFunctionBreakpoints): `fn`, or `path::fn`
+// to limit it to one file (extension-blind, like source breakpoints). Bound
+// to the entry address of every live program that DEFINES the function, so
+// an inherited function is broken once, in its defining program. `bp` carries
+// the id, verification and hitCondition state shared with source breakpoints.
+struct FuncBp {
+  std::string name;  // as the client gave it
+  std::string path;  // canonical, or empty for any file
+  std::string fn;
+  SrcBp bp;
+};
+
 // A variablesReference handle.  Valid only while stopped; pointers are
 // borrowed from the frozen world and the table is cleared on resume, so the
 // debugger holds no LPC references across resume (keeps the Debug-build
@@ -110,6 +122,9 @@ struct VarHandle {
 };
 
 constexpr int kHandleBase = 1000;
+// Frame ids of coroutine threads: kCoroFrameBase + thread id (live frames are
+// 0..depth-1, far below).
+constexpr int kCoroFrameBase = 1 << 24;
 constexpr int kPollEvery = 65536;     // instructions between transport polls
 constexpr int kAuthTimeoutSecs = 10;  // ws connect -> successful attach
 // A client that stops reading its responses must not grow the driver without
@@ -172,6 +187,7 @@ struct Session {
   int next_bp_id = 1;
   // canonical path ("std/room", extension-blind, no leading '/') -> bps
   std::map<std::string, std::vector<SrcBp>> bps;
+  std::vector<FuncBp> fbps;                 // function breakpoints
   std::unordered_map<char*, int> bp_addrs;  // live code address -> bp id
   std::unordered_map<program_t*, std::vector<char*>> bp_by_prog;
   // bp id -> the owning SrcBp, for the instruction hook's hit-count check.
@@ -181,6 +197,11 @@ struct Session {
   // rebind must never be trusted across one -- this map is the only
   // consumer, and it's always refreshed synchronously before use).
   std::unordered_map<int, SrcBp*> bp_by_id;
+
+  // ---- coroutine threads (DESIGN.md 18.4) ----
+  std::map<uint64_t, int> coro_tids;  // parked coroutine id -> DAP thread id
+  std::map<int, uint64_t> tid_coros;  // and back
+  int next_tid = 2;                   // thread 1 is the VM
 
   // ---- stopped-state handles ----
   std::vector<VarHandle> handles;
@@ -232,10 +253,15 @@ void breakpoints_clear_all();
 // unconditional). Called from the instruction hook on every address match;
 // false means "matched the address, but the condition says don't stop yet."
 bool breakpoint_hit_should_stop(int bp_id);
+djson set_function_breakpoints_request(const djson& args);
+// True when bp_id is a function breakpoint (stop reason "function breakpoint").
+bool is_function_breakpoint(int bp_id);
 
 // ---- inspect.cc ----
 int frame_count();
 djson build_stack_trace(int start, int levels);
+djson build_threads();
+djson build_coroutine_stack(int tid);
 djson build_scopes(int frame_id);
 djson build_variables(int ref, int start, int count);
 // Returns a null djson (and sets `err`) on failure; caller (debug_server.cc)

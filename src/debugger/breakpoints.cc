@@ -188,6 +188,37 @@ bool parse_hit_condition(const std::string& cond, std::string& op, long& n, std:
   return true;
 }
 
+// Does `p` define `fb`'s function (and live in its file, if it names one)?
+// Returns the function_table index, or -1. Only the program's OWN defined
+// functions count: an inherited function is bound in its defining program.
+int defined_function_index(program_t* p, const FuncBp& fb) {
+  if (!fb.path.empty() && strip_ext(p->filename ? p->filename : "") != fb.path) {
+    return -1;
+  }
+  for (int i = 0; i < p->num_functions_defined; i++) {
+    const function_t& f = p->function_table[i];
+    if (!f.funcname || fb.fn != f.funcname || f.address == ADDRESS_MAX) {
+      continue;
+    }
+    if (p->function_flags &&
+        (p->function_flags[p->last_inherited + i] & (FUNC_UNDEFINED | FUNC_PROTOTYPE))) {
+      continue;
+    }
+    return i;
+  }
+  return -1;
+}
+
+void register_addr(program_t* p, int offset, int bp_id);
+
+void bind_function(program_t* p, FuncBp& fb) {
+  int const i = defined_function_index(p, fb);
+  if (i >= 0) {
+    register_addr(p, p->function_table[i].address, fb.bp.id);
+    fb.bp.verified = true;
+  }
+}
+
 void register_addr(program_t* p, int offset, int bp_id) {
   auto& s = g_session;
   char* addr = p->program + offset;
@@ -213,7 +244,10 @@ void rebind_all(program_t* extra = nullptr) {
       s.bp_by_id[bp.id] = &bp;
     }
   }
-  if (s.bps.empty()) {
+  for (auto& fb : s.fbps) {
+    s.bp_by_id[fb.bp.id] = &fb.bp;
+  }
+  if (s.bps.empty() && s.fbps.empty()) {
     update_flags();
     return;
   }
@@ -260,6 +294,16 @@ void rebind_all(program_t* extra = nullptr) {
           register_addr(p, r.addr, bp.id);
         }
       }
+    }
+  }
+
+  for (auto& fb : s.fbps) {
+    fb.bp.verified = false;
+    if (!fb.bp.hit_condition_valid) {
+      continue;
+    }
+    for (program_t* p : progs) {
+      bind_function(p, fb);
     }
   }
   update_flags();
@@ -348,6 +392,58 @@ djson set_breakpoints_request(const djson& args) {
   return djson{{"breakpoints", result}};
 }
 
+// DAP setFunctionBreakpoints: replace the whole function-breakpoint set.
+// Names are `fn` or `path::fn`; an unresolvable name stays pending (verified
+// false) and binds when a program defining it loads.
+djson set_function_breakpoints_request(const djson& args) {
+  auto& s = g_session;
+  s.fbps.clear();
+  std::vector<std::string> errs;
+  if (args.contains("breakpoints") && args["breakpoints"].is_array()) {
+    for (const auto& b : args["breakpoints"]) {
+      FuncBp fb;
+      fb.name = b.is_object() ? b.value("name", "") : std::string();
+      size_t const sep = fb.name.rfind("::");
+      if (sep != std::string::npos) {
+        fb.path = canonical_lpc_path(fb.name.substr(0, sep).c_str());
+        fb.fn = fb.name.substr(sep + 2);
+      } else {
+        fb.fn = fb.name;
+      }
+      fb.bp.id = s.next_bp_id++;
+      fb.bp.hit_condition = b.is_object() ? b.value("hitCondition", "") : std::string();
+      std::string op, err;
+      long n = 0;
+      fb.bp.hit_condition_valid = parse_hit_condition(fb.bp.hit_condition, op, n, err);
+      if (fb.fn.empty()) {
+        fb.bp.hit_condition_valid = false;  // nothing to bind: permanently unverified
+        err = "expected a function name, or path::function";
+      }
+      errs.push_back(fb.bp.hit_condition_valid ? "" : err);
+      s.fbps.push_back(std::move(fb));
+    }
+  }
+  rebind_all();
+  djson result = djson::array();
+  for (size_t i = 0; i < s.fbps.size(); i++) {
+    djson entry = {{"id", s.fbps[i].bp.id}, {"verified", s.fbps[i].bp.verified}};
+    if (!errs[i].empty()) {
+      entry["message"] = errs[i];
+    }
+    result.push_back(entry);
+  }
+  return djson{{"breakpoints", result}};
+}
+
+bool is_function_breakpoint(int bp_id) {
+  for (const auto& fb : g_session.fbps) {
+    if (fb.bp.id == bp_id) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool breakpoint_hit_should_stop(int bp_id) {
   auto& s = g_session;
   auto it = s.bp_by_id.find(bp_id);
@@ -382,16 +478,21 @@ bool breakpoint_hit_should_stop(int bp_id) {
 
 void breakpoints_on_program_loaded(program_t* prog) {
   auto& s = g_session;
-  if (s.bps.empty() || !prog) {
+  if ((s.bps.empty() && s.fbps.empty()) || !prog) {
     return;
   }
-  // Only rebind when the new program actually involves a breakpointed file.
+  // Only rebind when the new program involves a breakpointed file or defines
+  // a function a function breakpoint names (a full rebind walks every live
+  // program, so skipping the irrelevant loads matters at boot).
   bool relevant = false;
   for (const auto& [canon, list] : s.bps) {
     if (!file_ids_for(prog, canon).empty()) {
       relevant = true;
       break;
     }
+  }
+  for (size_t k = 0; !relevant && k < s.fbps.size(); k++) {
+    relevant = defined_function_index(prog, s.fbps[k]) >= 0;
   }
   if (!relevant) {
     return;
@@ -406,18 +507,29 @@ void breakpoints_on_program_loaded(program_t* prog) {
       before[bp.id] = {bp.verified, bp.verified ? bp.actual_line : bp.req_line};
     }
   }
+  for (const auto& fb : s.fbps) {
+    before[fb.bp.id] = {fb.bp.verified, 0};
+  }
   rebind_all(prog);
-  if (s.attached) {
-    for (const auto& [canon, list] : s.bps) {
-      for (const auto& bp : list) {
-        int const line = bp.verified ? bp.actual_line : bp.req_line;
-        auto const& was = before[bp.id];
-        if (was.first != bp.verified || was.second != line) {
-          send_event("breakpoint",
-                     {{"reason", "changed"},
-                      {"breakpoint", {{"id", bp.id}, {"verified", bp.verified}, {"line", line}}}});
-        }
+  if (!s.attached) {
+    return;
+  }
+  for (const auto& [canon, list] : s.bps) {
+    for (const auto& bp : list) {
+      int const line = bp.verified ? bp.actual_line : bp.req_line;
+      auto const& was = before[bp.id];
+      if (was.first != bp.verified || was.second != line) {
+        send_event("breakpoint",
+                   {{"reason", "changed"},
+                    {"breakpoint", {{"id", bp.id}, {"verified", bp.verified}, {"line", line}}}});
       }
+    }
+  }
+  for (const auto& fb : s.fbps) {
+    if (before[fb.bp.id].first != fb.bp.verified) {
+      send_event("breakpoint",
+                 {{"reason", "changed"},
+                  {"breakpoint", {{"id", fb.bp.id}, {"verified", fb.bp.verified}}}});
     }
   }
 }
@@ -440,6 +552,7 @@ void breakpoints_on_program_freed(program_t* prog) {
 void breakpoints_clear_all() {
   auto& s = g_session;
   s.bps.clear();
+  s.fbps.clear();
   s.bp_addrs.clear();
   s.bp_by_prog.clear();
   s.bp_by_id.clear();

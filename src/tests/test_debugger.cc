@@ -1382,3 +1382,82 @@ TEST_F(DebuggerTest, DeeplyNestedArgumentsDoesNotOverflowStack) {
   s.outq.clear();
   dbg::update_flags();
 }
+
+// Function breakpoints (DAP setFunctionBreakpoints, DESIGN.md 18.3): `fn` or
+// `path::fn`, bound to the entry address of each program that DEFINES the
+// function -- an inherited one is broken once, in its defining program --
+// pending until such a program loads.
+TEST_F(DebuggerTest, FunctionBreakpointsBindToDefiningProgramsAndWaitForLoads) {
+  const char* base_file = "data/dbgtest_fb_base.lpc";
+  const char* child_file = "data/dbgtest_fb_child.lpc";
+  {
+    std::ofstream b(base_file);
+    b << "int foo() { return 1; }\n";
+    std::ofstream c(child_file);
+    c << "inherit \"/data/dbgtest_fb_base\";\nint bar() { return foo() + 1; }\n";
+  }
+  auto load = [](const char* name) -> object_t* {
+    object_t* ob = nullptr;
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      ob = load_object(name, 0);
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+    return ob;
+  };
+  object_t* child = load("/data/dbgtest_fb_child");
+  ASSERT_NE(child, nullptr);
+  program_t* base = child->prog->inherit[0].prog;
+  function_t* foo = find_function(base, "foo");
+  ASSERT_NE(foo, nullptr);
+
+  auto& s = dbg::g_session;
+  dbg::djson resp = dbg::set_function_breakpoints_request(
+      {{"breakpoints", dbg::djson::array({{{"name", "foo"}},
+                                          {{"name", "/data/dbgtest_fb_child::foo"}},
+                                          {{"name", "/data/dbgtest_fb_base.c::foo"}},
+                                          {{"name", "dbgtest_not_yet_defined"}},
+                                          {{"name", ""}}})}});
+  auto& r = resp["breakpoints"];
+  ASSERT_EQ(r.size(), 5u) << resp.dump();
+  EXPECT_TRUE(r[0]["verified"].get<bool>()) << "foo is defined (in the base program)";
+  EXPECT_FALSE(r[1]["verified"].get<bool>()) << "the child inherits foo, it does not define it";
+  EXPECT_TRUE(r[2]["verified"].get<bool>()) << "path::fn, extension-blind";
+  EXPECT_FALSE(r[3]["verified"].get<bool>()) << "pending";
+  EXPECT_FALSE(r[4]["verified"].get<bool>());
+  EXPECT_TRUE(r[4].contains("message")) << "an empty name is rejected with a reason";
+
+  // Bound once, at foo's entry in its defining program.
+  auto it = s.bp_addrs.find(base->program + foo->address);
+  ASSERT_NE(it, s.bp_addrs.end());
+  EXPECT_TRUE(dbg::is_function_breakpoint(it->second));
+  int foo_bindings = 0;
+  for (const auto& [addr, id] : s.bp_addrs) {
+    foo_bindings += id == r[0]["id"].get<int>();
+  }
+  EXPECT_EQ(foo_bindings, 1);
+
+  // The pending one binds, with a `changed` event, when a definer loads.
+  bool const was_attached = s.attached;
+  s.attached = true;
+  s.outq.clear();
+  object_t* later = LoadFixture("int dbgtest_not_yet_defined() { return 7; }\n",
+                                "dbgtest_fb_later");
+  s.attached = was_attached;
+  ASSERT_NE(later, nullptr);
+  bool bound = false;
+  for (const auto& text : s.outq) {
+    dbg::djson m = dbg::djson::parse(text, nullptr, false);
+    bound |= m.is_object() && m.value("event", "") == "breakpoint" &&
+             m["body"]["breakpoint"]["id"] == r[3]["id"] &&
+             m["body"]["breakpoint"]["verified"] == true;
+  }
+  s.outq.clear();
+  EXPECT_TRUE(bound) << "pending function breakpoint did not report binding";
+
+  std::remove(child_file);
+  std::remove(base_file);
+}

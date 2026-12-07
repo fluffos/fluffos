@@ -345,6 +345,11 @@ void abandon_coroutines_of_object(struct object_t* ob);
 
 /* One mapping per live suspended coroutine, oldest first (async_info()). */
 struct array_t* build_async_info();
+/* For the source debugger (src/debugger/inspect.cc): the PARKED coroutines --
+ * the ones async_info() lists (not running, not abandoned) -- in id order,
+ * and one of them by id (nullptr if it is not parked). */
+void visit_parked_coroutines(void (*visit)(lpc_coroutine_t* coro, void* ctx), void* ctx);
+lpc_coroutine_t* find_parked_coroutine(uint64_t id);
 /* Scheduler counters (async_info(1)): queue depth and drain deferrals. The
  * deferral count is the only portable way to observe that the drain yielded
  * -- wall-clock gaps cannot see it on a target whose host drives a virtual

@@ -2449,6 +2449,22 @@ mapping_t* build_async_scheduler_info() {
   return m;
 }
 
+void visit_parked_coroutines(void (*visit)(lpc_coroutine_t* coro, void* ctx), void* ctx) {
+  for (auto& entry : g_live_coroutines) {
+    if (!coroutine_is_running(entry.second) && !entry.second->abandoned) {
+      visit(entry.second, ctx);
+    }
+  }
+}
+
+lpc_coroutine_t* find_parked_coroutine(uint64_t id) {
+  auto it = g_live_coroutines.find(id);
+  if (it == g_live_coroutines.end() || coroutine_is_running(it->second) || it->second->abandoned) {
+    return nullptr;
+  }
+  return it->second;
+}
+
 array_t* build_async_info() {
   size_t n = 0;
   for (auto& entry : g_live_coroutines) {
