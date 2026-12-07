@@ -1013,6 +1013,10 @@ int recompile_object(object_t* target) {
     old_index[i] = find_global_variable(old_prog, names[i], &vtype, 0);
   }
 
+  // Bind source breakpoints into the new program BEFORE any object runs it,
+  // so a breakpoint in a global initializer can stop the __INIT below.
+  lpc_debugger_on_program_loaded(new_prog);
+
   // Snapshot the update set first: __INIT below runs arbitrary LPC that
   // may load/destruct objects and reshuffle obj_list.
   std::vector<object_t*> targets;
@@ -1126,8 +1130,10 @@ int recompile_object(object_t* target) {
     free_object(&tmp, "recompile_object");
   }
 
-  // Rebind any source breakpoints against the freshly swapped-in program
-  // (the old program's addresses die with it via deallocate_program()).
+  // And again now that the targets have dropped the old program: its
+  // addresses died with it (deallocate_program()), and a line resolved while
+  // both programs were alive may have come from the old code. The client is
+  // told about any breakpoint whose binding changed.
   lpc_debugger_on_program_loaded(new_prog);
 
   // Drop the compile's own reference; the updated objects hold theirs.

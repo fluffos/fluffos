@@ -355,6 +355,89 @@ TEST_F(DebuggerTest, BreakpointInsideIncludedHeaderFileResolves) {
   std::remove(header_path);
 }
 
+// Hot reload (recompile_object()) re-binds breakpoints into the new
+// program, and the client is told when a breakpoint's line moves -- not only
+// when a pending breakpoint first binds (DESIGN.md section 18.2, M1). Here two
+// lines are inserted above the breakpointed code, so line 2 now has no code
+// and the breakpoint snaps further down.
+TEST_F(DebuggerTest, HotReloadReportsABreakpointWhoseLineMoved) {
+  const char* file = "data/dbgtest_reload.lpc";
+  {
+    std::ofstream out(file);
+    ASSERT_TRUE(out.good());
+    out << "int f() {\n"
+           "  return 1;\n"
+           "}\n";
+  }
+  object_t* ob = nullptr;
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      ob = load_object("/data/dbgtest_reload", 0);
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+  }
+  ASSERT_NE(ob, nullptr);
+
+  dbg::djson resp = dbg::set_breakpoints_request(
+      {{"source", {{"path", "/data/dbgtest_reload.lpc"}}},
+       {"breakpoints", dbg::djson::array({{{"line", 2}}})}});
+  ASSERT_TRUE(resp["breakpoints"][0]["verified"].get<bool>()) << resp.dump();
+  ASSERT_EQ(resp["breakpoints"][0]["line"].get<int>(), 2) << resp.dump();
+  int const bp_id = resp["breakpoints"][0]["id"].get<int>();
+
+  {
+    std::ofstream out(file);
+    out << "// two lines\n"
+           "// inserted\n"
+           "int f() {\n"
+           "  return 1;\n"
+           "}\n";
+  }
+  auto& s = dbg::g_session;
+  bool const was_attached = s.attached;
+  s.attached = true;  // breakpoint events go only to an attached client
+  s.outq.clear();
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      recompile_object(ob);
+    } catch (...) {
+      restore_context(&econ);
+      ADD_FAILURE() << "recompile_object threw";
+    }
+    pop_context(&econ);
+  }
+  s.attached = was_attached;
+
+  int moved_to = 0;
+  for (const auto& text : s.outq) {
+    dbg::djson m = dbg::djson::parse(text, nullptr, false);
+    if (m.is_object() && m.value("event", "") == "breakpoint" &&
+        m["body"]["breakpoint"]["id"] == bp_id) {
+      moved_to = m["body"]["breakpoint"]["line"].get<int>();
+    }
+  }
+  s.outq.clear();
+  EXPECT_GT(moved_to, 2) << "no breakpoint event reported the moved line";
+
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      destruct_object(ob);
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+  }
+  std::remove(file);
+}
+
 // Companion regression test for the OTHER half of the fix: a function with
 // NO explicit return has only the IMPLICIT `return 0;` that rule_func()
 // itself synthesizes via CREATE_RETURN -- which deliberately keeps

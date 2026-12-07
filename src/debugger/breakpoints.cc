@@ -48,11 +48,14 @@ void collect_prog_rec(program_t* p, std::unordered_set<program_t*>& out) {
   }
 }
 
-// Every live program: each object's program plus its transitive inherits.
-void collect_programs(std::unordered_set<program_t*>& out) {
+// Every live program: each object's program plus its transitive inherits,
+// and `extra` -- a program no object runs yet (recompile_object() binds the
+// new program before swapping it in, so its global initializers can stop).
+void collect_programs(std::unordered_set<program_t*>& out, program_t* extra) {
   for (object_t* ob = obj_list; ob; ob = ob->next_all) {
     collect_prog_rec(ob->prog, out);
   }
+  collect_prog_rec(extra, out);
 }
 
 // File ids (1-based indexes into prog->strings) under which `canon` appears
@@ -193,9 +196,10 @@ void register_addr(program_t* p, int offset, int bp_id) {
   }
 }
 
-// Re-resolve every stored breakpoint against the live program set.  Returns
-// per-(path, index) verification results via the store itself.
-void rebind_all() {
+// Re-resolve every stored breakpoint against the live program set (plus
+// `extra`, see collect_programs()).  Returns per-(path, index) verification
+// results via the store itself.
+void rebind_all(program_t* extra = nullptr) {
   auto& s = g_session;
   s.bp_addrs.clear();
   s.bp_by_prog.clear();
@@ -215,7 +219,7 @@ void rebind_all() {
   }
 
   std::unordered_set<program_t*> progs;
-  collect_programs(progs);
+  collect_programs(progs, extra);
 
   for (auto& [canon, list] : s.bps) {
     // Gather candidate run starts across every program touching this file.
@@ -392,23 +396,26 @@ void breakpoints_on_program_loaded(program_t* prog) {
   if (!relevant) {
     return;
   }
-  // Snapshot verification state so newly-bound breakpoints get a DAP
-  // `breakpoint` event (pending -> verified).
-  std::map<int, bool> before;
+  // Snapshot what the client was last told, so every breakpoint whose
+  // binding changes gets a DAP `breakpoint` event: pending -> verified when
+  // its file first loads, and a moved (or vanished) line when a hot reload
+  // (recompile_object()) changes the code under it.
+  std::map<int, std::pair<bool, int>> before;
   for (const auto& [canon, list] : s.bps) {
     for (const auto& bp : list) {
-      before[bp.id] = bp.verified;
+      before[bp.id] = {bp.verified, bp.verified ? bp.actual_line : bp.req_line};
     }
   }
-  rebind_all();
+  rebind_all(prog);
   if (s.attached) {
     for (const auto& [canon, list] : s.bps) {
       for (const auto& bp : list) {
-        if (bp.verified && !before[bp.id]) {
+        int const line = bp.verified ? bp.actual_line : bp.req_line;
+        auto const& was = before[bp.id];
+        if (was.first != bp.verified || was.second != line) {
           send_event("breakpoint",
                      {{"reason", "changed"},
-                      {"breakpoint",
-                       {{"id", bp.id}, {"verified", true}, {"line", bp.actual_line}}}});
+                      {"breakpoint", {{"id", bp.id}, {"verified", bp.verified}, {"line", line}}}});
         }
       }
     }
