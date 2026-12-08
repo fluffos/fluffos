@@ -25,6 +25,8 @@ int remove_interactive(object);
 int query_ip_port(void | object);
 string zonetime(string, int);
 int is_daylight_savings_time(string, int);
+int zone_offset(string, int);
+string *zone_names();
 void debug_message(string);
 object function_owner(function);
 string repeat_string(string, int);

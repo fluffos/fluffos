@@ -27,7 +27,7 @@ RUN cmake .. -DMARCH_NATIVE=OFF -DSTATIC=ON \
 FROM alpine:3.18
 
 RUN apk add --no-progress --no-cache \
-    icu-data-full
+    icu-data-full tzdata
 
 WORKDIR /fluffos
 

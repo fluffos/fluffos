@@ -1420,7 +1420,7 @@ promise_t* promise_async_yield() {
           static_cast<int>(limit));
   }
 
-  auto* p = promise_alloc();
+  auto* p = promise_alloc(PromiseKind::kYield);
 
   if (g_promises_shut_down) {
     /* Past promise_cleanup(): no further loop pass will happen, so there is
@@ -1468,9 +1468,110 @@ promise_t* promise_async_yield() {
   return p;
 }
 
-promise_t* promise_alloc() {
+/* The pending registry behind promise_info(): every PENDING promise that has
+ * a creator, oldest first. Intrusive and unreferenced -- it must never keep a
+ * promise alive, and a promise is allocated on every async call, so linking
+ * is two pointer writes with no allocation. Each entry holds a reference to
+ * its creator object, which the ref checker cannot see from here
+ * (mark_promise_queue() marks them, AGENTS.md section 3). */
+static uintptr_t g_pending_head = 0; /* encoded, see below */
+static uintptr_t g_pending_tail = 0;
+
+/* A registry that points at allocations makes every one of them reachable to
+ * LeakSanitizer, which would then never report a leaked pending promise --
+ * an unreachable adoption cycle, say. So neither the head and tail nor the
+ * links inside each promise are stored as pointers: they are XOR-mangled,
+ * the same way the DEBUGMALLOC table hides its chains (md_chain_encode(),
+ * base/internal/md.h; AGENTS.md section 3). The mask keeps a mangled value
+ * non-canonical so it cannot alias a live allocation, and 0 stays 0. */
+static const uintptr_t kPendingLinkMask = static_cast<uintptr_t>(0xA5A5A5A5A5A5A5A5ULL);
+
+static inline uintptr_t pending_encode(promise_t* p) {
+  return p != nullptr ? reinterpret_cast<uintptr_t>(p) ^ kPendingLinkMask : 0;
+}
+
+static inline promise_t* pending_decode(uintptr_t link) {
+  return link != 0 ? reinterpret_cast<promise_t*>(link ^ kPendingLinkMask) : nullptr;
+}
+
+static inline promise_t* pending_first() { return pending_decode(g_pending_head); }
+
+static inline promise_t* pending_next(promise_t* p) { return pending_decode(p->info_next); }
+
+static void pending_link(promise_t* p, object_t* creator) {
+  p->creator = creator;
+  add_ref(creator, "promise creator");
+  p->created = get_current_time();
+  p->info_next = 0;
+  p->info_prev = g_pending_tail;
+  if (g_pending_tail != 0) {
+    pending_decode(g_pending_tail)->info_next = pending_encode(p);
+  } else {
+    g_pending_head = pending_encode(p);
+  }
+  g_pending_tail = pending_encode(p);
+}
+
+static void pending_unlink(promise_t* p) {
+  if (p->creator == nullptr) {
+    return;
+  }
+  /* the stored links are already encoded, so they are copied as they are */
+  if (p->info_prev != 0) {
+    pending_decode(p->info_prev)->info_next = p->info_next;
+  } else {
+    g_pending_head = p->info_next;
+  }
+  if (p->info_next != 0) {
+    pending_decode(p->info_next)->info_prev = p->info_prev;
+  } else {
+    g_pending_tail = p->info_prev;
+  }
+  p->info_prev = 0;
+  p->info_next = 0;
+  /* free_object() poisons the pointer it is handed rather than nulling it,
+   * and a null creator is this entry's "not linked" flag */
+  object_t* creator = p->creator;
+  p->creator = nullptr;
+  free_object(&creator, "promise creator");
+}
+
+static const char* promise_kind_name(PromiseKind kind) {
+  switch (kind) {
+    case PromiseKind::kCreate:
+      return PROMISE_KIND_CREATE;
+    case PromiseKind::kThen:
+      return PROMISE_KIND_THEN;
+    case PromiseKind::kAsync:
+      return PROMISE_KIND_ASYNC;
+    case PromiseKind::kCombinator:
+      return PROMISE_KIND_COMBINATOR;
+    case PromiseKind::kCallOut:
+      return PROMISE_KIND_CALL_OUT;
+    case PromiseKind::kYield:
+      return PROMISE_KIND_YIELD;
+    case PromiseKind::kIo:
+      return PROMISE_KIND_IO;
+    case PromiseKind::kExternal:
+      return PROMISE_KIND_EXTERNAL;
+    case PromiseKind::kInternal:
+      break; /* never linked, so never listed */
+  }
+  return "internal";
+}
+
+promise_t* promise_alloc(PromiseKind kind) {
   auto* p = reinterpret_cast<promise_t*>(
       DCALLOC(1, sizeof(promise_t), TAG_PROMISE, "promise_alloc"));
+  p->kind = kind;
+  p->creator = nullptr;
+  p->created = 0;
+  p->info_prev = 0;
+  p->info_next = 0;
+  if (kind != PromiseKind::kInternal && current_object != nullptr &&
+      !(current_object->flags & O_DESTRUCTED)) {
+    pending_link(p, current_object);
+  }
   p->ref = 1;
   p->state = PROMISE_PENDING;
   p->handled = false;
@@ -1540,6 +1641,7 @@ void free_promise(promise_t* p) {
 }
 
 void dealloc_promise(promise_t* p) {
+  pending_unlink(p);
   if (p->state == PROMISE_PENDING) {
     fire_cancel_handler(p);
   }
@@ -1645,6 +1747,7 @@ int promise_settle(promise_t* p, svalue_t* value, int rejected, bool from_cancel
   /* Record the bit only when this settle wins. A late combinator input or
    * a declined cancel must not flip an already-decided promise. */
   p->from_cancel = rejected && from_cancel;
+  pending_unlink(p); /* no longer pending: off promise_info() */
   if (!rejected) {
     p->state = PROMISE_FULFILLED;
   } else if (from_cancel) {
@@ -1848,7 +1951,7 @@ void deliver_combinator(promise_combinator_t* c, int index, svalue_t* value, boo
 
 promise_t* promise_combinator_start(uint8_t kind, array_t* inputs) {
   int const n = inputs->size;
-  promise_t* result = promise_alloc();
+  promise_t* result = promise_alloc(PromiseKind::kCombinator);
 
   if (n == 0) {
     /* Decided here rather than left to the loop, and deliberately not
@@ -2001,7 +2104,7 @@ int promise_request_cancel(promise_t* p) {
    * reachable from an ordinary async_info() call. The queued reaction holds a
    * ref on this one for exactly as long as the coroutine is queued, so the
    * lifetimes match. */
-  promise_t* s = promise_alloc();
+  promise_t* s = promise_alloc(PromiseKind::kInternal);
   svalue_t reason;
   reason.type = T_STRING;
   reason.subtype = STRING_CONSTANT;
@@ -2038,7 +2141,7 @@ void run_async_function(char* entry_pc, const function_t* funp) {
    * subtype, taken from the coroutine's declared return type -- promise<T>
    * for an `async T f()`. See promise_value_subtype(). */
   unsigned short const value_type = promise_value_subtype(promise_of_type(funp->type));
-  promise_t* p = promise_alloc();
+  promise_t* p = promise_alloc(PromiseKind::kAsync);
   /* also recorded on the promise itself, so paths that build a fresh
    * svalue for it (async_info()'s mapping) can restore the annotation */
   p->value_type = value_type;
@@ -2504,6 +2607,51 @@ array_t* build_async_info() {
   return v;
 }
 
+array_t* build_promise_info() {
+  /* A destructed creator answers for nothing: its promises are left alone
+   * (another object may still settle them) and simply stop being listed. */
+  size_t n = 0;
+  for (promise_t* p = pending_first(); p != nullptr; p = pending_next(p)) {
+    if (!(p->creator->flags & O_DESTRUCTED)) {
+      n++;
+    }
+  }
+  /* Guarded like build_async_info(): the add_mapping_* calls can error(), and
+   * until the return this function is the only owner of the array and the
+   * mapping under construction (AGENTS.md section 4). No LPC runs in here, so
+   * the registry cannot change between the count and the fill. */
+  array_t* v = allocate_array(n);
+  mapping_t* m = nullptr;
+  bool done = false;
+  DEFER {
+    if (!done) {
+      if (m != nullptr) {
+        free_mapping(m);
+      }
+      free_array(v);
+    }
+  };
+  time_t const now = get_current_time();
+  int i = 0;
+
+  for (promise_t* p = pending_first(); p != nullptr; p = pending_next(p)) {
+    if (p->creator->flags & O_DESTRUCTED) {
+      continue;
+    }
+    m = allocate_mapping(3);
+    add_mapping_object(m, "object", p->creator);
+    add_mapping_string(m, "kind", promise_kind_name(p->kind));
+    add_mapping_pair(m, "age", now > p->created ? static_cast<long>(now - p->created) : 0L);
+
+    v->item[i].type = T_MAPPING;
+    v->item[i].u.map = m;
+    m = nullptr; /* ownership now in the array */
+    i++;
+  }
+  done = true;
+  return v;
+}
+
 void push_refed_promise(promise_t* p) {
   STACK_INC;
   sp->type = T_PROMISE;
@@ -2575,6 +2723,10 @@ void mark_promise_queue() {
    * registry, which is a C++ global the allocation sweep never walks. */
   for (auto* p : g_pending_yields) {
     p->extra_ref++;
+  }
+  /* The pending registry's reference to each promise's creator object. */
+  for (promise_t* p = pending_first(); p != nullptr; p = pending_next(p)) {
+    p->creator->extra_ref++;
   }
   /* Combinators, likewise off-graph -- and marked ONCE per aggregate rather
    * than from each of the N reactions pointing at it, because those N share

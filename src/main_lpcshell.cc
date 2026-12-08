@@ -66,6 +66,7 @@
 
 #include "compiler/internal/compiler.h"
 #include "base/internal/scratchpad.h"
+#include "compiler/internal/lexer_scan.h"
 #include "compiler/internal/lexer_utils.h"
 #include "mainlib.h"
 #include "vm/vm.h"
@@ -206,15 +207,72 @@ struct Session {
   }
 };
 
+// True when `text` holds a ',' outside every bracket, literal and comment --
+// the separator of a multi-variable declaration, as opposed to one inside
+// the initializer (`f(1, 2)`, `({ 1, 2 })`, `"a, b"`, `` `Hello, world` ``,
+// `1 /* a, b */`).
+//
+// Where a literal or a comment starts and ends is the compiler's own
+// classifier's call (lexer_scan.h, which is tested against the scanner),
+// not a second hand-written guess at it: a template literal, a block
+// comment and a lone apostrophe are exactly the cases a guess gets wrong.
+bool HasTopLevelComma(const std::string& text) {
+  struct Src {
+    const std::string& text;
+    size_t pos = 0;
+    int peek(int k) const {
+      size_t const at = pos + static_cast<size_t>(k);
+      return at < text.size() ? static_cast<unsigned char>(text[at]) : 0;
+    }
+    void advance() { pos++; }
+    void keep(int) {}
+  } src{text};
+
+  int depth = 0;
+  for (;;) {
+    lpc_lex::UnitInfo const unit = lpc_lex::scan_one_unit(src);
+    if (unit.unit == lpc_lex::Unit::kEof) return false;
+    if (unit.unit != lpc_lex::Unit::kOrdinary) continue;
+    switch (unit.ch) {
+      case '(':
+      case '[':
+      case '{':
+        depth++;
+        break;
+      case ')':
+      case ']':
+      case '}':
+        depth--;
+        break;
+      case ',':
+        if (depth == 0) return true;
+        break;
+      default:
+        break;
+    }
+  }
+}
+
 // Recognizes a single-variable declaration line: `<type> [*] name [= rest];`
 // Returns true and fills `name`/`rest_stmt` (the same statement with the
 // leading type keyword stripped, so it becomes a plain assignment/no-op
 // targeting a global instead of redeclaring a function-local) on match.
+//
+// The type keyword has to END before the name starts -- whitespace or a
+// '*' between them -- or an assignment to a variable whose name merely
+// begins with one (`interval = 5;`, `objects = ({});`) reads as a
+// declaration of what is left of the name (`erval`, `s`).
+//
+// A declaration of several variables (`int a = 1, b = 2;`) is not a single
+// declaration: stripping its type would leave `a = 1, b = 2;`, which
+// assigns an undeclared `b`. It is left alone and runs as an ordinary
+// statement, declaring locals, exactly like `int a, b;`.
 bool MatchSingleDeclaration(const std::string& stmt, std::string* name, std::string* rest_stmt) {
   static const std::regex re(
-      R"(^\s*(?:int|float|string|object|mixed|mapping|function|buffer)\s*\*?\s*([A-Za-z_]\w*)\s*(=.*)?;\s*$)");
+      R"(^\s*(?:int|float|string|object|mixed|mapping|function|buffer)(?:\s+|\s*\*\s*)([A-Za-z_]\w*)\s*(=.*)?;\s*$)");
   std::smatch m;
   if (!std::regex_match(stmt, m, re)) return false;
+  if (m[2].matched && HasTopLevelComma(m[2].str())) return false;
   *name = m[1].str();
   *rest_stmt = m[2].matched ? (*name + " " + m[2].str() + ";") : (*name + ";");
   return true;
@@ -257,7 +315,7 @@ enum class Attempt {
 
 Attempt RunAttempt(Session* session, const std::string& body_src, bool want_result,
                    std::string* printed_result, std::string* error_message) {
-  std::string name = "/lpcshell#" + std::to_string(session->counter++);
+  std::string name = "lpcshell#" + std::to_string(session->counter++);
 
   // __lpcshell_snapshot() is defined FIRST and __lpcshell_eval() (which
   // contains the user's just-typed, possibly-erroneous code) LAST: a
