@@ -25,6 +25,10 @@
  *       and O(i) per access, which made the old parser O(n^2) on long
  *       inputs), astral-plane characters encode as \uXXXX\uXXXX surrogate
  *       pairs, and json_decode() also accepts a buffer.
+ * v1.1.1: Geometric growth of the decoder's arrays and buffers stops at
+ *         the driver's "maximum array size" / "maximum buffer size", so a
+ *         value that fits those limits decodes even when the next doubling
+ *         would not.
  *
  * LICENSE
  *
@@ -59,8 +63,41 @@
 #define JSON_DECODE_PARSE_POS       1
 #define JSON_DECODE_PARSE_FIELDS    2
 
+/*
+ * The driver's allocation limits, read when a container grows: they are
+ * runtime configuration (set_config() can change them), so there is no
+ * preprocessor symbol for them. The slot numbers are those of the driver's
+ * include/runtime_config.h, which guarantees they never change. 0 means
+ * "unknown": growth is then purely geometric.
+ */
+#if defined(FLUFFOS) && efun_defined(get_config)
+#define JSON_MAX_ARRAY_SIZE         get_config(267)  /* __MAX_ARRAY_SIZE__ */
+#define JSON_MAX_BUFFER_SIZE        get_config(268)  /* __MAX_BUFFER_SIZE__ */
+#else
+#define JSON_MAX_ARRAY_SIZE         0
+#define JSON_MAX_BUFFER_SIZE        0
+#endif
+
 private mixed json_decode_parse_value(mixed *parse);
 private varargs mixed json_decode_parse_string(mixed *parse, int initiator_checked);
+
+/*
+ * The size to grow a container of <have> slots to so that it holds at
+ * least <need>: doubled until it fits, but never past <max> (the driver's
+ * limit for that container; 0 for none) while <need> itself is within it.
+ * A <need> over the limit is returned as is, and the driver reports it.
+ */
+private int json_grow_size(int have, int need, int max) {
+  int size = have * 2 || 16;
+
+  while (size < need)
+    size *= 2;
+  if (max > 0 && size > max)
+    size = max;
+  if (size < need)
+    size = need;
+  return size;
+}
 
 /*
  * Append bytes to a growing buffer. <bytes> may be a buffer, a string
@@ -72,8 +109,12 @@ private void json_append(buffer ref dst, int ref len, mixed bytes) {
   buffer add = to_buffer(bytes);
   int n = sizeof(add);
 
-  while (len + n > sizeof(dst))
-    dst += allocate_buffer(sizeof(dst) || 16);
+  if (len + n > sizeof(dst))
+    dst += allocate_buffer(json_grow_size(
+      sizeof(dst),
+      len + n,
+      JSON_MAX_BUFFER_SIZE
+    ) - sizeof(dst));
   if (n)
     dst[len..len + n - 1] = add;
   len += n;
@@ -201,7 +242,11 @@ private mixed json_decode_parse_array(mixed *parse) {
     value = json_decode_parse_value(parse);
 
     if (count >= sizeof(values))
-      values += allocate(sizeof(values));
+      values += allocate(json_grow_size(
+        sizeof(values),
+        count + 1,
+        JSON_MAX_ARRAY_SIZE
+      ) - sizeof(values));
     values[count++] = value;
 
     // Skip whitespace and check for comma or closing bracket
@@ -280,7 +325,8 @@ private varargs mixed json_decode_parse_string(mixed *parse, int initiator_check
   }
 
   // Escapes present: build the result, seeded with the clean prefix
-  result = text[start..pos - 1] + allocate_buffer(64);
+  // (json_append() adds the room for what follows)
+  result = text[start..pos - 1];
   result_len = pos - start;
 
   while (1) {
