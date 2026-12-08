@@ -597,6 +597,41 @@ void test_performance_large_strings() {
   ASSERT_EQ(large_string, decoded);
 }
 
+#define MAX_ARRAY_SIZE_SLOT 267  // __MAX_ARRAY_SIZE__ (CFG_INT(11))
+#define MAX_BUFFER_SIZE_SLOT 268  // __MAX_BUFFER_SIZE__ (CFG_INT(12))
+
+// A value that fits the driver's limits decodes even when the decoder's
+// next doubling step would not fit them. The limits are lowered for the
+// calls only, and restored before anything is asserted.
+void test_decode_growth_at_limits() {
+  int orig_array = get_config(MAX_ARRAY_SIZE_SLOT);
+  int orig_buffer = get_config(MAX_BUFFER_SIZE_SLOT);
+  string at_limit = "[" + implode(allocate(9000, "0"), ",") + "]";
+  string over_limit = "[" + implode(allocate(9001, "0"), ",") + "]";
+  string plain = sprintf("%70000s", "");
+  mixed fits, str;
+  mixed err_fits, err_over, err_str;
+
+  // 9000 elements: the array doubles to 8192, and 16384 is over the limit
+  set_config(MAX_ARRAY_SIZE_SLOT, 9000);
+  err_fits = catch(fits = json_decode(at_limit));
+  err_over = catch(json_decode(over_limit));
+  set_config(MAX_ARRAY_SIZE_SLOT, orig_array);
+
+  // An escape, then 70000 plain bytes: the result buffer has doubled to
+  // 65536, and 131072 is over the limit
+  set_config(MAX_BUFFER_SIZE_SLOT, 100000);
+  err_str = catch(str = json_decode("\"\\n" + plain + "\\n\""));
+  set_config(MAX_BUFFER_SIZE_SLOT, orig_buffer);
+
+  ASSERT2(!err_fits, sprintf("%O", err_fits));
+  ASSERT_EQ(9000, sizeof(fits));
+  // One element more than the limit is still the driver's error
+  ASSERT(err_over);
+  ASSERT2(!err_str, sprintf("%O", err_str));
+  ASSERT_EQ("\n" + plain + "\n", str);
+}
+
 void do_tests() {
   string err;
   if (!find_object("/std/json")) {
@@ -613,6 +648,9 @@ void do_tests() {
 
   test_decode_buffer_growth();
   write("✓ Buffer growth regression tests passed\n");
+
+  test_decode_growth_at_limits();
+  write("✓ Growth at the driver's limits tests passed\n");
 
   test_decode_booleans_null();
   write("✓ Boolean/null decoding tests passed\n");

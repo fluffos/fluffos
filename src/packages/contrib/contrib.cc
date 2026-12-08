@@ -2,11 +2,13 @@
 
 #include "thirdparty/scope_guard/scope_guard.hpp"  // DEFER
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <map>
 #include <vector>
 
+#include <dirent.h>    // zone_names() walks the zoneinfo tree
 #include <sys/stat.h>  // for struct stat
 
 #include <memory>  // for std::unique_ptr (deep_copy_* error-unwind guards)
@@ -1906,7 +1908,7 @@ vm::Value f_query_ip_port(vm::EfunArgs&, std::optional<object_t*> ob) {
  ** mud time or GMT, and this isn't always correct.
  */
 
-#if defined F_ZONETIME || defined F_IS_DAYLIGHT_SAVINGS_TIME
+#if defined F_ZONETIME || defined F_IS_DAYLIGHT_SAVINGS_TIME || defined F_ZONE_OFFSET
 
 const char* set_timezone(const char* new_tz) {
   static char put_tz[80];
@@ -1988,6 +1990,134 @@ vm::Value f_is_daylight_savings_time(vm::EfunArgs&, vm::StringArg tz, LPC_INT wh
   }
   reset_timezone(old_tz);
   return result;
+}
+#endif
+
+#ifdef F_ZONE_OFFSET
+// Seconds east of UTC that `tz` is at `when`. The zone's civil time is read
+// back as if it were UTC and the difference taken, because struct tm has no
+// tm_gmtoff on MinGW.
+vm::Value f_zone_offset(vm::EfunArgs&, vm::StringArg tz, LPC_INT when) {
+  time_t t = when;
+  const char* old_tz = set_timezone(tz.c_str());
+  struct tm res = {};
+  struct tm* lt = localtime_r(&t, &res);
+  reset_timezone(old_tz);
+  if (!lt) {
+    error("bad argument to zone_offset.");
+  }
+  res.tm_isdst = 0;
+#ifdef _WIN32
+  time_t as_utc = _mkgmtime(&res);
+#else
+  time_t as_utc = timegm(&res);
+#endif
+  return static_cast<LPC_INT>(as_utc) - static_cast<LPC_INT>(t);
+}
+#endif
+
+#ifdef F_ZONE_NAMES
+namespace {
+
+// Area/Location/Sublocation is the deepest a real zone name goes.
+enum { kMaxZoneDepth = 3 };
+
+// A compiled zone begins with the magic "TZif" (RFC 8536); the tables and
+// text files that share the directory (zone.tab, tzdata.zi, ...) do not.
+bool is_tzif_file(const std::string& path) {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) {
+    return false;
+  }
+  char magic[4];
+  bool ok = fread(magic, 1, sizeof(magic), f) == sizeof(magic) && memcmp(magic, "TZif", 4) == 0;
+  fclose(f);
+  return ok;
+}
+
+bool is_zone_name(std::string_view name) {
+  for (unsigned char c : name) {
+    if (!isalnum(c) && c != '/' && c != '_' && c != '-' && c != '+') {
+      return false;
+    }
+  }
+  return !name.empty();
+}
+
+// Adds the zones under `dir`, named `prefix` + file name. An entry that
+// cannot be read is skipped on its own, so one broken link or unreadable
+// directory does not cost the rest of the list. `seen` holds the directories
+// from the root down to `dir`: a link back into one of them is not followed.
+void collect_zone_names(const std::string& dir, const std::string& prefix, int depth,
+                        struct stat* seen, std::vector<std::string>* names) {
+  DIR* d = opendir(dir.c_str());
+  if (!d) {
+    return;
+  }
+  while (struct dirent* entry = readdir(d)) {
+    std::string_view leaf = entry->d_name;
+    if (leaf == "." || leaf == "..") {
+      continue;
+    }
+    std::string path = dir + "/" + std::string(leaf);
+    // stat() follows links: an alias such as Asia/Calcutta is a link to its
+    // zone and is listed under its own name.
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) {
+      continue;
+    }
+    if (S_ISDIR(st.st_mode)) {
+      // posix/ and right/ repeat the whole tree.
+      if (depth + 1 >= kMaxZoneDepth || (depth == 0 && (leaf == "posix" || leaf == "right"))) {
+        continue;
+      }
+      bool loops = false;
+      for (int i = 0; i <= depth && !loops; i++) {
+        loops = st.st_ino != 0 && st.st_ino == seen[i].st_ino && st.st_dev == seen[i].st_dev;
+      }
+      if (!loops) {
+        seen[depth + 1] = st;
+        collect_zone_names(path, prefix + std::string(leaf) + "/", depth + 1, seen, names);
+      }
+    } else if (S_ISREG(st.st_mode)) {
+      // Only regular files are opened: a FIFO would block the driver.
+      if (depth == 0 && (leaf == "posixrules" || leaf == "localtime")) {
+        continue;
+      }
+      std::string name = prefix + std::string(leaf);
+      if (is_zone_name(name) && is_tzif_file(path)) {
+        names->push_back(std::move(name));
+      }
+    }
+  }
+  closedir(d);
+}
+
+}  // namespace
+
+// Every zone name in the system's zoneinfo tree, aliases (links) included.
+vm::Value f_zone_names(vm::EfunArgs&) {
+  const char* tzdir = getenv("TZDIR");
+  std::string root(tzdir && *tzdir ? tzdir : "/usr/share/zoneinfo");
+
+  std::vector<std::string> names;
+  struct stat seen[kMaxZoneDepth] = {};
+  if (stat(root.c_str(), &seen[0]) == 0) {
+    collect_zone_names(root, "", 0, seen, &names);
+  }
+  std::sort(names.begin(), names.end());
+
+  auto max_array_size = CONFIG_INT(__MAX_ARRAY_SIZE__);
+  if (names.size() > static_cast<size_t>(max_array_size)) {
+    names.resize(max_array_size);
+  }
+  array_t* vec = allocate_empty_array(names.size());
+  for (size_t i = 0; i < names.size(); i++) {
+    vec->item[i].type = T_STRING;
+    vec->item[i].subtype = STRING_MALLOC;
+    vec->item[i].u.string = string_copy(names[i].c_str(), "f_zone_names");
+  }
+  return vm::Value::refed(vec);
 }
 #endif
 

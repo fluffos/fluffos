@@ -934,7 +934,7 @@ int spawn_handle(ExternalHandle* h, int id) {
 /* Spawn a Created handle. On failure the handle is deleted and the
  * returned promise is already rejected (caller just returns it). */
 promise_t* start_created_handle(ExternalHandle* h, int id) {
-  promise_t* p = promise_alloc();
+  promise_t* p = promise_alloc(PromiseKind::kExternal);
   int const rc = spawn_handle(h, id);
   if (rc < 0) {
     g_handles[id - 1] = nullptr;
@@ -1230,7 +1230,7 @@ vm::Value f_external_run(vm::EfunArgs&, LPC_INT handle) {
     error("external_run: handle has already been started.\n");
   }
   if (!check_valid_socket("external", -1, current_object, "N/A", -1)) {
-    promise_t* p = promise_alloc();
+    promise_t* p = promise_alloc(PromiseKind::kExternal);
     reject_with_number(p, EESECURITY);
     return vm::Value::refed(p);
   }
@@ -1242,7 +1242,7 @@ vm::Value f_external_run(vm::EfunArgs&, LPC_INT handle) {
   }
 
   int const rc = spawn_handle(h, id);
-  promise_t* p = promise_alloc();
+  promise_t* p = promise_alloc(PromiseKind::kExternal);
   if (rc < 0) {
     reject_with_number(p, rc);
     return vm::Value::refed(p);
@@ -1265,7 +1265,7 @@ vm::Value f_external_start(vm::EfunArgs& f, LPC_INT command, vm::Arg args,
      * ({ stdout, stderr, exit_code }). Classic 4/5-arg path below is
      * unchanged. Drive stdin on a handle with external_write(). */
     if (!check_valid_socket("external", -1, current_object, "N/A", -1)) {
-      promise_t* p = promise_alloc();
+      promise_t* p = promise_alloc(PromiseKind::kExternal);
       reject_with_number(p, EESECURITY);
       return vm::Value::refed(p);
     }

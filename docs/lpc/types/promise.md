@@ -85,7 +85,7 @@ tagged `int`; nothing re-checks it at settle time.
   suspension and resource limits
 * `promise_create`, `promise_resolve`, `promise_reject`, `promise_then`,
   `promise_catch`, `promise_status`, `promise_result`, `promisep`,
-  `async_yield`, `async_info`
+  `async_yield`, `async_info`, `promise_info`
 * combinators: `promise_all`, `promise_any`, `promise_race`,
   `promise_all_settled`
 * `promise_cancel` — ask an `async` body to give up at its next `await`

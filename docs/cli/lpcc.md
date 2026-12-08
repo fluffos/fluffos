@@ -12,6 +12,13 @@ title: cli / lpcc
 ./lpcc config_file lpc_file
 ```
 
+## Tool boots
+
+`lpcc` boots the mudlib the way the driver does: it loads the simul_efun
+object and the master, and the master's [`epilog()`](/apply/master/epilog) runs. It predefines
+[`__DRIVER_TOOL__`](/lpc/preprocessor/#tool-boots-__driver_tool__) so the
+mudlib can tell this boot from a live one.
+
 ## Example output
 
 ```bash
