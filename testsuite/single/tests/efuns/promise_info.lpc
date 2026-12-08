@@ -1,0 +1,244 @@
+// promise_info(): one mapping per PENDING promise, listed under the object
+// that created it. The promise counterpart of call_out_info() -- a mudlib's
+// clean_up() asks it "do I still have work outstanding?" -- and like
+// call_out_info() it is a listing only: no entry carries the promise itself,
+// so nothing here lets one object settle another object's promise.
+
+#include <promise.h>
+
+#define MAKER "/data/promise_info_maker"
+#define SCRATCH "/data/promise_info_io.txt"
+#define SQLITE "/promise_info.sqlite"
+#define HAVE_SQLITE (defined(__PACKAGE_ASYNC__) && defined(__PACKAGE_DB__) && defined(__USE_SQLITE3__))
+#define LATCH "promise_info: settled promises leave the listing"
+
+// everything do_tests() leaves pending, for finish() to wait out
+nosave mixed *waits = ({});
+nosave mixed aged, never;
+nosave int aged_at, db;
+
+void noop() {}
+
+mapping *of(object ob) {
+  return filter(promise_info(), (: $1["object"] == $2 :), ob);
+}
+
+int count(string kind) {
+  return sizeof(filter(of(this_object()), (: $1["kind"] == $2 :), kind));
+}
+
+string *kinds(mapping *entries) {
+  return map(entries, (: $1["kind"] :));
+}
+
+async int quick() { return 1; }
+
+async void parks(mixed p) { await p; }
+
+// Parks behind everything do_tests() left pending, so the checks below run
+// once it has all settled -- driven by the deliveries, not by a deadline.
+async void finish(mapping base) {
+  mapping entry;
+  mixed err;
+  int i, elapsed;
+
+  // an indexed for: await cannot suspend inside foreach
+  for (i = 0; i < sizeof(waits); i++) {
+    err = acatch(await waits[i]);
+  }
+
+  // "age" counts real seconds. The two-second timer above has fired, so on
+  // a real clock this is at least 1; either way it tracks time().
+  entry = filter(of(this_object()), (: $1["kind"] == PROMISE_KIND_CREATE :))[0];
+  elapsed = time() - aged_at;
+  ASSERT2(entry["age"] >= elapsed - 1 && entry["age"] <= elapsed + 1,
+    sprintf("age %d after %d seconds", entry["age"], elapsed));
+  aged = 0;
+  never = 0;
+
+  // settled or dropped, so off the listing. This body is itself still
+  // running, and its own result promise is the one "async" entry left.
+  ASSERT_EQ(base[PROMISE_KIND_ASYNC] + 1, count(PROMISE_KIND_ASYNC));
+  ASSERT_EQ(base[PROMISE_KIND_CREATE], count(PROMISE_KIND_CREATE));
+  ASSERT_EQ(base[PROMISE_KIND_THEN], count(PROMISE_KIND_THEN));
+  ASSERT_EQ(base[PROMISE_KIND_COMBINATOR], count(PROMISE_KIND_COMBINATOR));
+  ASSERT_EQ(base[PROMISE_KIND_CALL_OUT], count(PROMISE_KIND_CALL_OUT));
+  ASSERT_EQ(base[PROMISE_KIND_YIELD], count(PROMISE_KIND_YIELD));
+  ASSERT_EQ(base[PROMISE_KIND_IO], count(PROMISE_KIND_IO));
+  ASSERT_EQ(base[PROMISE_KIND_EXTERNAL], count(PROMISE_KIND_EXTERNAL));
+  rm(SCRATCH);
+#if HAVE_SQLITE
+  db_close(db);
+  rm(SQLITE);
+#endif
+  RELEASE_LATCH(LATCH);
+}
+
+void run_checks() {
+  mapping base = ([]);
+  mapping entry;
+  mixed p, q, gate, input, dropped;
+  object maker;
+  int n;
+
+  foreach (string kind in ({ PROMISE_KIND_CREATE, PROMISE_KIND_THEN, PROMISE_KIND_ASYNC,
+    PROMISE_KIND_COMBINATOR, PROMISE_KIND_CALL_OUT, PROMISE_KIND_YIELD,
+    PROMISE_KIND_IO, PROMISE_KIND_EXTERNAL })) {
+    base[kind] = count(kind);
+  }
+
+  // ---- promise_create(): listed while pending...
+  p = promise_create();
+  ASSERT_EQ(base[PROMISE_KIND_CREATE] + 1, count(PROMISE_KIND_CREATE));
+
+  // ...as exactly these three fields, none of them the promise
+  entry = filter(of(this_object()), (: $1["kind"] == PROMISE_KIND_CREATE :))[<1];
+  ASSERT_EQ(({ "age", "kind", "object" }), sort_array(keys(entry), 1));
+  ASSERT_EQ(this_object(), entry["object"]);
+  ASSERT(intp(entry["age"]) && entry["age"] >= 0);
+  ASSERT_EQ(0, sizeof(filter(values(entry), (: promisep($1) :))));
+
+  // ...gone once fulfilled
+  promise_resolve(p, 1);
+  ASSERT_EQ(base[PROMISE_KIND_CREATE], count(PROMISE_KIND_CREATE));
+
+  // ...gone once rejected
+  p = promise_create();
+  promise_reject(p, "no");
+  ASSERT_EQ("no", promise_result(p));  // observed, so not reported unhandled
+  ASSERT_EQ(base[PROMISE_KIND_CREATE], count(PROMISE_KIND_CREATE));
+
+  // ...and gone when the last reference is dropped while still pending
+  p = promise_create();
+  ASSERT_EQ(base[PROMISE_KIND_CREATE] + 1, count(PROMISE_KIND_CREATE));
+  p = 0;
+  ASSERT_EQ(base[PROMISE_KIND_CREATE], count(PROMISE_KIND_CREATE));
+
+  // The first "create" entry from here to the end, for finish()'s age check.
+  aged = promise_create();
+  aged_at = time();
+
+  // ---- a promise resolved with a pending promise is still pending itself:
+  // it stays listed until the one it adopted settles and that is delivered
+  n = count(PROMISE_KIND_CREATE);
+  p = promise_create();
+  q = promise_create();
+  promise_resolve(p, q);
+  ASSERT_EQ(n + 2, count(PROMISE_KIND_CREATE));
+  promise_resolve(q, 1);
+  ASSERT_EQ(n + 1, count(PROMISE_KIND_CREATE));
+  waits += ({ p });
+
+  // ---- oldest first
+  gate = promise_create();
+  p = promise_then(gate, (: noop :));
+  ASSERT_EQ(({ PROMISE_KIND_CREATE, PROMISE_KIND_THEN }), kinds(of(this_object())[<2..]));
+  waits += ({ p });
+
+  // ---- a callback chain nothing awaits and nothing holds: the source keeps
+  // the chained promise alive, and it stays listed until the handler has run
+  n = count(PROMISE_KIND_THEN);
+  dropped = promise_then(gate, (: noop :));
+  ASSERT_EQ(n + 1, count(PROMISE_KIND_THEN));
+  dropped = 0;
+  ASSERT_EQ(n + 1, count(PROMISE_KIND_THEN));
+
+  // promise_catch() is the same chained promise
+  p = promise_catch(gate, (: noop :));
+  ASSERT_EQ(n + 2, count(PROMISE_KIND_THEN));
+  waits += ({ p });
+
+  // ---- an async function that finishes without parking leaves nothing
+  // behind; one parked at an await is listed by its result promise
+  p = quick();
+  ASSERT_EQ(base[PROMISE_KIND_ASYNC], count(PROMISE_KIND_ASYNC));
+  p = parks(gate);
+  ASSERT_EQ(base[PROMISE_KIND_ASYNC] + 1, count(PROMISE_KIND_ASYNC));
+  waits += ({ p });
+
+  // a cancelled body stays listed until the cancellation is delivered
+  never = promise_create();
+  p = parks(never);
+  ASSERT_EQ(1, promise_cancel(p));
+  ASSERT_EQ(base[PROMISE_KIND_ASYNC] + 2, count(PROMISE_KIND_ASYNC));
+  waits += ({ p });
+
+  // ---- every combinator
+  input = promise_create();
+  waits += ({ promise_all(({ input })), promise_any(({ input })), promise_race(({ input })),
+    promise_all_settled(({ input })) });
+  ASSERT_EQ(base[PROMISE_KIND_COMBINATOR] + 4, count(PROMISE_KIND_COMBINATOR));
+
+  // ---- timers. Two seconds, so finish() sees a non-zero age.
+  waits += ({ call_out(2), call_out_walltime(1) });
+  ASSERT_EQ(base[PROMISE_KIND_CALL_OUT] + 2, count(PROMISE_KIND_CALL_OUT));
+
+  waits += ({ async_yield() });
+  ASSERT_EQ(base[PROMISE_KIND_YIELD] + 1, count(PROMISE_KIND_YIELD));
+
+#ifdef __PACKAGE_ASYNC__
+  waits += ({ async_read("/single/tests/efuns/promise_info.lpc"), async_getdir("/single/"),
+    async_write(SCRATCH, "x", 1) });
+  ASSERT_EQ(base[PROMISE_KIND_IO] + 3, count(PROMISE_KIND_IO));
+#endif
+
+#if HAVE_SQLITE
+  db = db_connect("", SQLITE, "", __USE_SQLITE3__);
+  ASSERT_NE(0, db);
+  db_exec(db, "create table if not exists promise_info_tbl(one varchar(10));");
+  n = count(PROMISE_KIND_IO);
+  waits += ({ async_db_exec(db, "select * from promise_info_tbl;") });
+  ASSERT_EQ(n + 1, count(PROMISE_KIND_IO));
+#endif
+
+#ifdef __PACKAGE_EXTERNAL__
+  // whichever echo this platform has (etc/config.test); none is no failure
+  foreach (int slot in ({ 3, 4, 6 })) {
+    string *args = slot == 6 ? ({ "/c", "echo", "hi" }) : ({ "hi" });
+
+    if (!catch(p = external_start(slot, args)) && promisep(p)) {
+      waits += ({ p });
+      if (promise_status(p) == PROMISE_PENDING) {
+        ASSERT_EQ(base[PROMISE_KIND_EXTERNAL] + 1, count(PROMISE_KIND_EXTERNAL));
+        break;
+      }
+    }
+  }
+#endif
+
+  // ---- The creator is the object that was running, not whoever ends up
+  // holding the promise. Once that object is destructed its promises are no
+  // longer listed, but they are otherwise untouched: still pending, still
+  // settleable.
+  write_file(MAKER + ".lpc",
+    "mixed make() { return promise_create(); }\n"
+    "mixed make_all(mixed p) { return promise_all(({ p })); }\n", 1);
+  maker = load_object(MAKER);
+  n = count(PROMISE_KIND_CREATE);
+  p = maker->make();
+  q = maker->make_all(p);
+  ASSERT_EQ(({ PROMISE_KIND_CREATE, PROMISE_KIND_COMBINATOR }), kinds(of(maker)));
+  ASSERT_EQ(n, count(PROMISE_KIND_CREATE));
+  destruct(maker);
+  ASSERT_EQ(0, sizeof(filter(promise_info(), (: !objectp($1["object"]) :))));
+  ASSERT_EQ(PROMISE_PENDING, promise_status(p));
+  ASSERT_EQ(PROMISE_PENDING, promise_status(q));
+  promise_resolve(p, 1);
+  ASSERT_EQ(PROMISE_FULFILLED, promise_status(p));
+  waits += ({ q });
+
+  // ---- settle the rest; finish() checks the listing once it has all landed
+  EXPECT_LATCH(LATCH);
+  finish(base);
+  promise_resolve(gate, 1);
+  promise_resolve(input, 1);
+}
+
+void do_tests() {
+  mixed err = catch(run_checks());
+
+  rm(MAKER + ".lpc");
+  if (err) {
+    error(err);
+  }
+}
