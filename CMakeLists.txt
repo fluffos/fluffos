@@ -126,7 +126,7 @@ add_test(NAME testsuite
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
 set_tests_properties(testsuite PROPERTIES
         PASS_REGULAR_EXPRESSION "Checks succeeded\\."
-        FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\]"
+        FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\];DRIVER_TOOL_PREDEFINED"
         TIMEOUT 600
         LABELS "testsuite"
         RESOURCE_LOCK "fluffos_external_ports")
@@ -173,6 +173,23 @@ if (NOT WIN32)
           LABELS "testsuite")
 endif()
 
+# lpcc's pre-parse stages (-E, --tokens) open the source file themselves
+# instead of going through find_object(), and used to hand the argument
+# straight to open(): a mudlib-absolute path ("/single/void.lpc"), which
+# plain lpcc accepts, was looked up at the filesystem root and rejected with
+# "cannot open". Both spellings must reach the same file.
+add_test(NAME lpcc-stage-absolute-path
+        COMMAND $<TARGET_FILE:lpcc> -E etc/config.test /single/void.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+add_test(NAME lpcc-stage-relative-path
+        COMMAND $<TARGET_FILE:lpcc> -E etc/config.test single/void.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(lpcc-stage-absolute-path lpcc-stage-relative-path PROPERTIES
+        PASS_REGULAR_EXPRESSION "void virtual_start"
+        FAIL_REGULAR_EXPRESSION "cannot open"
+        TIMEOUT 120
+        LABELS "tools")
+
 # lpcshell drives the REPL binary itself in script mode against the same
 # mudlib: the wrapping it is being tested for (deciding whether typed text
 # is an expression or a statement, and reporting what happened) lives in
@@ -218,6 +235,96 @@ set_tests_properties(lpcshell-predefine PROPERTIES
         PASS_REGULAR_EXPRESSION "LPCSHELL_PREDEFINED"
         TIMEOUT 120
         LABELS "lpcshell")
+
+# Each input is compiled as an object named lpcshell#N. main_lpcshell.cc used
+# to hand load_object_from_source() the name WITH a leading slash, which it
+# stores verbatim, while object names carry none: file_name(this_object())
+# came back as "//lpcshell#N" and find_object() of that found nothing.
+add_test(NAME lpcshell-object-name
+        COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/object_name.lpcs
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(lpcshell-object-name PROPERTIES
+        PASS_REGULAR_EXPRESSION "LOOKUP_OK.*SLASH_OK"
+        FAIL_REGULAR_EXPRESSION "_BAD"
+        TIMEOUT 120
+        LABELS "lpcshell")
+
+# Which inputs lpcshell takes for a session-variable declaration
+# (MatchSingleDeclaration, main_lpcshell.cc). An assignment to a variable
+# whose name begins with a type keyword used to read as a declaration of the
+# rest of the name: `interval = 5;` declared and assigned `erval`, leaving
+# `interval` at its old value. And `int a = 1, b2 = 2;` used to fail with
+# "Undefined variable 'b2'" while still registering `a`; it now runs as a
+# statement, so `a` is a local and the last input does not know it. A comma
+# inside the initializer's brackets, literals (template literals included)
+# or comments is not a separator.
+add_test(NAME lpcshell-declarations
+        COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/declarations.lpcs
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(lpcshell-declarations PROPERTIES
+        PASS_REGULAR_EXPRESSION "PREFIX_OK.*POINTER_OK.*NESTED_COMMA_OK.*LITERAL_COMMA_OK.*Undefined variable 'a'"
+        FAIL_REGULAR_EXPRESSION "_BAD;Undefined variable 'b2'"
+        TIMEOUT 120
+        LABELS "lpcshell")
+
+# The eval-cost budget is a one-shot OS timer that only the Linux build has
+# (eval_limit.cc), and lpcshell never re-armed it, so the one armed at boot
+# kept counting for the whole session:
+#   - eval-budget: four inputs of 0.4s each under a 1s limit. They used to
+#     share one budget, so the third and fourth failed with "Eval
+#     interrupted". Each input now gets a whole budget.
+#   - idle-wait: the timer used to expire while the shell was only waiting
+#     for input; its signal interrupted the read, which read as end of
+#     input, and the shell exited 0 without running what came next.
+#   - eval-runaway: the budget is still ENFORCED -- an endless loop is
+#     stopped at the limit and the following input still runs.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME lpcshell-eval-budget
+          COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/eval_budget.lpcs
+          WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(lpcshell-eval-budget PROPERTIES
+          PASS_REGULAR_EXPRESSION "ONE.*TWO.*THREE.*FOUR"
+          FAIL_REGULAR_EXPRESSION "Eval interrupted"
+          TIMEOUT 120
+          LABELS "lpcshell")
+
+  add_test(NAME lpcshell-idle-wait
+          COMMAND sh lpcshell/idle_wait.sh $<TARGET_FILE:lpcshell>
+          WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(lpcshell-idle-wait PROPERTIES
+          PASS_REGULAR_EXPRESSION "AFTER_WAIT"
+          TIMEOUT 120
+          LABELS "lpcshell")
+
+  add_test(NAME lpcshell-eval-runaway
+          COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/eval_runaway.lpcs
+          WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(lpcshell-eval-runaway PROPERTIES
+          PASS_REGULAR_EXPRESSION "cost limit reached.*STILL_ALIVE"
+          TIMEOUT 120
+          LABELS "lpcshell")
+endif ()
+
+# Every tool binary that boots the mudlib also predefines __DRIVER_TOOL__,
+# the one name a mudlib tests for "not a live driver" whichever tool it is.
+# single/master.lpc's epilog() prints this marker under the guard; the
+# `testsuite` run above fails on the same marker, which pins that the live
+# driver does NOT define it.
+add_test(NAME driver-tool-predefine-lpcshell
+        COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/eval.lpcs
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+add_test(NAME driver-tool-predefine-lpcc
+        COMMAND $<TARGET_FILE:lpcc> etc/config.test single/void.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+add_test(NAME driver-tool-predefine-symbol
+        COMMAND $<TARGET_FILE:symbol> etc/config.test single/void.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(driver-tool-predefine-lpcshell
+                     driver-tool-predefine-lpcc
+                     driver-tool-predefine-symbol PROPERTIES
+        PASS_REGULAR_EXPRESSION "DRIVER_TOOL_PREDEFINED"
+        TIMEOUT 120
+        LABELS "tools")
 
 # Regression guard for a heap-use-after-free at clean process exit: a
 # statement that compiles successfully but produces a warning WITH an

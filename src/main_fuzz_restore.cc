@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "mainlib.h"
+#include "compiler/internal/lexer_utils.h"
 #include "vm/vm.h"
 #include "vm/internal/base/object.h"
 #include "vm/internal/base/machine.h"
@@ -113,6 +114,11 @@ int main(int argc, char** argv) {
 
   auto config = get_argument(0, argc, argv);
   init_main(config);
+  // Tell the mudlib it is being booted by a driver tool rather than a live
+  // driver. The comment above the __LPCSHELL__ predefine in
+  // main_lpcshell.cc explains why this has to be a predefine registered
+  // before vm_start().
+  add_predefine("__DRIVER_TOOL__", -1, "1");
   vm_start();
   current_object = master_ob;
 

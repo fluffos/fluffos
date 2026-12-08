@@ -12,7 +12,9 @@
  */
 
 #ifdef F_PROMISE_CREATE
-vm::Value f_promise_create(vm::EfunArgs&) { return vm::Value::refed(promise_alloc()); }
+vm::Value f_promise_create(vm::EfunArgs&) {
+  return vm::Value::refed(promise_alloc(PromiseKind::kCreate));
+}
 #endif
 
 #ifdef F_PROMISE_RESOLVE
@@ -103,7 +105,7 @@ static vm::Value promise_then_common(promise_t* p, funptr_t* on_fulfilled, funpt
     add_ref(giver, "promise_then");
   }
 
-  promise_t* chained = promise_alloc();
+  promise_t* chained = promise_alloc(PromiseKind::kThen);
   chained->ref++; /* one ref for the reaction, one for the return value */
   if (on_fulfilled) {
     on_fulfilled->hdr.ref++;
@@ -209,6 +211,10 @@ vm::Value f_async_yield(vm::EfunArgs&) {
   /* No arguments: return the yield promise. */
   return vm::Value::refed(promise_async_yield());
 }
+#endif
+
+#ifdef F_PROMISE_INFO
+vm::Value f_promise_info(vm::EfunArgs&) { return vm::Value::refed(build_promise_info()); }
 #endif
 
 #ifdef F_ASYNC_INFO

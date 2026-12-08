@@ -35,6 +35,22 @@
  * duplicated here. */
 #include "include/promise.h"
 
+/* What created a promise. promise_alloc() requires one, so a new promise
+ * source cannot forget to say; promise_info() reports it as the matching
+ * PROMISE_KIND_* string from include/promise.h. */
+enum class PromiseKind : uint8_t {
+  kCreate,
+  kThen,
+  kAsync,
+  kCombinator,
+  kCallOut,
+  kYield,
+  kIo,
+  kExternal,
+  /* a promise only the driver ever sees; never listed by promise_info() */
+  kInternal,
+};
+
 /* promise_all() / promise_any() / promise_race() / promise_all_settled() */
 enum : uint8_t {
   PROMISE_COMB_ALL = 0,
@@ -144,12 +160,29 @@ struct promise_t {
    * efun's own settle so it does not re-enter. */
   void (*on_cancel)(void* data);
   void* cancel_data;
+  /* promise_info(): what created this promise, and the pending registry it
+   * sits on while it is PENDING. `creator` is the object that was running
+   * when the promise was allocated (ref held) and doubles as the "linked"
+   * flag: non-null exactly while the promise is on the registry. The
+   * registry itself holds NO reference to the promise, so it never keeps one
+   * alive -- promise_settle() and dealloc_promise() unlink it.
+   *
+   * The links are stored ENCODED, as integers rather than pointers, so
+   * LeakSanitizer does not take the registry for a reference: with raw
+   * pointers every pending promise would be reachable from a global, and a
+   * leaked one could never be reported. Read them only through the
+   * registry's helpers in promise.cc. */
+  PromiseKind kind;
+  struct object_t* creator;
+  time_t created;
+  uintptr_t info_prev;
+  uintptr_t info_next;
 };
 
 void promise_set_cancel_handler(promise_t* p, void (*fn)(void*), void* data);
 void promise_clear_cancel_handler(promise_t* p);
 
-promise_t* promise_alloc();
+promise_t* promise_alloc(PromiseKind kind);
 void free_promise(promise_t* p);
 /* internal: ref has reached zero (called via free_compound / int_free_svalue) */
 void dealloc_promise(promise_t* p);
@@ -350,6 +383,9 @@ struct array_t* build_async_info();
  * and one of them by id (nullptr if it is not parked). */
 void visit_parked_coroutines(void (*visit)(lpc_coroutine_t* coro, void* ctx), void* ctx);
 lpc_coroutine_t* find_parked_coroutine(uint64_t id);
+/* One mapping per pending promise whose creator is still alive, oldest first
+ * (promise_info()). Carries no promise handle. */
+struct array_t* build_promise_info();
 /* Scheduler counters (async_info(1)): queue depth and drain deferrals. The
  * deferral count is the only portable way to observe that the drain yielded
  * -- wall-clock gaps cannot see it on a target whose host drives a virtual

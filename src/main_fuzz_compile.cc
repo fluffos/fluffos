@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "mainlib.h"
+#include "compiler/internal/lexer_utils.h"
 #include "vm/vm.h"
 #include "vm/internal/simulate.h"
 #include "vm/internal/base/interpret.h"
@@ -73,7 +74,7 @@ constexpr size_t kMaxChunks = 8;  // compiles are heavier than restores
 // make LeakSanitizer flag ordinary "still reachable, by design" state as a
 // leak, drowning out real findings.
 void compile_one(int index, const std::string& src) {
-  std::string name = "/fuzz_compile#" + std::to_string(index);
+  std::string name = "fuzz_compile#" + std::to_string(index);
 
   error_context_t econ{};
   save_context(&econ);
@@ -117,6 +118,11 @@ int main(int argc, char** argv) {
 
   auto config = get_argument(0, argc, argv);
   init_main(config);
+  // Tell the mudlib it is being booted by a driver tool rather than a live
+  // driver. The comment above the __LPCSHELL__ predefine in
+  // main_lpcshell.cc explains why this has to be a predefine registered
+  // before vm_start().
+  add_predefine("__DRIVER_TOOL__", -1, "1");
   vm_start();
   current_object = master_ob;
 
