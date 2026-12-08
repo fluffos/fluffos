@@ -242,6 +242,7 @@
     "order": [
       "driver",
       "lpcc",
+      "lpcshell",
       "symbol",
       "o2json",
       "json2o",
@@ -251,6 +252,7 @@
     "labels": {
       "driver": "driver — the game server",
       "lpcc": "lpcc — LPC compiler",
+      "lpcshell": "lpcshell — interactive LPC shell",
       "symbol": "symbol — LPC inspector",
       "o2json": "o2json — save file to JSON",
       "json2o": "json2o — JSON to save file",
