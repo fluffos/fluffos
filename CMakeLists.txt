@@ -216,6 +216,19 @@ set_tests_properties(lpcshell-predefine PROPERTIES
         TIMEOUT 120
         LABELS "lpcshell")
 
+# Each input is compiled as an object named lpcshell#N. main_lpcshell.cc used
+# to hand load_object_from_source() the name WITH a leading slash, which it
+# stores verbatim, while object names carry none: file_name(this_object())
+# came back as "//lpcshell#N" and find_object() of that found nothing.
+add_test(NAME lpcshell-object-name
+        COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/object_name.lpcs
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(lpcshell-object-name PROPERTIES
+        PASS_REGULAR_EXPRESSION "LOOKUP_OK.*SLASH_OK"
+        FAIL_REGULAR_EXPRESSION "_BAD"
+        TIMEOUT 120
+        LABELS "lpcshell")
+
 # Regression guard for a heap-use-after-free at clean process exit: a
 # statement that compiles successfully but produces a warning WITH an
 # attached fix-it (compiler_pending_fixits -> Diagnostic::fixits, a
