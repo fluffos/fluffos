@@ -75,6 +75,10 @@ A runtime error is caught and reported as `error: <message>`, and the
 session carries on with the next input. An input that ran and then errored
 is not retried as a statement, so its side effects happen once.
 
+Each input gets a whole `maximum evaluation cost` of its own, and no time
+counts while the shell waits for the next one. An endless loop is stopped
+at the limit and the session carries on.
+
 ## Variables
 
 A variable declared at the prompt stays defined for the rest of the
@@ -101,7 +105,9 @@ when the input finishes: a declaration without its `;`, one that spans
 lines, one that declares several names (`int a, b;`), or one with a class
 type.
 
-Declare one variable per input: `int a = 1, b = 2;` is a compile error.
+A declaration of several names, such as `int a = 1, b = 2;`, runs as an
+ordinary statement: `a` and `b` are locals, gone after that input. Declare
+session variables one per input.
 
 Values are carried from one input to the next with
 [`save_variable()`](/efun/general/save_variable) and
@@ -151,15 +157,18 @@ config says, make the value the result of the input, or call
 
 ## Tool boots
 
-`lpcshell` predefines `__LPCSHELL__` as `1`, so the mudlib can tell this
-boot from a live one. The macro is in place when the master object
-compiles, so the master can branch on it in `epilog()`:
+`lpcshell` predefines `__DRIVER_TOOL__` as `1`, like `lpcc` and
+`symbol`, so the mudlib can tell a tool boot from a live one; see
+[Tool boots](/lpc/preprocessor/#tool-boots-__driver_tool__). It also
+predefines `__LPCSHELL__` as `1` for what is specific to the shell. Both
+are in place when the master object compiles, so the master can branch on
+them in `epilog()`:
 
 ```lpc
-#ifdef __LPCSHELL__
-private nosave int shell_boot = 1;
+#ifdef __DRIVER_TOOL__
+private nosave int tool_boot = 1;
 #else
-private nosave int shell_boot = 0;
+private nosave int tool_boot = 0;
 #endif
 ```
 
