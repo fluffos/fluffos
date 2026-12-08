@@ -66,10 +66,12 @@
 
 #include "compiler/internal/compiler.h"
 #include "base/internal/scratchpad.h"
+#include "compiler/internal/lexer_scan.h"
 #include "compiler/internal/lexer_utils.h"
 #include "mainlib.h"
 #include "vm/vm.h"
 #include "vm/internal/apply.h"
+#include "vm/internal/eval_limit.h"
 #include "vm/internal/simulate.h"
 #include "vm/internal/base/interpret.h"
 #include "vm/internal/base/object.h"
@@ -205,15 +207,72 @@ struct Session {
   }
 };
 
+// True when `text` holds a ',' outside every bracket, literal and comment --
+// the separator of a multi-variable declaration, as opposed to one inside
+// the initializer (`f(1, 2)`, `({ 1, 2 })`, `"a, b"`, `` `Hello, world` ``,
+// `1 /* a, b */`).
+//
+// Where a literal or a comment starts and ends is the compiler's own
+// classifier's call (lexer_scan.h, which is tested against the scanner),
+// not a second hand-written guess at it: a template literal, a block
+// comment and a lone apostrophe are exactly the cases a guess gets wrong.
+bool HasTopLevelComma(const std::string& text) {
+  struct Src {
+    const std::string& text;
+    size_t pos = 0;
+    int peek(int k) const {
+      size_t const at = pos + static_cast<size_t>(k);
+      return at < text.size() ? static_cast<unsigned char>(text[at]) : 0;
+    }
+    void advance() { pos++; }
+    void keep(int) {}
+  } src{text};
+
+  int depth = 0;
+  for (;;) {
+    lpc_lex::UnitInfo const unit = lpc_lex::scan_one_unit(src);
+    if (unit.unit == lpc_lex::Unit::kEof) return false;
+    if (unit.unit != lpc_lex::Unit::kOrdinary) continue;
+    switch (unit.ch) {
+      case '(':
+      case '[':
+      case '{':
+        depth++;
+        break;
+      case ')':
+      case ']':
+      case '}':
+        depth--;
+        break;
+      case ',':
+        if (depth == 0) return true;
+        break;
+      default:
+        break;
+    }
+  }
+}
+
 // Recognizes a single-variable declaration line: `<type> [*] name [= rest];`
 // Returns true and fills `name`/`rest_stmt` (the same statement with the
 // leading type keyword stripped, so it becomes a plain assignment/no-op
 // targeting a global instead of redeclaring a function-local) on match.
+//
+// The type keyword has to END before the name starts -- whitespace or a
+// '*' between them -- or an assignment to a variable whose name merely
+// begins with one (`interval = 5;`, `objects = ({});`) reads as a
+// declaration of what is left of the name (`erval`, `s`).
+//
+// A declaration of several variables (`int a = 1, b = 2;`) is not a single
+// declaration: stripping its type would leave `a = 1, b = 2;`, which
+// assigns an undeclared `b`. It is left alone and runs as an ordinary
+// statement, declaring locals, exactly like `int a, b;`.
 bool MatchSingleDeclaration(const std::string& stmt, std::string* name, std::string* rest_stmt) {
   static const std::regex re(
-      R"(^\s*(?:int|float|string|object|mixed|mapping|function|buffer)\s*\*?\s*([A-Za-z_]\w*)\s*(=.*)?;\s*$)");
+      R"(^\s*(?:int|float|string|object|mixed|mapping|function|buffer)(?:\s+|\s*\*\s*)([A-Za-z_]\w*)\s*(=.*)?;\s*$)");
   std::smatch m;
   if (!std::regex_match(stmt, m, re)) return false;
+  if (m[2].matched && HasTopLevelComma(m[2].str())) return false;
   *name = m[1].str();
   *rest_stmt = m[2].matched ? (*name + " " + m[2].str() + ";") : (*name + ";");
   return true;
@@ -256,7 +315,7 @@ enum class Attempt {
 
 Attempt RunAttempt(Session* session, const std::string& body_src, bool want_result,
                    std::string* printed_result, std::string* error_message) {
-  std::string name = "/lpcshell#" + std::to_string(session->counter++);
+  std::string name = "lpcshell#" + std::to_string(session->counter++);
 
   // __lpcshell_snapshot() is defined FIRST and __lpcshell_eval() (which
   // contains the user's just-typed, possibly-erroneous code) LAST: a
@@ -383,9 +442,35 @@ std::string EnsureTrailingSemicolon(std::string s) {
   return s;
 }
 
+// The eval-cost budget is a real one-shot OS timer (eval_limit.cc), and
+// nothing re-arms it for lpcshell: the driver does that before every command
+// and heartbeat, lpcc --batch before every file. Left alone, the timer armed
+// at boot just keeps running, which breaks the shell twice over:
+//
+//   - Every input shares ONE budget, measured from boot rather than from the
+//     input. A long script runs out part-way and every input after that
+//     fails with "Too long evaluation", whatever its own cost.
+//   - The timer also expires while the shell is only WAITING for input. Its
+//     signal interrupts the blocked read, the stream reports that as end of
+//     input, and an interactive session left idle for `maximum evaluation
+//     cost` ends as if Ctrl-D had been typed.
+//
+// So each input gets a whole budget of its own, armed here, and the timer is
+// disarmed again while no LPC is running (a zero duration disarms it).
+struct EvalBudget {
+  EvalBudget() { set_eval(max_eval_cost); }
+  ~EvalBudget() { Disarm(); }
+  EvalBudget(const EvalBudget&) = delete;
+  EvalBudget& operator=(const EvalBudget&) = delete;
+
+  static void Disarm() { set_eval(0); }
+};
+
 // Returns false when the statement failed to compile or errored at
 // runtime, so script mode (issue #921) can report a nonzero exit status.
 bool Eval(Session* session, std::string stmt) {
+  EvalBudget const budget;
+
   // The previous evaluation's diagnostics have been rendered by now, so its
   // arena memory can go. Reclaiming here rather than at the end of the last
   // Eval() is what keeps those records readable for the whole of it.
@@ -525,6 +610,9 @@ int main(int argc, char** argv) try {
 
   vm_start();
   current_object = master_ob;
+
+  // The boot's own budget is still counting; stop it before the first read.
+  EvalBudget::Disarm();
 
   if (interactive) {
     std::cout << "lpcshell -- interactive LPC REPL. Ctrl-D to exit.\n";

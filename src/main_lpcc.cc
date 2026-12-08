@@ -177,7 +177,22 @@ static int lpcc_main(int argc, char** argv) {
 
   if (flag_pp || flag_tokens) {
     // Pre-parse stages: drive the lexer+preprocessor directly, no object.
-    int fd = open(file, O_RDONLY);
+    //
+    // The path is a MUDLIB path, as it is for the compile below (find_object
+    // takes "/single/void.lpc" and "single/void.lpc" alike), and
+    // init_main() has already changed directory to the mudlib root. So a
+    // leading slash is dropped rather than handed to open(), which would
+    // look the file up at the filesystem root. A path that is not in the
+    // mudlib is still tried as given, so a real filesystem path keeps
+    // working.
+    const char* mudlib_path = file;
+    while (*mudlib_path == '/') mudlib_path++;
+    int fd = open(mudlib_path, O_RDONLY);
+    if (fd >= 0) {
+      file = mudlib_path;
+    } else {
+      fd = open(file, O_RDONLY);
+    }
     if (fd < 0) {
       fprintf(stderr, "lpcc: cannot open %s\n", file);
       return 1;

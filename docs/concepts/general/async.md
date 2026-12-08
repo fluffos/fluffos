@@ -19,7 +19,7 @@ Cancelled is reported by `promise_status()` as 3: a negative settlement
 that is not a fault. See
 `promise_create()`, `promise_resolve()`, `promise_reject()`,
 `promise_then()`, `promise_catch()`, `promise_status()`,
-`promise_result()`, and `async_info()`.
+`promise_result()`, `promise_info()`, and `async_info()`.
 
 `promise` is a declared type, like `mapping` or `buffer` — usable for
 variables, parameters, return types and arrays, and enforced by the
@@ -446,6 +446,13 @@ delivery was already queued, so the queue owns it until it arrives and is
 abandoned there). Such a frame can never resume, so it is not reported as
 suspended and does not hold one of the `max suspended async functions`
 slots against live frames.
+
+[`promise_info()`](/efun/promises/promise_info) lists every pending promise
+under the object that created it, whether or not a frame is suspended on
+it. That covers the work `async_info()` cannot see: a `promise_create()`
+promise waiting for a callback to settle it, and a `promise_then()` chain
+that nothing awaits. Like `call_out_info()` it is a listing only, and no
+entry contains the promise itself.
 
 `async`, `await`, `acatch` and `promise` are reserved words. Existing
 mudlib code using them as identifiers must be renamed.
