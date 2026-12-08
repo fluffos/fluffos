@@ -318,6 +318,8 @@ nosave mixed *_efuns = ({
   ({ "write_buffer", (: write_buffer :) }),
   ({ "write_bytes", (: write_bytes :) }),
   ({ "write_file", (: write_file :) }),
+  ({ "zone_names", (: zone_names :) }),
+  ({ "zone_offset", (: zone_offset :) }),
   ({ "zonetime", (: zonetime :) }),
 
   // operators

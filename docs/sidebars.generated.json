@@ -657,6 +657,18 @@
           },
           {
             "type": "doc",
+            "id": "efun/contrib/zone_names",
+            "key": "efun/contrib/zone_names",
+            "label": "zone_names"
+          },
+          {
+            "type": "doc",
+            "id": "efun/contrib/zone_offset",
+            "key": "efun/contrib/zone_offset",
+            "label": "zone_offset"
+          },
+          {
+            "type": "doc",
             "id": "efun/contrib/zonetime",
             "key": "efun/contrib/zonetime",
             "label": "zonetime"
