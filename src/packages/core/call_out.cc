@@ -421,7 +421,7 @@ promise_t* promise_for_call_out(LPC_INT handle) {
   }
   auto* cop = iter->second;
   if (!cop->promise) {
-    cop->promise = promise_alloc();
+    cop->promise = promise_alloc(PromiseKind::kCallOut);
   }
   cop->promise->ref++; /* the caller's reference */
   return cop->promise;
@@ -783,7 +783,7 @@ vm::Value int_call_out(bool walltime, vm::EfunArgs& f, vm::Arg fun) {
     } else {
       /* the classic form returns handle 0 without registering here; the
        * promise-shaped equivalent of "nothing was scheduled" */
-      p = promise_alloc();
+      p = promise_alloc(PromiseKind::kCallOut);
       svalue_t err;
       err.type = T_STRING;
       err.subtype = STRING_CONSTANT;

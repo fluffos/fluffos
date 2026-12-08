@@ -1,6 +1,6 @@
 /*
- * promise.h -- the LPC-visible promise surface: promise_status() codes
- * and the rejection reasons the driver itself produces.
+ * promise.h -- the LPC-visible promise surface: promise_status() codes,
+ * promise_info() kinds, and the rejection reasons the driver itself produces.
  *
  * Shared between driver and mudlib: the driver rejects with these, LPC
  * compares against them. Defined once here so the two can never drift.
@@ -25,6 +25,16 @@
 #define PROMISE_FULFILLED 1
 #define PROMISE_REJECTED  2
 #define PROMISE_CANCELLED 3
+
+/* "kind" in a promise_info() entry: what created the promise. */
+#define PROMISE_KIND_CREATE     "create"     /* promise_create() */
+#define PROMISE_KIND_THEN       "then"       /* promise_then(), promise_catch() */
+#define PROMISE_KIND_ASYNC      "async"      /* an async function's result */
+#define PROMISE_KIND_COMBINATOR "combinator" /* promise_all() and its siblings */
+#define PROMISE_KIND_CALL_OUT   "call_out"   /* call_out(delay), call_out_walltime(delay) */
+#define PROMISE_KIND_YIELD      "yield"      /* async_yield() */
+#define PROMISE_KIND_IO         "io"         /* async_read() and its siblings */
+#define PROMISE_KIND_EXTERNAL   "external"   /* external_run(), external_start() */
 
 /* What a cancelled body's next await raises, and what its promise settles
  * with as PROMISE_CANCELLED if nothing catches it. Identical on every

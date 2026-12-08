@@ -401,6 +401,8 @@ promise promise_all_settled(mixed *);
 int promise_cancel(promise);
 /* pending suspended async function frames, most recently parked last */
 mixed async_info(int default: 0);
+/* pending promises by creating object; like call_out_info(), a listing only */
+mapping *promise_info();
 /* a promise fulfilled on the next pass of the event loop, after the driver
    has polled sockets and fired due timers -- `await async_yield();` is the
    cooperative preemption point for a long async function */

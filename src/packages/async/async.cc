@@ -668,7 +668,7 @@ vm::Value f_async_read(vm::EfunArgs& f, vm::StringArg file, std::optional<funptr
     fun = cb.release();
   } else {
     /* promise form: no callback, deliver by settling this (issue #1319) */
-    prom = promise_alloc();
+    prom = promise_alloc(PromiseKind::kIo);
   }
 
   add_read(path, fun, prom);
@@ -701,7 +701,7 @@ vm::Value f_async_write(vm::EfunArgs& f, vm::StringArg file, vm::StringArg buf, 
     f.pop_back(1);
     fun = cb.release();
   } else {
-    prom = promise_alloc();
+    prom = promise_alloc(PromiseKind::kIo);
   }
 
   add_write(path, buf.c_str(), buf.size(), flags, fun, prom);
@@ -733,7 +733,7 @@ vm::Value f_async_getdir(vm::EfunArgs& f, vm::StringArg dir, std::optional<funpt
     f.pop_back(1);
     fun = cb.release();
   } else {
-    prom = promise_alloc();
+    prom = promise_alloc(PromiseKind::kIo);
   }
 
   add_getdir(path, fun, prom);
@@ -846,7 +846,7 @@ vm::Value f_async_db_exec(vm::EfunArgs& f, LPC_INT handle, vm::StringArg sql,
   // the returned svalue gets its own below.
   promise_t* prom = nullptr;
   if (!cb) {
-    prom = promise_alloc();
+    prom = promise_alloc(PromiseKind::kIo);
   }
 
   cb_ref.handed_off = true;

@@ -314,7 +314,7 @@ enum class Attempt {
 
 Attempt RunAttempt(Session* session, const std::string& body_src, bool want_result,
                    std::string* printed_result, std::string* error_message) {
-  std::string name = "/lpcshell#" + std::to_string(session->counter++);
+  std::string name = "lpcshell#" + std::to_string(session->counter++);
 
   // __lpcshell_snapshot() is defined FIRST and __lpcshell_eval() (which
   // contains the user's just-typed, possibly-erroneous code) LAST: a

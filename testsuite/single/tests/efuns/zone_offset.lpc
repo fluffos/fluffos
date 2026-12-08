@@ -1,0 +1,44 @@
+void do_tests() {
+  string *names = zone_names();
+  // 2022-01-01T00:00:00Z and 2022-07-01T00:00:00Z.
+  int winter = 1640995200;
+  int summer = 1656633600;
+
+  ASSERT(intp(zone_offset("UTC", winter)));
+
+#ifndef __WASM__
+  // The wasm libc takes local time from the host and ignores the zone, so
+  // "UTC" is only 0 there when the host itself is in UTC.
+  ASSERT_EQ(0, zone_offset("UTC", winter));
+  ASSERT_EQ(0, zone_offset("UTC", summer));
+#endif
+
+  // Real zones only where the system has a zone database: without one a
+  // named zone reads as UTC.
+  if (member_array("Asia/Kolkata", names) != -1) {
+    ASSERT_EQ(19800, zone_offset("Asia/Kolkata", winter));
+    ASSERT_EQ(19800, zone_offset("Asia/Kolkata", summer));
+  }
+  if (member_array("America/New_York", names) != -1) {
+    ASSERT_EQ(-18000, zone_offset("America/New_York", winter));
+    ASSERT_EQ(-14400, zone_offset("America/New_York", summer));
+  }
+  // An alias gives its target's offset.
+  if (member_array("Asia/Calcutta", names) != -1) {
+    ASSERT_EQ(19800, zone_offset("Asia/Calcutta", winter));
+  }
+
+  // The driver's own timezone is put back afterwards, on the error path
+  // too. A time too far out for the C library is an error or a number,
+  // never a crash.
+  {
+    string before = ctime(winter) + ctime(summer);
+
+    zone_offset("Asia/Kolkata", winter);
+    ASSERT_EQ(before, ctime(winter) + ctime(summer));
+
+    catch(zone_offset("EST5EDT", 1 << 62));
+    catch(zone_offset("EST5EDT", -(1 << 62)));
+    ASSERT_EQ(before, ctime(winter) + ctime(summer));
+  }
+}

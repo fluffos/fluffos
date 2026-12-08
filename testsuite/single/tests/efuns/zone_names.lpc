@@ -1,0 +1,36 @@
+void do_tests() {
+  string *names = zone_names();
+
+  // Empty on a system with no zone database (Windows, wasm, bare Alpine).
+  ASSERT(arrayp(names));
+
+  foreach (string name in names) {
+    ASSERT(stringp(name));
+    ASSERT(sizeof(name) > 0);
+    ASSERT(name[0] != '/');
+    // The duplicate trees and the tables beside the zones are left out.
+    ASSERT(strsrch(name, "posix/") != 0);
+    ASSERT(strsrch(name, "right/") != 0);
+    ASSERT(strsrch(name, ".") == -1);
+  }
+  ASSERT_EQ(-1, member_array("posixrules", names));
+
+  // Strictly ascending: sorted, and no name repeats.
+  for (int i = 1; i < sizeof(names); i++) {
+    ASSERT(strcmp(names[i - 1], names[i]) < 0);
+  }
+
+  if (sizeof(names)) {
+    // A zone database always has UTC and a three-part name. Which alias
+    // names it carries depends on how the system packages them.
+    ASSERT(member_array("UTC", names) != -1);
+    ASSERT(member_array("Europe/London", names) != -1);
+    ASSERT(member_array("America/Argentina/Buenos_Aires", names) != -1);
+  }
+
+  // Each call builds its own array (every empty array is the same one).
+  if (sizeof(names)) {
+    ASSERT(zone_names() != names);
+  }
+  ASSERT_EQ(sizeof(names), sizeof(zone_names()));
+}
