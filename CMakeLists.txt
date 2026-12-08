@@ -153,6 +153,23 @@ if (NOT WIN32)
           LABELS "testsuite")
 endif()
 
+# lpcc's pre-parse stages (-E, --tokens) open the source file themselves
+# instead of going through find_object(), and used to hand the argument
+# straight to open(): a mudlib-absolute path ("/single/void.lpc"), which
+# plain lpcc accepts, was looked up at the filesystem root and rejected with
+# "cannot open". Both spellings must reach the same file.
+add_test(NAME lpcc-stage-absolute-path
+        COMMAND $<TARGET_FILE:lpcc> -E etc/config.test /single/void.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+add_test(NAME lpcc-stage-relative-path
+        COMMAND $<TARGET_FILE:lpcc> -E etc/config.test single/void.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(lpcc-stage-absolute-path lpcc-stage-relative-path PROPERTIES
+        PASS_REGULAR_EXPRESSION "void virtual_start"
+        FAIL_REGULAR_EXPRESSION "cannot open"
+        TIMEOUT 120
+        LABELS "tools")
+
 # lpcshell drives the REPL binary itself in script mode against the same
 # mudlib: the wrapping it is being tested for (deciding whether typed text
 # is an expression or a statement, and reporting what happened) lives in
