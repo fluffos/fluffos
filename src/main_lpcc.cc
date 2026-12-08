@@ -15,6 +15,7 @@
 #include "compiler/internal/disassembler.h"
 #include "compiler/internal/stage_output.h"
 #include "compiler/internal/compiler.h"
+#include "compiler/internal/lexer_utils.h"
 #include <fcntl.h>
 #include "base/internal/rc.h"
 #include "base/internal/tracing.h"
@@ -103,6 +104,12 @@ static int lpcc_main(int argc, char** argv) {
   auto* base = init_main(config);
 
   Tracer::end("init_main", EventCategory::DEFAULT);
+
+  // Tell the mudlib it is being booted by a driver tool rather than a live
+  // driver. The comment above the __LPCSHELL__ predefine in
+  // main_lpcshell.cc explains why this has to be a predefine registered
+  // before vm_start().
+  add_predefine("__DRIVER_TOOL__", -1, "1");
 
   // Start running.
   {
