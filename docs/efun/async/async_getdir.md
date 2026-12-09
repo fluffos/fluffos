@@ -14,21 +14,29 @@ title: async / async_getdir
 
 ### DESCRIPTION
 
-    If  'dir' is a filename ('*' and '?' wildcards are supported), an array
-    of strings is returned to the callback containing all filenames that match
-    the specification. If 'dir' is a directory name (ending with a slash--ie:
-    "/u/", "/adm/", etc), all filenames in that directory are returned.
+    'dir' names a directory ("/u/", "/adm" -- the trailing slash is
+    optional). Every filename in that directory is returned to the callback
+    as a sorted array of strings. "." and ".." are never included.
 
-    Unlike the get_dir routine, this efun does not take an integer second
-    argument to specify more information (filename, filesize, last touched).
+    Unlike the get_dir routine, 'dir' is not a file specification: '*' and
+    '?' are not wildcards here, and a path naming a plain file or containing
+    a wildcard is not a directory, so it yields an empty array. Filter the
+    returned names in LPC instead. This efun also does not take an integer
+    second argument to specify more information (filename, filesize, last
+    touched).
 
     The callback should follow this format:
 
         function(mixed res) {
-            // 0 when directory doesn't exist
-            // empty array when no matching files exist
-            // array of matching filenames
+            // empty array when the directory doesn't exist, can't be
+            //   opened, or holds no files
+            // otherwise a sorted array of filenames
         }
+
+    A directory that does not exist is not an error: the callback receives
+    an empty array, and the promise form is fulfilled with one. It is never
+    rejected and never yields 0, so a missing directory and an empty one are
+    indistinguishable here -- use file_size() to tell them apart.
 
 
     With the callback OMITTED, returns a promise fulfilled with the sorted
