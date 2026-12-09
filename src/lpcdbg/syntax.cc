@@ -174,21 +174,38 @@ std::vector<StyledSpan> highlight_lpc_line(std::string_view line, bool& in_block
       continue;
     }
 
+    if (line[i] == '.' && i + 1 < n && line[i + 1] == '.') {
+      size_t start = i;
+      while (i < n && line[i] == '.') ++i;
+      push_span(spans, start, i - start, TokenKind::Operator);
+      continue;
+    }
+
     if (is_ascii_digit(uc) ||
         (line[i] == '.' && i + 1 < n && is_ascii_digit(static_cast<unsigned char>(line[i + 1])))) {
+      bool seen_dot = (line[i] == '.');
+      bool seen_exp = false;
       size_t start = i++;
       if (line[start] == '0' && i < n && (line[i] == 'x' || line[i] == 'X')) {
         ++i;
         while (i < n && is_ascii_xdigit(static_cast<unsigned char>(line[i]))) ++i;
       } else {
-        while (i < n &&
-               (is_ascii_digit(static_cast<unsigned char>(line[i])) || line[i] == '.' ||
-                line[i] == 'e' || line[i] == 'E')) {
-          if ((line[i] == 'e' || line[i] == 'E') && i + 1 < n &&
-              (line[i + 1] == '+' || line[i + 1] == '-')) {
-            i += 2;
-          } else {
+        while (i < n) {
+          unsigned char dc = static_cast<unsigned char>(line[i]);
+          if (is_ascii_digit(dc)) {
             ++i;
+          } else if (line[i] == '.' && !seen_dot && !seen_exp &&
+                     !(i + 1 < n && line[i + 1] == '.')) {
+            seen_dot = true;
+            ++i;
+          } else if ((line[i] == 'e' || line[i] == 'E') && !seen_exp) {
+            seen_exp = true;
+            ++i;
+            if (i < n && (line[i] == '+' || line[i] == '-')) {
+              ++i;
+            }
+          } else {
+            break;
           }
         }
       }

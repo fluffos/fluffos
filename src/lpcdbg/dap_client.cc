@@ -63,6 +63,17 @@ void ensure_libevent_init() {
   (void)init;
 }
 
+std::string_view event_name_view(const nlohmann::json& obj) {
+  if (!obj.is_object()) return {};
+  auto it = obj.find("event");
+  if (it == obj.end() || !it->is_string()) return {};
+  return it->get_ref<const std::string&>();
+}
+
+bool is_critical_event_name(std::string_view name) {
+  return name == "stopped" || name == "terminated" || name == "_closed";
+}
+
 std::string json_str_or(const nlohmann::json& obj, const char* key, std::string_view def = "") {
   if (!obj.is_object()) return std::string(def);
   auto it = obj.find(key);
@@ -293,6 +304,11 @@ std::string encode_dap_frame(const nlohmann::json& msg) {
 
 bool DapFrameParser::feed(std::string_view chunk, std::vector<nlohmann::json>& out,
                           std::string& err) {
+  return feed(chunk, out, nullptr, err);
+}
+
+bool DapFrameParser::feed(std::string_view chunk, std::vector<nlohmann::json>& out,
+                          std::vector<size_t>* out_bytes, std::string& err) {
   buf_.append(chunk.data(), chunk.size());
 
   while (true) {
@@ -345,6 +361,9 @@ bool DapFrameParser::feed(std::string_view chunk, std::vector<nlohmann::json>& o
       return false;
     }
     out.push_back(std::move(parsed));
+    if (out_bytes) {
+      out_bytes->push_back(body_len_);
+    }
     pos_ += body_off_ + body_len_;
     has_header_ = false;
     body_off_ = 0;
@@ -397,22 +416,32 @@ void DapClient::on_event(struct bufferevent* /*bev*/, short what, void* ctx) {
   static_cast<DapClient*>(ctx)->handle_bev_event(what);
 }
 
-void DapClient::enqueue_event(nlohmann::json&& evt) {
-  if (events_.size() >= kMaxQueuedEvents) {
-    bool evicted = false;
-    for (auto it = events_.begin(); it != events_.end(); ++it) {
-      std::string ev_name = json_str_or(*it, "event");
-      if (ev_name != "stopped" && ev_name != "terminated" && ev_name != "_closed") {
-        events_.erase(it);
-        evicted = true;
-        break;
+void DapClient::enqueue_event(nlohmann::json&& evt, size_t approx_bytes) {
+  bool crit = is_critical_event_name(event_name_view(evt));
+  size_t sz = std::max<size_t>(approx_bytes, 64);
+
+  while (!events_.empty() &&
+         (events_.size() >= kMaxQueuedEvents || sz > kMaxQueuedEventBytes - queued_event_bytes_)) {
+    if (non_critical_events_ > 0) {
+      for (auto it = events_.begin(); it != events_.end(); ++it) {
+        if (!it->critical) {
+          queued_event_bytes_ -= it->approx_bytes;
+          --non_critical_events_;
+          events_.erase(it);
+          break;
+        }
       }
-    }
-    if (!evicted) {
+    } else {
+      queued_event_bytes_ -= events_.front().approx_bytes;
       events_.pop_front();
     }
   }
-  events_.push_back(std::move(evt));
+
+  events_.push_back({std::move(evt), sz, crit});
+  queued_event_bytes_ += sz;
+  if (!crit) {
+    ++non_critical_events_;
+  }
 }
 
 void DapClient::handle_read() {
@@ -420,6 +449,7 @@ void DapClient::handle_read() {
   try {
     struct evbuffer* in = bufferevent_get_input(bev_);
     std::vector<nlohmann::json> msgs;
+    std::vector<size_t> msg_bytes;
     while (bev_) {
       size_t avail = evbuffer_get_length(in);
       if (avail == 0) break;
@@ -427,19 +457,21 @@ void DapClient::handle_read() {
       size_t n = bufferevent_read(bev_, buf, std::min(avail, sizeof(buf)));
       if (n == 0) break;
       std::string perr;
-      if (!parser_.feed(std::string_view(buf, n), msgs, perr)) {
+      if (!parser_.feed(std::string_view(buf, n), msgs, &msg_bytes, perr)) {
         read_err_ = std::move(perr);
         close_bev_only();
         if (!closing_) {
           enqueue_event(
-              nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}});
+              nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}},
+              read_err_.size() + 64);
         }
         if (base_) event_base_loopbreak(base_);
         return;
       }
     }
 
-    for (auto& msg : msgs) {
+    for (size_t idx = 0; idx < msgs.size(); ++idx) {
+      auto& msg = msgs[idx];
       std::string mtype = json_str_or(msg, "type");
       if (mtype == "response") {
         int rseq = json_int_or(msg, "request_seq", -1);
@@ -452,9 +484,10 @@ void DapClient::handle_read() {
           }
         }
       } else if (mtype == "event") {
-        std::string ev_name = json_str_or(msg, "event");
+        std::string_view ev_name = event_name_view(msg);
         if (!ev_name.empty() && ev_name.front() != '_') {
-          enqueue_event(std::move(msg));
+          size_t sz = (idx < msg_bytes.size()) ? msg_bytes[idx] : 64;
+          enqueue_event(std::move(msg), sz);
         }
       }
     }
@@ -467,7 +500,8 @@ void DapClient::handle_read() {
     close_bev_only();
     if (!closing_) {
       enqueue_event(
-          nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}});
+          nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}},
+          read_err_.size() + 64);
     }
     if (base_) event_base_loopbreak(base_);
   }
@@ -614,6 +648,8 @@ void DapClient::close() {
   inflight_reqs_.clear();
   responses_.clear();
   events_.clear();
+  queued_event_bytes_ = 0;
+  non_critical_events_ = 0;
   parser_.reset();
 }
 
@@ -628,12 +664,26 @@ bool DapClient::write_frame(const nlohmann::json& msg, std::string& err) {
   size_t queued = evbuffer_get_length(bufferevent_get_output(bev_));
   if (queued > kMaxDapOutputBytes || frame.size() > kMaxDapOutputBytes - queued) {
     err = "Outbound DAP write buffer limit exceeded";
+    read_err_ = err;
     close_bev_only();
+    if (!closing_) {
+      enqueue_event(
+          nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}},
+          read_err_.size() + 64);
+    }
+    if (base_) event_base_loopbreak(base_);
     return false;
   }
   if (bufferevent_write(bev_, frame.data(), frame.size()) != 0) {
     err = "Failed to queue DAP frame for send";
+    read_err_ = err;
     close_bev_only();
+    if (!closing_) {
+      enqueue_event(
+          nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}},
+          read_err_.size() + 64);
+    }
+    if (base_) event_base_loopbreak(base_);
     return false;
   }
   return true;
@@ -719,16 +769,18 @@ bool DapClient::request(const std::string& command, const nlohmann::json& argume
 
 bool DapClient::pop_event(nlohmann::json& out_evt) {
   if (events_.empty()) return false;
-  out_evt = std::move(events_.front());
+  queued_event_bytes_ -= events_.front().approx_bytes;
+  if (!events_.front().critical && non_critical_events_ > 0) {
+    --non_critical_events_;
+  }
+  out_evt = std::move(events_.front().msg);
   events_.pop_front();
   return true;
 }
 
 bool DapClient::wait_any_event(int timeout_ms, nlohmann::json& out_evt, std::string& err) {
   out_evt = nlohmann::json();
-  if (!events_.empty()) {
-    out_evt = std::move(events_.front());
-    events_.pop_front();
+  if (pop_event(out_evt)) {
     return true;
   }
   if (!base_) {
@@ -740,9 +792,7 @@ bool DapClient::wait_any_event(int timeout_ms, nlohmann::json& out_evt, std::str
   ScopedTimer timer(base_, timeout_ms, tf);
 
   while (true) {
-    if (!events_.empty()) {
-      out_evt = std::move(events_.front());
-      events_.pop_front();
+    if (pop_event(out_evt)) {
       return true;
     }
     if (!connected_ || closing_) {
@@ -760,9 +810,7 @@ bool DapClient::wait_any_event(int timeout_ms, nlohmann::json& out_evt, std::str
 
     int rc = event_base_loop(base_, EVLOOP_ONCE);
     if (rc != 0) {
-      if (!events_.empty()) {
-        out_evt = std::move(events_.front());
-        events_.pop_front();
+      if (pop_event(out_evt)) {
         return true;
       }
       err = "Event loop failed waiting for event";
@@ -776,8 +824,12 @@ bool DapClient::wait_event(const std::string& event_name, int timeout_ms, nlohma
   out_evt = nlohmann::json();
   auto find_in_queue = [&]() -> bool {
     for (auto it = events_.begin(); it != events_.end(); ++it) {
-      if (json_str_or(*it, "event") == event_name) {
-        out_evt = std::move(*it);
+      if (event_name_view(it->msg) == event_name) {
+        queued_event_bytes_ -= it->approx_bytes;
+        if (!it->critical && non_critical_events_ > 0) {
+          --non_critical_events_;
+        }
+        out_evt = std::move(it->msg);
         events_.erase(it);
         return true;
       }

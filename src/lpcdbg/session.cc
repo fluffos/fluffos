@@ -17,9 +17,17 @@ namespace lpcdbg {
 namespace {
 
 constexpr size_t kMaxOutputLines = 1000;
+constexpr size_t kMaxOutputLineBytes = 16 * 1024;
+constexpr size_t kMaxOutputBytes = 4 * 1024 * 1024;
 constexpr size_t kMaxCachedSources = 32;
 constexpr size_t kMaxCachedSourceBytes = 16 * 1024 * 1024;
 constexpr int kMaxExpandedVars = 16;
+constexpr size_t kMaxThreads = 1024;
+constexpr size_t kMaxFrames = 512;
+constexpr size_t kMaxDisasmInsns = 256;
+constexpr size_t kMaxScopes = 32;
+constexpr size_t kMaxVarsPerScope = 256;
+constexpr size_t kMaxListItems = 2048;
 
 std::string j_str(const nlohmann::json& obj, const char* key, std::string_view def = "") {
   if (!obj.is_object()) return std::string(def);
@@ -28,18 +36,23 @@ std::string j_str(const nlohmann::json& obj, const char* key, std::string_view d
   return it->get_ref<const std::string&>();
 }
 
-int j_int(const nlohmann::json& obj, const char* key, int def = 0) {
-  if (!obj.is_object()) return def;
-  auto it = obj.find(key);
-  if (it == obj.end() || !it->is_number_integer()) return def;
-  if (it->is_number_unsigned()) {
-    uint64_t u = it->get<uint64_t>();
+int json_val_to_int(const nlohmann::json& val, int def = 0) {
+  if (!val.is_number_integer()) return def;
+  if (val.is_number_unsigned()) {
+    uint64_t u = val.get<uint64_t>();
     if (u > static_cast<uint64_t>(std::numeric_limits<int>::max())) return def;
     return static_cast<int>(u);
   }
-  int64_t v = it->get<int64_t>();
+  int64_t v = val.get<int64_t>();
   if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) return def;
   return static_cast<int>(v);
+}
+
+int j_int(const nlohmann::json& obj, const char* key, int def = 0) {
+  if (!obj.is_object()) return def;
+  auto it = obj.find(key);
+  if (it == obj.end()) return def;
+  return json_val_to_int(*it, def);
 }
 
 int64_t j_int64(const nlohmann::json& obj, const char* key, int64_t def = 0) {
@@ -267,13 +280,23 @@ void DebugSession::log(const std::string& text, MsgLevel level) {
       slice.remove_suffix(1);
     }
     any = true;
-    OutputLine ol{std::string(slice), level};
-    if (output_.size() >= kMaxOutputLines) {
+    std::string line_text;
+    if (slice.size() > kMaxOutputLineBytes) {
+      line_text.assign(slice.data(), kMaxOutputLineBytes);
+      line_text += " ...[truncated]";
+    } else {
+      line_text.assign(slice.data(), slice.size());
+    }
+    OutputLine ol{std::move(line_text), level};
+    while (!output_.empty() && (output_.size() >= kMaxOutputLines ||
+                               output_bytes_ + ol.text.size() > kMaxOutputBytes)) {
+      output_bytes_ -= output_.front().text.size();
       output_.pop_front();
     }
     if (line_sink_) {
       line_sink_(ol);
     }
+    output_bytes_ += ol.text.size();
     output_.push_back(std::move(ol));
     if (nl == std::string::npos) break;
     pos = nl + 1;
@@ -296,10 +319,15 @@ void DebugSession::set_eager_source_fetch(bool on) {
 bool DebugSession::send_req(const std::string& cmd, const nlohmann::json& args,
                             nlohmann::json& out_resp, std::string& err) {
   if (!client_.is_connected()) {
+    (void)process_events();
     err = "Not connected to debugger server";
     return false;
   }
-  return client_.request(cmd, args, opts_.timeout_ms, out_resp, err);
+  bool ok = client_.request(cmd, args, opts_.timeout_ms, out_resp, err);
+  if (!ok && !client_.is_connected()) {
+    (void)process_events();
+  }
+  return ok;
 }
 
 const FrameInfo* DebugSession::current_frame() const {
@@ -383,7 +411,9 @@ bool DebugSession::connect_and_attach(std::string& err) {
 }
 
 void DebugSession::disconnect() {
-  if (client_.is_connected()) {
+  (void)process_events();
+  bool was_connected = client_.is_connected();
+  if (was_connected) {
     nlohmann::json resp;
     std::string err;
     (void)client_.request("disconnect", {{"terminateDebuggee", false}}, 1500, resp, err);
@@ -392,19 +422,30 @@ void DebugSession::disconnect() {
   clear_source_cache();
   if (attached_ && !detached_) {
     detached_ = true;
-    clean_detach_ = true;
     paused_ = false;
     frames_.clear();
     disasm_.clear();
-    log("Detached cleanly from " + opts_.host + ":" + std::to_string(opts_.port) + ".",
-        MsgLevel::Success);
+    if (was_connected) {
+      clean_detach_ = true;
+      log("Detached cleanly from " + opts_.host + ":" + std::to_string(opts_.port) + ".",
+          MsgLevel::Success);
+    } else {
+      clean_detach_ = false;
+      if (disconnect_reason_.empty()) {
+        disconnect_reason_ = "Debugger connection closed unexpectedly.";
+      }
+      log(disconnect_reason_, MsgLevel::Error);
+    }
   }
 }
 
-void DebugSession::handle_stopped_event(const nlohmann::json& body) {
+void DebugSession::handle_stopped_event(const nlohmann::json& body, bool refresh_state) {
   paused_ = true;
   selected_frame_ = 0;
   active_thread_id_ = j_int(body, "threadId", 1);
+  if (!refresh_state) {
+    return;
+  }
   bool want_pc = show_pc_on_stop_;
   show_pc_on_stop_ = false;
   refresh_threads();
@@ -423,31 +464,29 @@ void DebugSession::handle_stopped_event(const nlohmann::json& body) {
 
   if (reason == "breakpoint" || reason == "function breakpoint") {
     const auto& hit_ids = j_arr(body, "hitBreakpointIds");
-    if (!hit_ids.empty() && hit_ids[0].is_number_integer()) {
-      int64_t raw_id = hit_ids[0].get<int64_t>();
-      int dap_id = (raw_id >= std::numeric_limits<int>::min() &&
-                    raw_id <= std::numeric_limits<int>::max())
-                       ? static_cast<int>(raw_id)
-                       : -1;
-      int user_num = dap_id;
-      bool is_func = (reason == "function breakpoint");
-      for (const auto& bp : line_bps_) {
-        if (bp.dap_id == dap_id) {
-          user_num = bp.num;
-          is_func = false;
-          break;
+    if (!hit_ids.empty()) {
+      int dap_id = json_val_to_int(hit_ids[0], -1);
+      if (dap_id > 0) {
+        int user_num = dap_id;
+        bool is_func = (reason == "function breakpoint");
+        for (const auto& bp : line_bps_) {
+          if (bp.dap_id == dap_id) {
+            user_num = bp.num;
+            is_func = false;
+            break;
+          }
         }
-      }
-      for (const auto& fbp : func_bps_) {
-        if (fbp.dap_id == dap_id) {
-          user_num = fbp.num;
-          is_func = true;
-          break;
+        for (const auto& fbp : func_bps_) {
+          if (fbp.dap_id == dap_id) {
+            user_num = fbp.num;
+            is_func = true;
+            break;
+          }
         }
+        std::string prefix = is_func ? "Function breakpoint " : "Breakpoint ";
+        log(prefix + std::to_string(user_num) + ", " + fn + " at " + loc_str, MsgLevel::Warn);
+        return;
       }
-      std::string prefix = is_func ? "Function breakpoint " : "Breakpoint ";
-      log(prefix + std::to_string(user_num) + ", " + fn + " at " + loc_str, MsgLevel::Warn);
-      return;
     }
     std::string desc = j_str(body, "description");
     if (!desc.empty()) {
@@ -553,13 +592,37 @@ void DebugSession::handle_event(const nlohmann::json& ev) {
 }
 
 bool DebugSession::process_events() {
-  bool any = false;
+  std::vector<nlohmann::json> batch;
   nlohmann::json ev;
-  while (client_.pop_event(ev)) {
-    any = true;
-    handle_event(ev);
+  while (batch.size() < kMaxQueuedEvents && client_.pop_event(ev)) {
+    batch.push_back(std::move(ev));
   }
-  return any;
+  if (batch.empty()) {
+    return false;
+  }
+
+  std::vector<bool> skip_stop_refresh(batch.size(), false);
+  bool later_exec = false;
+  for (size_t idx = batch.size(); idx-- > 0;) {
+    std::string en = j_str(batch[idx], "event");
+    bool is_exec =
+        (en == "stopped" || en == "continued" || en == "terminated" || en == "_closed");
+    if (en == "stopped" && later_exec) {
+      skip_stop_refresh[idx] = true;
+    }
+    if (is_exec) {
+      later_exec = true;
+    }
+  }
+
+  for (size_t idx = 0; idx < batch.size(); ++idx) {
+    if (skip_stop_refresh[idx]) {
+      handle_stopped_event(j_obj(batch[idx], "body"), false);
+    } else {
+      handle_event(batch[idx]);
+    }
+  }
+  return true;
 }
 
 bool DebugSession::wait_for_stop(int timeout_ms, std::string* out_err) {
@@ -606,6 +669,7 @@ bool DebugSession::refresh_threads() {
   const auto& body = j_obj(resp, "body");
   for (const auto& t : j_arr(body, "threads")) {
     if (!t.is_object()) continue;
+    if (threads_.size() >= kMaxThreads) break;
     threads_.push_back({j_int(t, "id", 0), j_str(t, "name")});
   }
   return true;
@@ -765,6 +829,7 @@ void DebugSession::refresh_frames(int thread_id) {
   const auto& body = j_obj(resp, "body");
   for (const auto& f : j_arr(body, "stackFrames")) {
     if (!f.is_object()) continue;
+    if (frames_.size() >= kMaxFrames) break;
     FrameInfo fi;
     fi.id = j_int(f, "id", 0);
     fi.name = j_str(f, "name");
@@ -823,6 +888,7 @@ bool DebugSession::refresh_disasm(int count, bool allow_cache, std::string& err)
   for (const auto& ins : j_arr(body, "instructions")) {
     if (!ins.is_object()) continue;
     if (j_str(ins, "presentationHint") == "invalid") continue;
+    if (disasm_.size() >= kMaxDisasmInsns) break;
     DisasmInsn di;
     di.address = j_str(ins, "address");
     di.bytes = j_str(ins, "instructionBytes");
@@ -1214,8 +1280,10 @@ bool DebugSession::print_scopes_filtered(const std::string& filter_scope) {
   }
 
   int expanded_count = 0;
+  size_t scope_count = 0;
   const auto& sbody = j_obj(sc_resp, "body");
   for (const auto& sc : j_arr(sbody, "scopes")) {
+    if (++scope_count > kMaxScopes) break;
     if (!sc.is_object()) continue;
     std::string sname = j_str(sc, "name");
     if (!filter_scope.empty() && sname != filter_scope) continue;
@@ -1240,8 +1308,14 @@ bool DebugSession::print_scopes_filtered(const std::string& filter_scope) {
     if (vars.empty()) continue;
 
     log("[" + sname + "]", MsgLevel::Info);
+    size_t var_count = 0;
     for (const auto& v : vars) {
       if (!v.is_object()) continue;
+      if (var_count >= kMaxVarsPerScope) {
+        log("  ... (remaining variables truncated)", MsgLevel::Info);
+        break;
+      }
+      ++var_count;
       std::string vname = j_str(v, "name");
       std::string vval = j_str(v, "value");
       std::string vtype = j_str(v, "type");
@@ -1265,7 +1339,8 @@ bool DebugSession::print_scopes_filtered(const std::string& filter_scope) {
           if (!children.empty()) {
             bool is_arr_like = (vtype == "array" || vtype == "class" || vtype == "buffer");
             std::string summary = is_arr_like ? "    -> ({ " : "    -> ([ ";
-            for (size_t ci = 0; ci < children.size(); ++ci) {
+            size_t shown_ch = std::min<size_t>(children.size(), 16);
+            for (size_t ci = 0; ci < shown_ch; ++ci) {
               if (!children[ci].is_object()) continue;
               if (ci > 0) summary += ", ";
               if (is_arr_like) {
@@ -1274,7 +1349,7 @@ bool DebugSession::print_scopes_filtered(const std::string& filter_scope) {
                 summary += j_str(children[ci], "name") + ": " + j_str(children[ci], "value");
               }
             }
-            if (children.size() == 16) {
+            if (children.size() >= 16) {
               summary += ", ...";
             }
             summary += is_arr_like ? " })" : " ])";
@@ -1375,12 +1450,14 @@ bool DebugSession::cmd_print(const std::string& raw_expr) {
                  ch_resp, err) &&
         j_bool(ch_resp, "success", false)) {
       const auto& children = j_arr(j_obj(ch_resp, "body"), "variables");
-      for (const auto& c : children) {
+      size_t shown_ch = std::min<size_t>(children.size(), 20);
+      for (size_t ci = 0; ci < shown_ch; ++ci) {
+        const auto& c = children[ci];
         if (!c.is_object()) continue;
         log("  " + j_str(c, "name") + " = " + j_str(c, "value") + " (" + j_str(c, "type") + ")",
             MsgLevel::Normal);
       }
-      if (children.size() == 20) {
+      if (children.size() >= 20) {
         log("  ... (more elements truncated)", MsgLevel::Info);
       }
     }
@@ -1418,7 +1495,9 @@ bool DebugSession::cmd_set_var(const std::string& raw_arg) {
   const auto& scopes = j_arr(j_obj(sc_resp, "body"), "scopes");
 
   for (const char* want_scope : kScopeOrder) {
-    for (const auto& sc : scopes) {
+    size_t max_sc = std::min<size_t>(scopes.size(), kMaxScopes);
+    for (size_t si = 0; si < max_sc; ++si) {
+      const auto& sc = scopes[si];
       if (!sc.is_object() || j_str(sc, "name") != want_scope) continue;
       int vref = j_int(sc, "variablesReference", 0);
       int named = j_int(sc, "namedVariables", -1);
@@ -1662,8 +1741,15 @@ bool DebugSession::cmd_objects(const std::string& raw_filter) {
     return false;
   }
   const auto& b = j_obj(resp, "body");
-  for (const auto& ob : j_arr(b, "objects")) {
+  const auto& objects = j_arr(b, "objects");
+  size_t shown = 0;
+  for (const auto& ob : objects) {
     if (!ob.is_object()) continue;
+    if (shown >= kMaxListItems) {
+      log("  ... (more objects truncated)", MsgLevel::Info);
+      break;
+    }
+    ++shown;
     std::string clone_tag = j_bool(ob, "clone", false) ? " [clone]" : "";
     log("  " + j_str(ob, "name") + "  (" + j_str(ob, "program") + ")" + clone_tag,
         MsgLevel::Normal);
@@ -1693,8 +1779,15 @@ bool DebugSession::cmd_object(const std::string& raw_name) {
   log("Object: " + j_str(b, "name") + "  program: " + j_str(b, "program") +
           (j_bool(b, "clone", false) ? " [clone]" : ""),
       MsgLevel::Info);
-  for (const auto& v : j_arr(b, "variables")) {
+  const auto& vars = j_arr(b, "variables");
+  size_t shown = 0;
+  for (const auto& v : vars) {
     if (!v.is_object()) continue;
+    if (shown >= kMaxListItems) {
+      log("  ... (remaining variables truncated)", MsgLevel::Info);
+      break;
+    }
+    ++shown;
     log("  " + j_str(v, "name") + " = " + j_str(v, "value") + " (" + j_str(v, "type") + ")",
         MsgLevel::Normal);
   }
@@ -1718,14 +1811,17 @@ bool DebugSession::cmd_files(const std::string& raw_path) {
     return false;
   }
   const auto& files_arr = j_arr(b, "files");
+  size_t shown = 0;
   for (const auto& f : files_arr) {
     if (!f.is_object()) continue;
+    if (shown >= kMaxListItems) break;
+    ++shown;
     bool is_dir = j_bool(f, "directory", false);
     std::string suffix = is_dir ? "/" : ("  (" + std::to_string(j_int64(f, "size", 0)) + " B)");
     log("  " + j_str(f, "name") + suffix, is_dir ? MsgLevel::Info : MsgLevel::Normal);
   }
-  if (j_bool(b, "truncated", false) ||
-      j_int64(b, "total", 0) > static_cast<int64_t>(files_arr.size())) {
+  if (j_bool(b, "truncated", false) || files_arr.size() > shown ||
+      j_int64(b, "total", 0) > static_cast<int64_t>(shown)) {
     log("  ... (more entries truncated)", MsgLevel::Info);
   }
   return true;
@@ -1741,8 +1837,14 @@ bool DebugSession::cmd_sources() {
   }
   const auto& body = j_obj(resp, "body");
   const auto& sources = j_arr(body, "sources");
+  size_t shown = 0;
   for (const auto& s : sources) {
     if (!s.is_object()) continue;
+    if (shown >= kMaxListItems) {
+      log("  ... (remaining sources truncated)", MsgLevel::Info);
+      break;
+    }
+    ++shown;
     log("  " + j_str(s, "path"), MsgLevel::Normal);
   }
   log("Loaded programs: " + std::to_string(sources.size()), MsgLevel::Info);

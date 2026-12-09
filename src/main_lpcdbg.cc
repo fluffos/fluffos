@@ -176,15 +176,15 @@ int main(int argc, char** argv) {
   auto eval_cmds = program.get<std::vector<std::string>>("--eval-command");
   std::string script_file = program.get<std::string>("--command");
   bool is_tty = stream_is_tty(stdin) && stream_is_tty(stdout);
-#ifdef _WIN32
-  bool start_in_tui = false;
-  (void)force_tui;
-  (void)no_tui;
-#else
-  bool start_in_tui = is_tty && !batch && (force_tui || !no_tui);
-#endif
 
   try {
+#ifdef _WIN32
+    const bool start_in_tui = false;
+    (void)force_tui;
+    (void)no_tui;
+#else
+    const bool start_in_tui = is_tty && !batch && (force_tui || !no_tui);
+#endif
     lpcdbg::DebugSession session(opts);
     session.set_eager_source_fetch(start_in_tui);
 

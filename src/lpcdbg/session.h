@@ -156,7 +156,7 @@ class DebugSession {
                 std::string& err);
 
   void handle_event(const nlohmann::json& ev);
-  void handle_stopped_event(const nlohmann::json& body);
+  void handle_stopped_event(const nlohmann::json& body, bool refresh_state = true);
   bool wait_for_stop(int timeout_ms, std::string* out_err = nullptr);
   bool dispatch_exec_cmd(const std::string& verb, const std::string& arg, bool& handled,
                          bool& clear_repeat);
@@ -231,6 +231,7 @@ class DebugSession {
   std::unordered_map<std::string, std::list<std::string>::iterator> source_lru_pos_;
   size_t source_cache_bytes_ = 0;
   std::deque<OutputLine> output_;
+  size_t output_bytes_ = 0;
 };
 
 std::string normalize_mudlib_path(std::string_view path);

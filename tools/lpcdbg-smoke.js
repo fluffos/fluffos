@@ -63,6 +63,9 @@ function cleanupCfg() {
   if (fs.existsSync("etc/config.lpcdbg-smoke.test")) {
     runSilent(() => fs.unlinkSync("etc/config.lpcdbg-smoke.test"));
   }
+  if (fs.existsSync("tmp_eval_file.c")) {
+    runSilent(() => fs.unlinkSync("tmp_eval_file.c"));
+  }
 }
 
 function findMarkerLine(lines, marker) {
@@ -97,6 +100,7 @@ function runBatch(args, envExtra) {
     let err = "";
     proc.stdout.on("data", (d) => { out += d.toString("utf8"); });
     proc.stderr.on("data", (d) => { err += d.toString("utf8"); });
+    proc.on("error", (e) => resolve({ code: -1, out, err: err + String(e) }));
     proc.on("close", (code) => resolve({ code, out, err }));
   });
 }
@@ -228,18 +232,23 @@ function startDriver(dbgPort) {
   }
   const telnetPort = parseInt(mPort[1], 10);
 
+  cleanupCfg();
   fs.writeFileSync(
     "etc/config.lpcdbg-smoke.test",
     baseCfg + `\ndebugger port : ${dbgPort}\ndebugger password : ${DEBUGGER_PASSWORD}\n`,
-    { mode: 0o600 }
+    { mode: 0o600, flag: "wx" }
   );
-  process.on("exit", cleanupCfg);
 
   const drv = childProcess.spawn(driverPath, ["etc/config.lpcdbg-smoke.test"], {
     cwd: suiteDir,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  process.on("exit", () => {
+    killQuiet(drv);
+    cleanupCfg();
+  });
   let drvLog = "";
+  drv.on("error", () => null);
   drv.stdout.on("data", (d) => { drvLog += d.toString("utf8"); });
   drv.stderr.on("data", (d) => { drvLog += d.toString("utf8"); });
   return { drv, telnetPort, getLog: () => drvLog };
@@ -270,6 +279,7 @@ async function runLiveInteractiveSuite(dbgPort, telnetPort) {
     }
   );
   const ctx = { dbg, telnet: null, dbgOut: "", dbgErr: "", mudOut: "" };
+  dbg.on("error", () => null);
   dbg.stdout.on("data", (d) => { ctx.dbgOut += d.toString("utf8"); });
   dbg.stderr.on("data", (d) => { ctx.dbgErr += d.toString("utf8"); });
 
@@ -283,6 +293,7 @@ async function runLiveInteractiveSuite(dbgPort, telnetPort) {
 
     telnet = net.connect(telnetPort, "127.0.0.1");
     ctx.telnet = telnet;
+    telnet.on("error", () => null);
     telnet.on("data", (d) => { ctx.mudOut += d.toString("latin1"); });
     await waitFor(() => ctx.mudOut.length > 0, 10000);
 

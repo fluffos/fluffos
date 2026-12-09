@@ -20,6 +20,7 @@ inline constexpr size_t kMaxDapBodyBytes = 16 * 1024 * 1024;
 inline constexpr size_t kMaxDapOutputBytes = 4 * 1024 * 1024;
 inline constexpr size_t kMaxDapJsonDepth = 64;
 inline constexpr size_t kMaxQueuedEvents = 4096;
+inline constexpr size_t kMaxQueuedEventBytes = 32 * 1024 * 1024;
 
 // Serialize a DAP JSON message into a Content-Length framed payload.
 std::string encode_dap_frame(const nlohmann::json& msg);
@@ -28,6 +29,8 @@ std::string encode_dap_frame(const nlohmann::json& msg);
 class DapFrameParser {
  public:
   bool feed(std::string_view chunk, std::vector<nlohmann::json>& out, std::string& err);
+  bool feed(std::string_view chunk, std::vector<nlohmann::json>& out,
+            std::vector<size_t>* out_bytes, std::string& err);
   void reset() {
     buf_.clear();
     if (buf_.capacity() > 65536) {
@@ -75,12 +78,18 @@ class DapClient {
                   std::string& err);
 
  private:
+  struct QueuedEvent {
+    nlohmann::json msg;
+    size_t approx_bytes = 0;
+    bool critical = false;
+  };
+
   static void on_read(struct bufferevent* bev, void* ctx);
   static void on_event(struct bufferevent* bev, short what, void* ctx);
 
   void handle_read();
   void handle_bev_event(short what);
-  void enqueue_event(nlohmann::json&& evt);
+  void enqueue_event(nlohmann::json&& evt, size_t approx_bytes = 64);
   void close_bev_only();
   bool write_frame(const nlohmann::json& msg, std::string& err);
   int next_seq();
@@ -96,7 +105,9 @@ class DapClient {
 
   std::unordered_map<int, std::string> inflight_reqs_;
   std::unordered_map<int, nlohmann::json> responses_;
-  std::deque<nlohmann::json> events_;
+  std::deque<QueuedEvent> events_;
+  size_t queued_event_bytes_ = 0;
+  size_t non_critical_events_ = 0;
   std::string read_err_;
 };
 

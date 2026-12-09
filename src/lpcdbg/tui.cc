@@ -1,5 +1,7 @@
 #include "lpcdbg/tui.h"
 
+#include "thirdparty/widecharwidth/widechar_width.h"
+
 #include <event2/event.h>
 
 #include <algorithm>
@@ -147,27 +149,22 @@ bool decode_utf8_strict(std::string_view sv, size_t& i, uint32_t& cp, size_t& se
 }
 
 bool is_blocked_control_or_bidi(uint32_t cp) {
-  return cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F) || cp == 0x00AD || cp == 0x061C ||
-         cp == 0x200E || cp == 0x200F || (cp >= 0x2028 && cp <= 0x202E) ||
-         (cp >= 0x2060 && cp <= 0x206F) || (cp >= 0xE0000 && cp <= 0xE007F);
+  if (cp >= 0x20 && cp < 0x7F) return false;
+  if (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F) || cp == 0x00AD || cp == 0x034F ||
+      cp == 0x061C || cp == 0x180E || (cp >= 0x200B && cp <= 0x200F) ||
+      (cp >= 0x2028 && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x206F) || cp == 0xFEFF ||
+      (cp >= 0xFFF9 && cp <= 0xFFFB) || (cp >= 0xE0000 && cp <= 0xE007F)) {
+    return true;
+  }
+  int w = widechar_wcwidth(cp);
+  return w == widechar_nonprint || w == widechar_non_character;
 }
 
 int codepoint_width(uint32_t cp) {
-  if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
-      (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF) ||
-      (cp >= 0xFE20 && cp <= 0xFE2F) || (cp >= 0x200B && cp <= 0x200D) ||
-      (cp >= 0xFE00 && cp <= 0xFE0F) || cp == 0xFEFF) {
-    return 0;
-  }
-  if (cp >= 0x1100 &&
-      (cp <= 0x115F || cp == 0x2329 || cp == 0x232A ||
-       (cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F) || (cp >= 0xAC00 && cp <= 0xD7A3) ||
-       (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE10 && cp <= 0xFE19) ||
-       (cp >= 0xFE30 && cp <= 0xFE6F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
-       (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1FAFF) ||
-       (cp >= 0x20000 && cp <= 0x3FFFD))) {
-    return 2;
-  }
+  if (cp >= 0x20 && cp < 0x7F) return 1;
+  int w = widechar_wcwidth(cp);
+  if (w == widechar_combining) return 0;
+  if (w == 2 || w == widechar_widened_in_9) return 2;
   return 1;
 }
 
@@ -584,6 +581,18 @@ struct LineSinkResetGuard {
   ~LineSinkResetGuard() { session.set_line_sink({}); }
 };
 
+struct InterruptCheckResetGuard {
+  DebugSession& session;
+  bool active = true;
+  ~InterruptCheckResetGuard() { release(); }
+  void release() {
+    if (active) {
+      session.set_interrupt_check({});
+      active = false;
+    }
+  }
+};
+
 bool run_initial_commands(DebugSession& session, const std::vector<std::string>& initial_cmds,
                           const std::string& script_file, bool stop_on_error, bool& keep_going) {
   keep_going = true;
@@ -889,6 +898,7 @@ struct InteractiveCtx {
   bool prompt_dirty = false;
   bool got_winch = false;
   bool got_int = false;
+  bool toggle_tui = false;
   int fatal_sig = 0;
 
   void arm_esc_timer() {
@@ -946,11 +956,7 @@ void process_input_byte(unsigned char c, InteractiveCtx& ctx) {
   if (ed.pending_ctrl_x) {
     ed.pending_ctrl_x = false;
     if (c == 'a' || c == 'A' || c == 0x01) {
-      ctx.tui_active = !ctx.tui_active;
-      ctx.term->set_alt_screen(ctx.tui_active);
-      sync_interactive_sink(ctx);
-      if (!ctx.tui_active) write_stdout_all("\r\n");
-      ctx.full_dirty = true;
+      ctx.toggle_tui = true;
       return;
     }
   }
@@ -1181,21 +1187,108 @@ std::shared_ptr<WinLoopState> start_win_stdin_reader(struct event_base* base) {
       st->reader_thread_handle = dup_handle;
     }
 
-    std::string line;
-    while (true) {
-      {
+    HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD con_mode = 0;
+    bool is_console =
+        (h_in != nullptr && h_in != INVALID_HANDLE_VALUE && GetConsoleMode(h_in, &con_mode) != 0);
+
+    if (is_console) {
+      constexpr size_t kMaxWinLineChars = 65536;
+      std::vector<wchar_t> wline;
+      bool line_overflow = false;
+      auto flush_wline = [&]() {
+        if (line_overflow) {
+          wline.clear();
+          line_overflow = false;
+          return;
+        }
+        while (!wline.empty() && wline.back() == L'\r') {
+          wline.pop_back();
+        }
+        std::string utf8;
+        if (!wline.empty()) {
+          int needed = WideCharToMultiByte(CP_UTF8, 0, wline.data(), static_cast<int>(wline.size()),
+                                           nullptr, 0, nullptr, nullptr);
+          if (needed > 0) {
+            utf8.resize(static_cast<size_t>(needed));
+            WideCharToMultiByte(CP_UTF8, 0, wline.data(), static_cast<int>(wline.size()),
+                                utf8.data(), needed, nullptr, nullptr);
+          }
+          wline.clear();
+        }
+        std::lock_guard<std::mutex> lk(st->mu);
+        if (st->stopping) return;
+        st->lines.push_back(std::move(utf8));
+        if (st->wakeup_ev) {
+          event_active(st->wakeup_ev, EV_READ, 0);
+        }
+      };
+
+      wchar_t wbuf[1024];
+      while (true) {
+        {
+          std::lock_guard<std::mutex> lk(st->mu);
+          if (st->stopping) break;
+        }
+        SetLastError(ERROR_SUCCESS);
+        DWORD wread = 0;
+        BOOL ok = ReadConsoleW(h_in, wbuf, 1024, &wread, nullptr);
+        DWORD gle = GetLastError();
+        if (!ok) {
+          std::lock_guard<std::mutex> lk(st->mu);
+          if (!st->stopping && gle == ERROR_OPERATION_ABORTED) {
+            wline.clear();
+            line_overflow = false;
+            continue;
+          }
+          break;
+        }
+        if (wread == 0) {
+          std::lock_guard<std::mutex> lk(st->mu);
+          if (!st->stopping && (gle == ERROR_OPERATION_ABORTED || g_win_ctrl_c.load())) {
+            wline.clear();
+            line_overflow = false;
+            continue;
+          }
+          if (!wline.empty() && !line_overflow && !st->stopping) {
+            // Release lock before flush_wline acquires it.
+            wline.push_back(L'\n');
+          } else {
+            break;
+          }
+        }
+        for (DWORD i = 0; i < wread; ++i) {
+          if (wbuf[i] == L'\n') {
+            flush_wline();
+          } else if (wline.size() < kMaxWinLineChars) {
+            wline.push_back(wbuf[i]);
+          } else {
+            line_overflow = true;
+          }
+        }
+        if (wread == 0 && !wline.empty() && wline.back() == L'\n') {
+          wline.pop_back();
+          flush_wline();
+          break;
+        }
+      }
+    } else {
+      std::string line;
+      while (true) {
+        {
+          std::lock_guard<std::mutex> lk(st->mu);
+          if (st->stopping) break;
+        }
+        if (!std::getline(std::cin, line)) {
+          break;
+        }
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         std::lock_guard<std::mutex> lk(st->mu);
         if (st->stopping) break;
-      }
-      if (!std::getline(std::cin, line)) {
-        break;
-      }
-      if (!line.empty() && line.back() == '\r') line.pop_back();
-      std::lock_guard<std::mutex> lk(st->mu);
-      if (st->stopping) break;
-      st->lines.push_back(std::move(line));
-      if (st->wakeup_ev) {
-        event_active(st->wakeup_ev, EV_READ, 0);
+        st->lines.push_back(std::move(line));
+        if (st->wakeup_ev) {
+          event_active(st->wakeup_ev, EV_READ, 0);
+        }
       }
     }
 
@@ -1272,6 +1365,35 @@ BOOL WINAPI win_ctrl_handler(DWORD ctrl_type) {
   return FALSE;
 }
 
+class WinCtrlHandlerGuard {
+ public:
+  explicit WinCtrlHandlerGuard(PHANDLER_ROUTINE fn) : fn_(fn) {
+    active_ = (SetConsoleCtrlHandler(fn_, TRUE) != 0);
+  }
+  ~WinCtrlHandlerGuard() { release(); }
+  void release() {
+    if (active_) {
+      SetConsoleCtrlHandler(fn_, FALSE);
+      active_ = false;
+    }
+  }
+
+ private:
+  PHANDLER_ROUTINE fn_ = nullptr;
+  bool active_ = false;
+};
+
+struct WinReaderGuard {
+  std::shared_ptr<WinLoopState> st;
+  ~WinReaderGuard() { release(); }
+  void release() {
+    if (st) {
+      stop_win_stdin_reader(st);
+      st.reset();
+    }
+  }
+};
+
 #endif
 
 }  // namespace
@@ -1279,6 +1401,8 @@ BOOL WINAPI win_ctrl_handler(DWORD ctrl_type) {
 std::string sanitize_cli_text(std::string_view sv) {
   std::string out;
   out.reserve(sv.size());
+  bool has_base = false;
+  int zero_width_in_cell = 0;
   size_t i = 0;
   while (i < sv.size()) {
     uint32_t cp = 0;
@@ -1286,16 +1410,32 @@ std::string sanitize_cli_text(std::string_view sv) {
     size_t start = i;
     if (!decode_utf8_strict(sv, i, cp, slen)) {
       out.push_back('?');
+      has_base = true;
+      zero_width_in_cell = 0;
       continue;
     }
     if (cp == '\t') {
       out.append("    ");
+      has_base = true;
+      zero_width_in_cell = 0;
       continue;
     }
     if (is_blocked_control_or_bidi(cp)) {
       out.push_back(' ');
+      has_base = true;
+      zero_width_in_cell = 0;
       continue;
     }
+    if (codepoint_width(cp) == 0) {
+      if (!has_base || zero_width_in_cell >= 2) {
+        continue;
+      }
+      ++zero_width_in_cell;
+      out.append(sv.data() + start, slen);
+      continue;
+    }
+    has_base = true;
+    zero_width_in_cell = 0;
     out.append(sv.data() + start, slen);
   }
   return out;
@@ -1401,9 +1541,10 @@ int run_interactive(DebugSession& session, bool start_in_tui,
   (void)start_in_tui;
   session.set_eager_source_fetch(false);
   LineSinkResetGuard sink_guard{session};
-  SetConsoleCtrlHandler(win_ctrl_handler, TRUE);
   g_win_ctrl_c.store(false);
+  WinCtrlHandlerGuard ctrl_guard(win_ctrl_handler);
   session.set_interrupt_check([]() { return g_win_ctrl_c.load(); });
+  InterruptCheckResetGuard int_guard{session};
 
   session.set_line_sink([](const OutputLine& ol) { print_cli_line(ol, false, true); });
   for (const auto& ol : session.output_lines()) {
@@ -1413,77 +1554,70 @@ int run_interactive(DebugSession& session, bool start_in_tui,
 
   bool keep = true;
   if (!run_initial_commands(session, initial_cmds, script_file, false, keep)) {
-    session.set_interrupt_check({});
-    SetConsoleCtrlHandler(win_ctrl_handler, FALSE);
+    int_guard.release();
+    ctrl_guard.release();
     return 1;
   }
-  if (!keep) {
-    session.set_interrupt_check({});
-    SetConsoleCtrlHandler(win_ctrl_handler, FALSE);
-    return 0;
-  }
+  if (keep && session.is_connected()) {
+    WinReaderGuard wl_guard{start_win_stdin_reader(session.event_base())};
+    const auto& wl = wl_guard.st;
+    std::cout << "(lpcdbg) " << std::flush;
 
-  auto wl = start_win_stdin_reader(session.event_base());
-  std::cout << "(lpcdbg) " << std::flush;
-
-  bool running = true;
-  while (running && session.is_connected()) {
-    std::deque<std::string> batch;
-    bool eof = false;
-    {
-      std::lock_guard<std::mutex> lk(wl->mu);
-      batch.swap(wl->lines);
-      eof = wl->eof;
-    }
-
-    if (batch.empty() && !eof && !g_win_ctrl_c.load()) {
-      int rc = event_base_loop(session.event_base(), EVLOOP_ONCE);
-      if (rc < 0) break;
-      std::lock_guard<std::mutex> lk(wl->mu);
-      batch.swap(wl->lines);
-      eof = wl->eof;
-    } else {
-      event_base_loop(session.event_base(), EVLOOP_NONBLOCK);
-    }
-
-    bool had_events = session.process_events();
-    if (g_win_ctrl_c.exchange(false)) {
-      if (!session.is_paused()) {
-        session.pause_target();
+    bool running = true;
+    while (running && session.is_connected()) {
+      std::deque<std::string> batch;
+      bool eof = false;
+      {
+        std::lock_guard<std::mutex> lk(wl->mu);
+        batch.swap(wl->lines);
+        eof = wl->eof;
       }
-      had_events = true;
-    }
 
-    bool ran_cmd = false;
-    for (const auto& line : batch) {
-      ran_cmd = true;
-      if (!session.execute_command(line)) {
+      if (batch.empty() && !eof && !g_win_ctrl_c.load()) {
+        int rc = event_base_loop(session.event_base(), EVLOOP_ONCE);
+        if (rc < 0) break;
+        std::lock_guard<std::mutex> lk(wl->mu);
+        batch.swap(wl->lines);
+        eof = wl->eof;
+      } else {
+        event_base_loop(session.event_base(), EVLOOP_NONBLOCK);
+      }
+
+      bool had_events = session.process_events();
+      if (g_win_ctrl_c.exchange(false)) {
+        if (!session.is_paused()) {
+          session.pause_target();
+        }
+        had_events = true;
+      }
+
+      bool ran_cmd = false;
+      for (const auto& line : batch) {
+        ran_cmd = true;
+        if (!session.execute_command(line)) {
+          running = false;
+          break;
+        }
+      }
+      if (eof) {
         running = false;
-        break;
+      }
+      if (running && session.is_connected() && (had_events || ran_cmd)) {
+        std::cout << "(lpcdbg) " << std::flush;
       }
     }
-    if (eof) {
-      running = false;
-    }
-    if (running && session.is_connected() && (had_events || ran_cmd)) {
-      std::cout << "(lpcdbg) " << std::flush;
-    }
+    wl_guard.release();
   }
 
-  stop_win_stdin_reader(wl);
-  session.set_interrupt_check({});
-  SetConsoleCtrlHandler(win_ctrl_handler, FALSE);
-  bool clean = true;
+  int_guard.release();
+  ctrl_guard.release();
   if (!session.is_detached()) {
     session.disconnect();
-  } else {
-    clean = session.is_clean_detach();
   }
-  if (!clean && !session.disconnect_reason().empty()) {
+  if (!session.is_clean_detach() && !session.disconnect_reason().empty()) {
     std::cerr << "lpcdbg: " << sanitize_cli_text(session.disconnect_reason()) << "\n";
-    return 1;
   }
-  return 0;
+  return session.is_clean_detach() ? 0 : 1;
 #else
   if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
     return run_batch_or_pipe(session, initial_cmds, script_file, false);
@@ -1491,6 +1625,7 @@ int run_interactive(DebugSession& session, bool start_in_tui,
 
   LineSinkResetGuard sink_guard{session};
   InteractiveCtx ctx;
+  InterruptCheckResetGuard int_guard{session};
   ctx.session = &session;
   ctx.base = session.event_base();
   ctx.tui_active = start_in_tui;
@@ -1542,7 +1677,7 @@ int run_interactive(DebugSession& session, bool start_in_tui,
     bool keep = true;
     bool ok = run_initial_commands(session, initial_cmds, script_file, false, keep);
     if (!ok || !keep || !session.is_connected() || ctx.fatal_sig != 0) {
-      session.set_interrupt_check({});
+      int_guard.release();
       ev_guard.release();
       term.exit_raw();
       if (!session.is_detached()) session.disconnect();
@@ -1590,7 +1725,8 @@ int run_interactive(DebugSession& session, bool start_in_tui,
   redraw_full();
 
   while (ctx.running && session.is_connected()) {
-    bool need_block = !ctx.got_int && !ctx.got_winch && ctx.pending_cmds.empty() && !ctx.stdin_eof;
+    bool need_block = !ctx.got_int && !ctx.got_winch && !ctx.toggle_tui &&
+                      ctx.pending_cmds.empty() && !ctx.stdin_eof;
     if (need_block) {
       int rc = event_base_loop(ctx.base, EVLOOP_ONCE);
       if (rc < 0 && errno != EINTR) break;
@@ -1602,6 +1738,14 @@ int run_interactive(DebugSession& session, bool start_in_tui,
       StdinPauseGuard pause_stdin(stdin_ev, !ctx.stdin_eof);
       if (session.process_events()) {
         ctx.ed.scroll_offset = 0;
+        ctx.full_dirty = true;
+      }
+      if (ctx.toggle_tui) {
+        ctx.toggle_tui = false;
+        ctx.tui_active = !ctx.tui_active;
+        ctx.term->set_alt_screen(ctx.tui_active);
+        sync_interactive_sink(ctx);
+        if (!ctx.tui_active) write_stdout_all("\r\n");
         ctx.full_dirty = true;
       }
     }
@@ -1660,7 +1804,7 @@ int run_interactive(DebugSession& session, bool start_in_tui,
     }
   }
 
-  session.set_interrupt_check({});
+  int_guard.release();
   ev_guard.release();
   bool was_tui = ctx.tui_active;
   term.exit_raw();
@@ -1708,10 +1852,13 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
     return 0;
   }
 
+#ifndef _WIN32
   int fatal_sig = 0;
-  if (!batch_mode) {
+#endif
+  if (!batch_mode && session.is_connected()) {
 #ifdef _WIN32
-    auto wl = start_win_stdin_reader(session.event_base());
+    WinReaderGuard wl_guard{start_win_stdin_reader(session.event_base())};
+    const auto& wl = wl_guard.st;
     bool running = true;
     while (running && session.is_connected()) {
       std::deque<std::string> batch;
@@ -1742,9 +1889,10 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
       std::cout.flush();
       if (eof) break;
     }
-    stop_win_stdin_reader(wl);
+    wl_guard.release();
 #else
     PipeCtx ctx;
+    InterruptCheckResetGuard int_guard{session};
     ctx.session = &session;
     ctx.base = session.event_base();
     struct event* stdin_ev =
@@ -1769,8 +1917,9 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
     } guard{{stdin_ev, int_ev, term_ev, hup_ev}};
 
     struct stat st {};
-    bool pollable = (fstat(STDIN_FILENO, &st) == 0 && !S_ISREG(st.st_mode)) && stdin_ev &&
-                    (event_add(stdin_ev, nullptr) == 0);
+    bool can_poll_fd = (fstat(STDIN_FILENO, &st) == 0) &&
+                       (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || isatty(STDIN_FILENO));
+    bool pollable = can_poll_fd && stdin_ev && (event_add(stdin_ev, nullptr) == 0);
     if (!pollable && stdin_ev) {
       event_free(stdin_ev);
       guard.evs[0] = nullptr;
@@ -1859,7 +2008,7 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
       }
     }
     fatal_sig = ctx.fatal_sig;
-    session.set_interrupt_check({});
+    int_guard.release();
     guard.release();
 #endif
   }
@@ -1868,13 +2017,13 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
     session.disconnect();
     std::cout.flush();
   }
-  if (fatal_sig != 0) {
 #ifndef _WIN32
+  if (fatal_sig != 0) {
     std::signal(fatal_sig, SIG_DFL);
     std::raise(fatal_sig);
-#endif
     return 1;
   }
+#endif
   return (session.is_detached() && !session.is_clean_detach()) ? 1 : 0;
 }
 

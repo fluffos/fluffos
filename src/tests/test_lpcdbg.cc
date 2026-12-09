@@ -1075,34 +1075,62 @@ TEST(DebugSessionTest, BreakpointRejectionSetVarFallthroughAndEmptyFileList) {
 }
 
 TEST(SyntaxTest, FloatLiteralsAfterOperatorsAndEmptyLine) {
-  auto hl = lpcdbg::highlight_lpc_lines({"", "foo(.5);", "x = -.5;"});
-  ASSERT_EQ(hl.size(), 3u);
+  auto hl = lpcdbg::highlight_lpc_lines(
+      {"", "foo(.5);", "x = -.5;", "arr[..5]", "arr[0..5]", "arr[0..<1]", "case 1..10:"});
+  ASSERT_EQ(hl.size(), 7u);
   EXPECT_TRUE(hl[0].empty());
 
-  auto has_number = [](const std::string& line, const std::vector<lpcdbg::StyledSpan>& spans,
-                       std::string_view expected) {
+  auto has_token = [](const std::string& line, const std::vector<lpcdbg::StyledSpan>& spans,
+                      lpcdbg::TokenKind kind, std::string_view expected) {
     for (const auto& sp : spans) {
-      if (sp.kind == lpcdbg::TokenKind::Number && lpcdbg::span_text(line, sp) == expected) {
+      if (sp.kind == kind && lpcdbg::span_text(line, sp) == expected) {
         return true;
       }
     }
     return false;
   };
-  EXPECT_TRUE(has_number("foo(.5);", hl[1], ".5"));
-  EXPECT_TRUE(has_number("x = -.5;", hl[2], ".5"));
+  EXPECT_TRUE(has_token("foo(.5);", hl[1], lpcdbg::TokenKind::Number, ".5"));
+  EXPECT_TRUE(has_token("x = -.5;", hl[2], lpcdbg::TokenKind::Number, ".5"));
+
+  EXPECT_TRUE(has_token("arr[..5]", hl[3], lpcdbg::TokenKind::Operator, "[.."));
+  EXPECT_TRUE(has_token("arr[..5]", hl[3], lpcdbg::TokenKind::Number, "5"));
+  EXPECT_FALSE(has_token("arr[..5]", hl[3], lpcdbg::TokenKind::Number, ".5"));
+
+  EXPECT_TRUE(has_token("arr[0..5]", hl[4], lpcdbg::TokenKind::Number, "0"));
+  EXPECT_TRUE(has_token("arr[0..5]", hl[4], lpcdbg::TokenKind::Operator, ".."));
+  EXPECT_TRUE(has_token("arr[0..5]", hl[4], lpcdbg::TokenKind::Number, "5"));
+
+  EXPECT_TRUE(has_token("arr[0..<1]", hl[5], lpcdbg::TokenKind::Number, "0"));
+  EXPECT_TRUE(has_token("arr[0..<1]", hl[5], lpcdbg::TokenKind::Operator, "..<"));
+  EXPECT_TRUE(has_token("arr[0..<1]", hl[5], lpcdbg::TokenKind::Number, "1"));
+
+  EXPECT_TRUE(has_token("case 1..10:", hl[6], lpcdbg::TokenKind::Number, "1"));
+  EXPECT_TRUE(has_token("case 1..10:", hl[6], lpcdbg::TokenKind::Operator, ".."));
+  EXPECT_TRUE(has_token("case 1..10:", hl[6], lpcdbg::TokenKind::Number, "10"));
 }
 
 TEST(DebugSessionTest, CombiningCapBidiAndMidUtf8Cursor) {
-  // Leading combining mark dropped; per-base combining marks capped at 2.
+  // Leading combining mark dropped; per-base combining marks capped at 2 across both sanitizers.
   std::string out;
   int used = 0;
   lpcdbg::append_sanitized_clipped(out, "\xCC\x80" "A\xCC\x80\xCC\x81\xCC\x82\xCC\x83", 10, used);
   EXPECT_EQ(out, "A\xCC\x80\xCC\x81");
   EXPECT_EQ(used, 1);
 
-  // Arabic letter mark U+061C, line separator U+2028, word joiner U+2060, and tag U+E0001 blocked.
-  EXPECT_EQ(lpcdbg::sanitize_cli_text("a\xD8\x9C" "b\xE2\x80\xA8" "c\xE2\x81\xA0" "d\xF3\xA0\x80\x81" "e"),
-            "a b c d e");
+  EXPECT_EQ(lpcdbg::sanitize_cli_text("\xCC\x80" "A\xCC\x80\xCC\x81\xCC\x82\xCC\x83"),
+            "A\xCC\x80\xCC\x81");
+
+  // Arabic letter mark U+061C, ZWSP U+200B, U+2028, word joiner U+2060, BOM U+FEFF, tag U+E0001.
+  EXPECT_EQ(lpcdbg::sanitize_cli_text(
+                "a\xD8\x9C" "b\xE2\x80\x8B" "c\xE2\x80\xA8" "d\xE2\x81\xA0" "e\xEF\xBB\xBF" "f\xF3\xA0\x80\x81" "g"),
+            "a b c d e f g");
+
+  // Unicode 15 combining marks outside Latin block (Cyrillic U+0483) also zero-width and capped.
+  std::string cyr_out;
+  int cyr_used = 0;
+  lpcdbg::append_sanitized_clipped(cyr_out, "B\xD2\x83\xD2\x83\xD2\x83\xD2\x83", 10, cyr_used);
+  EXPECT_EQ(cyr_out, "B\xD2\x83\xD2\x83");
+  EXPECT_EQ(cyr_used, 1);
 
   lpcdbg::SessionOptions opts;
   lpcdbg::DebugSession session(opts);
@@ -1110,6 +1138,125 @@ TEST(DebugSessionTest, CombiningCapBidiAndMidUtf8Cursor) {
   std::string frame = lpcdbg::render_tui_frame(session, "b 中文", 4, 80, 24, 0);
   EXPECT_FALSE(frame.empty());
   EXPECT_NE(frame.find("b 中文"), std::string::npos);
+}
+
+TEST(DebugSessionTest, MidRequestDisconnectIsUncleanDetach) {
+  MockDapServer server([&](const nlohmann::json& req, SockFd fd) {
+    std::string cmd = req.value("command", "");
+    if (cmd == "initialize" || cmd == "attach" || cmd == "configurationDone") {
+      MockDapServer::send_resp(fd, req, true, {});
+      if (cmd == "attach") MockDapServer::send_event(fd, "initialized", {});
+    } else if (cmd == "threads") {
+      MockDapServer::send_resp(fd, req, true, {{"threads", {{{"id", 1}, {"name", "LPC"}}}}});
+    } else if (cmd == "fluffos/objects") {
+      // Simulate server dropping TCP connection mid-request without replying.
+      shutdown_sock(fd);
+    } else {
+      MockDapServer::send_resp(fd, req, true, {});
+    }
+  });
+
+  lpcdbg::SessionOptions opts;
+  opts.host = "127.0.0.1";
+  opts.port = server.port();
+  lpcdbg::DebugSession session(opts);
+  std::string err;
+  ASSERT_TRUE(session.connect_and_attach(err)) << err;
+
+  EXPECT_TRUE(session.execute_command("objects"));
+  EXPECT_FALSE(session.last_command_ok());
+  EXPECT_FALSE(session.is_connected());
+  EXPECT_TRUE(session.is_detached());
+  EXPECT_FALSE(session.is_clean_detach());
+
+  session.disconnect();
+  EXPECT_FALSE(session.is_clean_detach());
+  for (const auto& ol : session.output_lines()) {
+    EXPECT_EQ(ol.text.find("Detached cleanly"), std::string::npos);
+  }
+}
+
+TEST(DebugSessionTest, StoppedBurstCoalescedAndHitIdBoundsSafe) {
+  std::atomic<int> stack_calls{0};
+  std::atomic<bool> emit_zero_id{false};
+
+  MockDapServer server([&](const nlohmann::json& req, SockFd fd) {
+    std::string cmd = req.value("command", "");
+    const auto args = req.value("arguments", nlohmann::json::object());
+    if (cmd == "initialize" || cmd == "attach" || cmd == "configurationDone") {
+      MockDapServer::send_resp(fd, req, true, {});
+      if (cmd == "attach") MockDapServer::send_event(fd, "initialized", {});
+    } else if (cmd == "threads") {
+      MockDapServer::send_resp(fd, req, true, {{"threads", {{{"id", 1}, {"name", "LPC"}}}}});
+    } else if (cmd == "setBreakpoints") {
+      nlohmann::json res_bps = nlohmann::json::array();
+      for (const auto& b : args["breakpoints"]) {
+        // Omit "id" so local LineBp::dap_id stays 0.
+        res_bps.push_back({{"line", b.value("line", 1)}, {"verified", false}});
+      }
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+    } else if (cmd == "stackTrace") {
+      ++stack_calls;
+      MockDapServer::send_resp(
+          fd, req, true,
+          {{"stackFrames",
+            {{{"id", 0}, {"name", "fn"}, {"line", 2}, {"source", {{"path", "/demo/foo.lpc"}}}}}}});
+    } else if (cmd == "pause") {
+      MockDapServer::send_resp(fd, req, true, {});
+      MockDapServer::send_event(fd, "stopped", {{"reason", "pause"}, {"threadId", 1}});
+    } else if (cmd == "evaluate") {
+      if (!emit_zero_id.load()) {
+        for (int i = 0; i < 14; ++i) {
+          MockDapServer::send_event(fd, "stopped", {{"reason", "step"}, {"threadId", 1}});
+        }
+        // Final event in burst carries an unsigned uint64 > INT64_MAX (would sign-wrap to -2 if buggy).
+        MockDapServer::send_event(
+            fd, "stopped",
+            {{"reason", "breakpoint"}, {"threadId", 1}, {"hitBreakpointIds", {18446744073709551614ULL}}});
+      } else {
+        // Explicit id 0 must NOT spuriously match unassigned dap_id == 0 breakpoints.
+        MockDapServer::send_event(
+            fd, "stopped",
+            {{"reason", "breakpoint"}, {"threadId", 1}, {"hitBreakpointIds", {0}}});
+      }
+      MockDapServer::send_resp(fd, req, true, {{"result", "1"}, {"type", "int"}});
+    } else {
+      MockDapServer::send_resp(fd, req, true, {});
+    }
+  });
+
+  lpcdbg::SessionOptions opts;
+  opts.host = "127.0.0.1";
+  opts.port = server.port();
+  lpcdbg::DebugSession session(opts);
+  std::string err;
+  ASSERT_TRUE(session.connect_and_attach(err)) << err;
+
+  EXPECT_TRUE(session.execute_command("b /demo/foo:2"));
+  EXPECT_TRUE(session.execute_command("pause"));
+  int stacks_after_pause = stack_calls.load();
+  EXPECT_EQ(stacks_after_pause, 1);
+  size_t log_after_pause = session.output_lines().size();
+
+  // Trigger 15-event stopped burst ending in overflowing uint64 hitBreakpointId.
+  EXPECT_TRUE(session.execute_command("p 1"));
+  EXPECT_TRUE(session.process_events());
+  EXPECT_EQ(stack_calls.load(), stacks_after_pause + 1);
+
+  // Trigger stopped event with hitBreakpointIds: [0] while bp 1 has dap_id == 0.
+  emit_zero_id.store(true);
+  EXPECT_TRUE(session.execute_command("p 2"));
+  EXPECT_TRUE(session.process_events());
+  EXPECT_EQ(stack_calls.load(), stacks_after_pause + 2);
+
+  for (size_t i = log_after_pause; i < session.output_lines().size(); ++i) {
+    const auto& ol = session.output_lines()[i];
+    EXPECT_EQ(ol.text.find("Breakpoint 1,"), std::string::npos);
+    EXPECT_EQ(ol.text.find("Breakpoint -2,"), std::string::npos);
+    EXPECT_EQ(ol.text.find("Breakpoint 0,"), std::string::npos);
+  }
+
+  EXPECT_FALSE(session.execute_command("q"));
 }
 
 #ifndef _WIN32
