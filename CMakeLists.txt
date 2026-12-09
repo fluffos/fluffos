@@ -131,6 +131,35 @@ set_tests_properties(testsuite PROPERTIES
         LABELS "testsuite"
         RESOURCE_LOCK "fluffos_external_ports")
 
+# The same suite with the source debugger enabled (no client attached): the
+# only path that exercises the compiler's local-name capture, and the Debug
+# build's check_memory() sweep of the debugger's tables, across every test
+# file. The config is config.test plus one line, regenerated only when the
+# result would change so reconfigures don't rewrite the file unnecessarily.
+file(READ "${CMAKE_SOURCE_DIR}/testsuite/etc/config.test" _fluffos_dbg_config)
+string(APPEND _fluffos_dbg_config
+       "\n# testsuite-debugger (CMakeLists.txt): the suite with the debugger enabled.\n"
+       "debugger port : 47118\n")
+set(_fluffos_dbg_config_path "${CMAKE_BINARY_DIR}/config.debugger.test")
+set(_fluffos_dbg_config_old "")
+if (EXISTS "${_fluffos_dbg_config_path}")
+  file(READ "${_fluffos_dbg_config_path}" _fluffos_dbg_config_old)
+endif ()
+if (NOT _fluffos_dbg_config STREQUAL _fluffos_dbg_config_old)
+  file(WRITE "${_fluffos_dbg_config_path}" "${_fluffos_dbg_config}")
+endif ()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${CMAKE_SOURCE_DIR}/testsuite/etc/config.test")
+add_test(NAME testsuite-debugger
+        COMMAND $<TARGET_FILE:driver> "${_fluffos_dbg_config_path}" -ftest
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(testsuite-debugger PROPERTIES
+        PASS_REGULAR_EXPRESSION "Checks succeeded\\."
+        FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\];DRIVER_TOOL_PREDEFINED"
+        TIMEOUT 600
+        LABELS "testsuite"
+        RESOURCE_LOCK "fluffos_external_ports")
+
 # do_move()'s cross-filesystem rename() fallback (copy_file() + unlink(),
 # src/packages/core/file.cc) only runs on EXDEV, which a single-filesystem
 # CI checkout never produces -- so nothing above exercises it. Force it via

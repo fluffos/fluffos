@@ -13,6 +13,7 @@
 #include "vm/internal/hooks.h"
 #include "vm/internal/simulate.h"  // throw_error (cancellation raise)
 #include "include/promise.h"  // LPC-visible rejection reasons
+#include "debugger/debug_hook.h"  // async-aware stepping
 
 /*
  * Native LPC promises (issue #1319 phase 1). See promise.h for the ownership
@@ -1059,6 +1060,9 @@ void free_coroutine(lpc_coroutine_t* coro, svalue_t* reject_with, bool run_lpc,
    * as a key even once the object is gone (ids are unique, so an unrelated
    * object later reusing the address cannot have our id in its list). */
   object_t* const owner = coro->ob;
+  if (g_lpc_debug_flags) {
+    lpc_debugger_on_coroutine_freed(coro->id);  // a step waiting on it ends
+  }
   /* gather all pending defers, innermost region first, frame's last */
   struct defer_list* all = nullptr;
   struct defer_list** tail = &all;
@@ -1295,11 +1299,11 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
     memcpy(fp, coro->frame, coro->frame_size * sizeof(svalue_t));
     /* re-derive the frame-relative lvalues against the NEW fp (see the
      * matching conversion in coroutine_await_pending) */
-    for (int slot : coro->frame_lvalues) {
-      svalue_t* target = fp + fp[slot].u.number;
-      fp[slot].type = T_LVALUE;
-      fp[slot].subtype = 0;
-      fp[slot].u.lvalue = target;
+    for (const auto& lv : coro->frame_lvalues) {
+      svalue_t* target = fp + fp[lv.slot].u.number;
+      fp[lv.slot].type = T_LVALUE;
+      fp[lv.slot].subtype = lv.subtype;
+      fp[lv.slot].u.lvalue = target;
     }
     coro->frame_lvalues.clear();
 #ifdef DEBUG
@@ -1394,6 +1398,9 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
    * caller's evaluation. A resumption has no caller -- but the drain turn
    * that delivered it does read the flag, as a resumed frame that burned its
    * whole budget ends the turn. drain_promise_microtasks() clears it. */
+  if (g_lpc_debug_flags) {
+    lpc_debugger_on_coroutine_resumed(coro->id);  // a step over its await stops here
+  }
   (void)run_coroutine_body(entry, coro->result_promise, async_frame, resumed_temp_base);
   free_coroutine(coro, nullptr, false);
 }
@@ -2341,7 +2348,7 @@ void coroutine_await_pending(promise_t* awaited) {
       if (coro->frame[i].type != T_LVALUE) {
         continue;
       }
-      coro->frame_lvalues.push_back(i);
+      coro->frame_lvalues.push_back({i, coro->frame[i].subtype});
       coro->frame[i].type = T_NUMBER;
       coro->frame[i].subtype = 0;
       coro->frame[i].u.number = coro->frame[i].u.lvalue - fp;
@@ -2360,6 +2367,13 @@ void coroutine_await_pending(promise_t* awaited) {
   g_live_coroutines[coro->id] = coro;
   coro->registered = true;
   g_coroutines_by_owner[coro->ob].push_back(coro->id);
+
+  /* A debugger step inside this body follows it across the await. Told
+   * before promise_add_coroutine(), which can abandon (free) the coroutine
+   * at once, and while the async frame is still on the control stack. */
+  if (g_lpc_debug_flags & LPC_DEBUG_STEPPING) {
+    lpc_debugger_on_coroutine_parked(coro->id, async_frame - control_stack);
+  }
 
   /* hand the coroutine to the awaited promise, then drop the stack's ref
    * on it -- if that was the last ref the promise can never settle and the
@@ -2536,6 +2550,22 @@ mapping_t* build_async_scheduler_info() {
 
   done = true;
   return m;
+}
+
+void visit_parked_coroutines(void (*visit)(lpc_coroutine_t* coro, void* ctx), void* ctx) {
+  for (auto& entry : g_live_coroutines) {
+    if (!coroutine_is_running(entry.second) && !entry.second->abandoned) {
+      visit(entry.second, ctx);
+    }
+  }
+}
+
+lpc_coroutine_t* find_parked_coroutine(uint64_t id) {
+  auto it = g_live_coroutines.find(id);
+  if (it == g_live_coroutines.end() || coroutine_is_running(it->second) || it->second->abandoned) {
+    return nullptr;
+  }
+  return it->second;
 }
 
 array_t* build_async_info() {

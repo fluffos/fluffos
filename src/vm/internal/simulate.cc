@@ -30,6 +30,7 @@
 #include "vm/internal/hooks.h"
 #include "vm/internal/master.h"
 #include "vm/internal/otable.h"
+#include "debugger/debug_hook.h"
 #include "vm/internal/simul_efun.h"
 #include "compiler/internal/compiler.h"  // for compiler_next_load_reason
 #include "compiler/internal/lexer.h"     // for total_lines, FIXME
@@ -122,6 +123,7 @@ void shutdownMudOS(int exit_code) {
   // any later settle frees its reaction instead of queueing it.
   promise_cleanup();
   shutdown_external_ports();
+  lpc_debugger_shutdown();
 
 #if defined(PACKAGE_SOCKETS) || defined(PACKAGE_EXTERNAL)
   lpc_socks_closeall();
@@ -679,6 +681,7 @@ object_t* load_object(const char* lname, int callcreate) {
   }
   obj_list = ob;
   ObjectTable::instance().insert(ob->obname, ob); /* add name to fast object lookup table */
+  lpc_debugger_on_program_loaded(ob->prog);
   save_command_giver(command_giver);
   push_object(ob);
   mret = apply_master_ob(APPLY_VALID_OBJECT, 1);
@@ -801,6 +804,7 @@ object_t* load_object_from_source(const std::string& source, const char* virtual
   }
   obj_list = ob;
   ObjectTable::instance().insert(ob->obname, ob);
+  lpc_debugger_on_program_loaded(ob->prog);
 
   save_command_giver(command_giver);
   push_object(ob);
@@ -1009,6 +1013,10 @@ int recompile_object(object_t* target) {
     old_index[i] = find_global_variable(old_prog, names[i], &vtype, 0);
   }
 
+  // Bind source breakpoints into the new program BEFORE any object runs it,
+  // so a breakpoint in a global initializer can stop the __INIT below.
+  lpc_debugger_on_program_loaded(new_prog);
+
   // Snapshot the update set first: __INIT below runs arbitrary LPC that
   // may load/destruct objects and reshuffle obj_list.
   std::vector<object_t*> targets;
@@ -1121,6 +1129,12 @@ int recompile_object(object_t* target) {
     object_t* tmp = ob;
     free_object(&tmp, "recompile_object");
   }
+
+  // And again now that the targets have dropped the old program: its
+  // addresses died with it (deallocate_program()), and a line resolved while
+  // both programs were alive may have come from the old code. The client is
+  // told about any breakpoint whose binding changed.
+  lpc_debugger_on_program_loaded(new_prog);
 
   // Drop the compile's own reference; the updated objects hold theirs.
   free_prog(&new_prog);
@@ -2538,11 +2552,21 @@ void _error_handler(char* err) {
     fatal("error() without a context: %s", err + 1);
   }
 
-  if ((frame_kind((current_error_context->save_csp + 1)->framekind) == FRAME_CATCH) ||
-      current_error_context == g_coroutine_econ) {
-    /* user catches this error -- or it unwinds to a running async function
-     * body's boundary, where it becomes a promise rejection (or resumes an
-     * acatch() region); either way the value travels via catch_value. */
+  // The error is "caught" when it unwinds to a catch() frame -- or to a running
+  // async function body's boundary, where it becomes a promise rejection (or
+  // resumes an acatch() region); either way the value travels via catch_value.
+  const bool caught_by_lpc =
+      (frame_kind((current_error_context->save_csp + 1)->framekind) == FRAME_CATCH) ||
+      current_error_context == g_coroutine_econ;
+
+  // Source-level debugger: optionally stop here, where the control stack is
+  // still fully intact (same reason mudlib_error_handler can collect a trace).
+  if (g_lpc_debug_flags && !num_error) {
+    lpc_debugger_on_error(err, caught_by_lpc);
+  }
+
+  if (caught_by_lpc) {
+    /* user catches this error -- see caught_by_lpc above */
     /* This is added so that catches generate messages in the log file. */
     if (!CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__)) {
       debug_message_with_location(err);
@@ -2560,7 +2584,6 @@ void _error_handler(char* err) {
       } else {
         if (max_eval_error) {
           set_eval(max_eval_cost);
-          outoftime = 0;
         }
 
         if (!too_deep_error) {
@@ -2606,7 +2629,9 @@ void _error_handler(char* err) {
   if (!num_mudlib_error) {
     num_mudlib_error++;
     num_error--;
-    outoftime = 0;
+    if (outoftime) {
+      set_eval(max_eval_cost);
+    }
     mudlib_error_handler(err, 0);
     if (max_eval_error) {
       outoftime = 1;

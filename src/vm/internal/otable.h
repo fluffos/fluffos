@@ -23,6 +23,8 @@ class ObjectTable /* final */
   bool insert(Key const& key, Value value);
   Value find(Key const& key);
   Vector children(Key const& key);
+  size_t children_count(Key const& key) const;
+  size_t size() const { return objects_.size(); }
   bool remove(Key const& key);
 #ifndef TESTING
   int showStatus(outbuffer_t* out, int verbose);

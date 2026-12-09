@@ -1,0 +1,82 @@
+// Fixture for tools/dap-smoke.js: code the DAP smoke test drives through the
+// telnet `eval` command so it can exercise stepping, exception stops and
+// pausing a runaway loop against a real driver. The smoke test finds lines by
+// the marker comments, so lines may move freely.
+
+int stop;  // spin() runs until a debugger sets this (dap-smoke: setVariable)
+private int secret = 7;  // private global tested via hover inspection
+int *dbg_arr = ({ 10, 20, 30 });
+mapping dbg_map = ([ "k": 77 ]);
+
+int add(int a, int b) {
+  int sum = a + b;  // DAP_STEP_INTO_TARGET
+  return sum;
+}
+
+int caller() {
+  int x = add(2, 3);  // DAP_CALLER_LINE
+  return x * 10;
+}
+
+void boom() {
+  error("dap-smoke boom\n");  // DAP_BOOM_LINE
+}
+
+int caught_boom() {
+  catch(error("dap-smoke caught\n"));
+  return 1;
+}
+
+int check_attached_and_break() {
+  int att = debugger_attached();
+  debug_break();  // DAP_DEBUG_BREAK_LINE
+  return att;     // DAP_DEBUG_BREAK_RETURN
+}
+
+int spin() {
+  int i;
+  stop = 0;
+  write("DAP_SPIN_STARTED\n");
+  while (!stop) {  // DAP_SPIN_LINE
+    i++;
+  }
+  return i;
+}
+
+// Stepping over an await must stop where THIS body resumes, not in the
+// caller that received the promise in the meantime (DESIGN.md section 18.2).
+async int waiter() {
+  int a = 1;
+  await async_yield();  // DAP_AWAIT_LINE
+  a += 1;  // DAP_AFTER_AWAIT_LINE
+  return a;
+}
+
+// Stays parked until open_gate(): a coroutine thread to inspect
+// (DESIGN.md section 18.4).
+promise gate;
+
+void make_gate() { gate = promise_create(); }
+
+void open_gate() { promise_resolve(gate, 1); }
+
+int parked_result;
+
+async void parked_waiter(int seed) {
+  int doubled = seed * 2;
+  await gate;  // DAP_PARKED_LINE
+  parked_result = doubled;
+}
+
+int query_parked_result() { return parked_result; }
+
+string check_mem_clean() {
+#if efun_defined(check_memory)
+  return implode(
+    filter(explode(check_memory(0), "\n"),
+      (: strsrch($1, "Bad ref count") != -1 || strsrch($1, "WARNING:") != -1 :)),
+    " | ");
+#else
+  return "";
+#endif
+}

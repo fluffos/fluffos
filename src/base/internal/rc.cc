@@ -219,6 +219,8 @@ const FlagEntry INT_FLAGS[] = {
      "Rows per count/time table; overflow is counted in dropped."},
     {"hook max deferred", __RC_HOOK_MAX_DEFERRED__, 1024, 0, INT_MAX, "Hooks",
      "Reserved for HOOK_DEFERRED (not yet implemented). Queued events per attachment."},
+    {"debugger port", __RC_DEBUGGER_PORT__, 0, 0, 65535, "Debugger",
+     "Plain-TCP DAP debug server listen port (standard Content-Length framing); 0 (the default) disables the debugger entirely, including compiler local/argument name capture (see src/debugger/DESIGN.md)."},
 };
 
 /*
@@ -286,6 +288,10 @@ const StrFlagEntry STR_FLAGS[] = {
      "Security",
      "Colon-separated allow-list of environment variable names that set_os_env() may modify "
      "(package_contrib); these are implicitly readable. Empty (the default) denies all writes."},
+    {"debugger address", __RC_DEBUGGER_ADDRESS__, kOptional, "config file: dba", "Debugger",
+     "Bind address for 'debugger port'; defaults to 127.0.0.1 (loopback only). A non-loopback address additionally requires 'debugger password'."},
+    {"debugger password", __RC_DEBUGGER_PASSWORD__, kOptional, "config file: dbp", "Debugger",
+     "Shared secret a debugger client must present in its attach request; required when 'debugger address' is not loopback (cannot contain '#', which starts a config comment)."},
 };
 
 bool scan_config_line(const char* fmt, void* dest, int required) {
@@ -385,8 +391,8 @@ void read_config(const char* filename) {
       continue;
     }
     if (v.size() >= K_MAX_CONFIG_LINE_LENGTH) {
-      debug_message("*Error in config file: line longer than %d characters:\n\t%s\n",
-                    K_MAX_CONFIG_LINE_LENGTH - 1, v.c_str());
+      debug_message("*Error in config file: line exceeds %d characters (%zu bytes).\n",
+                    K_MAX_CONFIG_LINE_LENGTH - 1, v.size());
       exit(-1);
     }
     config_lines.push_back(v + "\n");
@@ -600,6 +606,7 @@ std::string template_str_value(const std::string& key) {
   if (key == "debug log file") return "debug.log";
   if (key == "simulated efun file") return "/single/simul_efun";
   if (key == "mud ip") return "127.0.0.1";
+  if (key == "debugger address") return "127.0.0.1";
   return "";
 }
 }  // namespace
@@ -610,6 +617,7 @@ void print_config_template() {
       "Error Handling",     "Timing & Lifecycle",  "Limits",           "Hash Tables",
       "Reset Behavior",     "Language Behavior",   "Type Checking",    "Player I/O",
       "Diagnostics",        "Performance",         "Protocol Support",
+      "Debugger",
   };
 
   printf(

@@ -10,6 +10,7 @@
 #include "vm/internal/simulate.h"
 #include "vm/internal/base/vm_stack.h"
 #include "compiler/internal/lexer.h"  // for ident_hash_elem_t etc, fix me!
+#include "debugger/debug_hook.h"
 
 /*
  * This file rewritten by Beek because it was inefficient and slow.  We
@@ -188,6 +189,7 @@ void set_simul_efun(object_t* ob) {
     simul_efun_ob = ob;
     add_ref(simul_efun_ob, "set_simul_efun");
   }
+  lpc_debugger_on_program_loaded(ob->prog);
 }
 
 /*

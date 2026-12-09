@@ -1,6 +1,7 @@
 #include "base/std.h"
 
 #include "vm/internal/base/machine.h"
+#include "debugger/debug_hook.h"
 
 void reference_prog(program_t* progp, const char* from) {
   progp->ref++;
@@ -11,6 +12,10 @@ void deallocate_program(program_t* progp) {
   int i;
 
   debug(d_flag, "free_prog: /%s\n", progp->filename);
+
+  // The bytecode is about to be freed: drop any debugger breakpoint
+  // addresses that point into it, and the debugger's local-name table.
+  lpc_debugger_on_program_freed(progp);
 
   total_prog_block_size -= progp->total_size;
   total_num_prog_blocks -= 1;
@@ -23,7 +28,9 @@ void deallocate_program(program_t* progp) {
   }
   /* Free all strings */
   for (i = 0; i < progp->num_strings; i++) {
-    free_string(progp->strings[i]);
+    if (progp->strings[i]) {
+      free_string(progp->strings[i]);
+    }
   }
   /* Free all variable names */
   for (i = 0; i < progp->num_variables_defined; i++) {

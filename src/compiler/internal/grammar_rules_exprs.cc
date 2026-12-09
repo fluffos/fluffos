@@ -200,7 +200,7 @@ LPC_INT rule_efun_override(const ScratchString* identifier) {
   res = (ihe = lookup_ident(identifier->c_str())) ? ihe->dn.efun_num : -1;
   if (res == -1) {
     yyerror("Unknown efun: %s", identifier->c_str());
-  } else {
+  } else if (compiler_vm_context) {
     push_malloced_string(the_file_name(current_file));
     share_and_push_string(identifier->c_str());
     push_malloced_string(add_slash(main_file_name()));
@@ -214,16 +214,17 @@ LPC_INT rule_efun_override(const ScratchString* identifier) {
 }
 
 LPC_INT rule_efun_override_new() {
-  push_malloced_string(the_file_name(current_file));
-  push_constant_string("new");
-  push_malloced_string(add_slash(main_file_name()));
-  svalue_t* res = safe_apply_master_ob(APPLY_VALID_OVERRIDE, 3);
-  if (!master_approved(res, "valid_override")) {
-    yyerror("Invalid simulated efunction override");
-    return -1;
-  } else {
-    return new_efun;
+  if (compiler_vm_context) {
+    push_malloced_string(the_file_name(current_file));
+    push_constant_string("new");
+    push_malloced_string(add_slash(main_file_name()));
+    svalue_t* res = safe_apply_master_ob(APPLY_VALID_OVERRIDE, 3);
+    if (!master_approved(res, "valid_override")) {
+      yyerror("Invalid simulated efunction override");
+      return -1;
+    }
   }
+  return new_efun;
 }
 
 ScratchString* rule_function_name_colon_colon(ScratchString* identifier) {
@@ -246,7 +247,9 @@ ScratchString* rule_function_name_obj(ScratchString* obj, ScratchString* identif
   return obj;
 }
 
-LPC_INT rule_functional_open(LPC_INT val) { return (val << 8) | FP_EFUN; }
+LPC_INT rule_functional_open(LPC_INT val) {
+  return val < 0 ? FP_FUNCTIONAL : ((val << 8) | FP_EFUN);
+}
 
 parse_node_t* rule_lvalue(parse_node_t* expr) {
 #define LV_ILLEGAL 1

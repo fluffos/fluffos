@@ -23,6 +23,7 @@
 #include "vm/internal/simul_efun.h"
 #include "compiler/internal/icode.h"  // for PUSH_WHAT
 #include "compiler/internal/lexer.h"  // for insstr, FIXME
+#include "debugger/debug_hook.h"
 #include "packages/core/sprintf.h"    // FIXME
 #include "packages/core/regexp.h"     // FIXME
 #include "packages/ops/ops.h"         // FIXME
@@ -105,6 +106,10 @@ void assign_lvalue_range(svalue_t* lval, svalue_t* from);
  * Must not bit-copy the heap box -- that double-frees it. */
 static void copy_range_lvalue_as_rvalue(svalue_t* dest, svalue_t* range_slot) {
   range_lvalue_t* box = range_slot->u.range_lv;
+  if (!box || !box->owner) {
+    error("Reference is invalid.\n");
+  }
+  check_range_lvalue_target(box);
   svalue_t* owner = box->owner;
   int ind1 = static_cast<int>(box->ind1);
   int ind2 = static_cast<int>(box->ind2);
@@ -155,8 +160,17 @@ static inline void replace_lvalue_with_value_on_stack(svalue_t* slot, const char
     tmp.u.number = *target->u.lvalue_byte;
   } else if (target->type == T_LVALUE_CODEPOINT && target->u.cp_lv) {
     codepoint_lvalue_t* cp = target->u.cp_lv;
-    tmp.u.number =
+    if (!cp->owner || cp->owner->type != T_STRING) {
+      error("Reference is invalid.\n");
+    }
+    UChar32 c =
         u8_egc_index_as_single_codepoint(cp->owner->u.string, SVALUE_STRLEN(cp->owner), cp->index);
+    if (c == -2 || c == 0) {
+      error("Index out of bounds in string index lvalue.\n");
+    } else if (c < 0) {
+      error("Indexed character is multi-codepoint.\n");
+    }
+    tmp.u.number = c;
   } else if (target->type == T_LVALUE_RANGE && target->u.range_lv) {
     copy_range_lvalue_as_rvalue(&tmp, target);
   } else if (is_indexed_lvalue(target)) {
@@ -867,6 +881,7 @@ void push_indexed_lvalue(int reverse) {
       }
       free_svalue(sp, "push_indexed_lvalue: 1");
       sp->type = T_LVALUE;
+      sp->subtype = 0;
       sp->u.lvalue = lv;
 #ifdef REF_RESERVED_WORD
       lv_owner_type = T_MAPPING;
@@ -929,6 +944,7 @@ void push_indexed_lvalue(int reverse) {
           error("Array index out of bounds\n");
         }
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = lv->u.arr->item + ind;
 #ifdef REF_RESERVED_WORD
         lv_owner_type = T_ARRAY;
@@ -959,6 +975,7 @@ void push_indexed_lvalue(int reverse) {
 #endif
       free_svalue(--sp, "push_indexed_lvalue: 2");
       sp->type = T_LVALUE;
+      sp->subtype = 0;
       sp->u.lvalue = lv;
       return;
     }
@@ -1005,6 +1022,7 @@ void push_indexed_lvalue(int reverse) {
         lv_owner = reinterpret_cast<refed_t*>(sp->u.arr);
 #endif
         (--sp)->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = (sp + 1)->u.arr->item + ind;
         break;
       }
@@ -1841,12 +1859,16 @@ void setup_varargs_variables(int actual, int local, int num_arg) {
 // TODO: return nullptr if not found
 std::pair<program_t*, int> get_function_at_index(program_t* prog, int findex, int* fio,
                                                  int* vio) {
-  if (findex < 0 || findex > prog->last_inherited + prog->num_functions_defined) {
+  int const total_funcs = prog->last_inherited + prog->num_functions_defined;
+  if (findex < 0 || findex >= total_funcs) {
     return std::make_pair(nullptr, 0);
   }
   /* Walk up the inheritance tree to the real definition */
   if (prog->function_flags[findex] & FUNC_ALIAS) {
     findex = prog->function_flags[findex] & ~FUNC_ALIAS;
+    if (findex < 0 || findex >= total_funcs) {
+      return std::make_pair(nullptr, 0);
+    }
   }
 
   while (prog->function_flags[findex] & FUNC_INHERITED) {
@@ -1927,8 +1949,8 @@ int fill_default_args(program_t* progp, function_t* funcp, int funflags, int num
       error("Driver Bug: Illegal default argument function name %s in %s\n",
             default_funcp->funcname, progp->filename);
     }
-    fp = sp + 1; /* the helper takes zero args */
     push_control_stack(FRAME_FUNCTION);
+    fp = sp + 1; /* the helper takes zero args */
     caller_type = ORIGIN_LOCAL;
     csp->pc = pc;
     csp->num_local_variables = 0;
@@ -2845,6 +2867,7 @@ static void index_slot_op(int op, svalue_t* container) {
   } else {
     STACK_INC;
     sp->type = T_LVALUE;
+    sp->subtype = 0;
     sp->u.lvalue = container;
     push_indexed_lvalue(0);
     lvalue_op(op);
@@ -2853,7 +2876,8 @@ static void index_slot_op(int op, svalue_t* container) {
   slot_op(op, dest);
 }
 
-void eval_instruction(char* p) {
+template <bool kDebugger>
+static void eval_instruction_impl(char* p) {
   DEBUG_CHECK(current_error_context == nullptr, "No error context");
 
   ScopedTracer _tracer(__PRETTY_FUNCTION__);
@@ -2905,6 +2929,21 @@ void eval_instruction(char* p) {
       /* this could be much more efficient ... */
       get_line_number_info((const char**)&f, &l);
       show_lpc_line(f, l);
+    }
+    // Source-level debugger (src/debugger/): breakpoints, stepping, pause.
+    // Compiled only into the debugger-capable instantiation (see
+    // eval_instruction() below), so the ordinary loop carries no trace of it.
+    if constexpr (kDebugger) {
+      uint32_t const dflags = g_lpc_debug_flags;
+      if (dflags) {
+        if (dflags == LPC_DEBUG_ATTACHED) {
+          if (--g_lpc_debug_poll_countdown <= 0) {
+            lpc_debugger_instruction_hook();
+          }
+        } else {
+          lpc_debugger_instruction_hook();
+        }
+      }
     }
     instruction = EXTRACT_UCHAR(pc++);
     if (trace_code) {
@@ -3006,6 +3045,7 @@ void eval_instruction(char* p) {
       case F_LOCAL_LVALUE:
         STACK_INC;
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = fp + EXTRACT_UCHAR(pc++);
 #ifdef REF_RESERVED_WORD
         lv_owner_type = 0; /* a frame slot has no container to keep alive */
@@ -3148,6 +3188,7 @@ void eval_instruction(char* p) {
           if (s->u.ref->lvalue) {
             STACK_INC;
             sp->type = T_LVALUE;
+            sp->subtype = 0;
             sp->u.lvalue = s->u.ref->lvalue;
             /* the outer ref keeps its own container alive for longer than
              * any ref made through it */
@@ -3647,6 +3688,7 @@ void eval_instruction(char* p) {
 
           STACK_INC;
           sp->type = T_LVALUE;
+          sp->subtype = LVALUE_FOREACH;
           if (flags & FOREACH_LEFT_GLOBAL) {
             unsigned short idx = 0;
             LOAD2(idx, pc);
@@ -3690,6 +3732,7 @@ void eval_instruction(char* p) {
 
           STACK_INC;
           sp->type = T_LVALUE;
+          sp->subtype = LVALUE_FOREACH;
           sp->u.lvalue = find_value(idx + variable_index_offset);
         } else if (flags & FOREACH_REF) {
           ref_t* ref = make_ref();
@@ -3734,6 +3777,7 @@ void eval_instruction(char* p) {
         } else {
           STACK_INC;
           sp->type = T_LVALUE;
+          sp->subtype = LVALUE_FOREACH;
           sp->u.lvalue = fp + EXTRACT_UCHAR(pc++);
         }
         break;
@@ -4503,6 +4547,7 @@ void eval_instruction(char* p) {
           error("Class has no corresponding member.\n");
         }
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = arr->item + i;
 #ifdef REF_RESERVED_WORD
         lv_owner_type = T_CLASS;
@@ -4579,6 +4624,7 @@ void eval_instruction(char* p) {
           mapping_too_large();
         }
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = slot;
 #ifdef REF_RESERVED_WORD
         lv_owner_type = T_MAPPING;
@@ -4929,6 +4975,7 @@ void eval_instruction(char* p) {
         LOAD2(idx, pc);
         STACK_INC;
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = find_value(idx + variable_index_offset);
 #ifdef REF_RESERVED_WORD
         lv_owner_type = 0; /* nor does an object variable */
@@ -5374,6 +5421,39 @@ void eval_instruction(char* p) {
     }
 #endif
   } /* while (1) */
+}
+
+/*
+ * The interpreter loop exists twice: eval_instruction_impl<false> is the
+ * ordinary one, and eval_instruction_impl<true> also calls the source
+ * debugger's per-instruction hook. Each entry picks one; the choice is not
+ * re-made per instruction. Without a debugger client attached the running loop
+ * is therefore exactly the ordinary interpreter -- even a never-taken hook test
+ * inside it measurably slowed dispatch (src/debugger/DESIGN.md section 18.2).
+ *
+ * A client can only attach while no LPC is running (its transport is serviced
+ * from the idle main loop until then), so every evaluation after an attach
+ * starts in the debugger-capable loop. One that is running when the client
+ * detaches just finishes there with the hook idle (g_lpc_debug_flags == 0).
+ */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void eval_instruction_debug(char* p) {
+  DEFER { lpc_debugger_on_eval_exit(); };
+  eval_instruction_impl<true>(p);
+}
+
+void eval_instruction(char* p) {
+#if defined(__GNUC__) || defined(__clang__)
+  if (__builtin_expect(!!(g_lpc_debug_flags), 0)) {
+#else
+  if (g_lpc_debug_flags) {
+#endif
+    eval_instruction_debug(p);
+  } else {
+    eval_instruction_impl<false>(p);
+  }
 }
 
 static void do_catch(char* pc, unsigned int new_pc_offset) {
@@ -6424,6 +6504,9 @@ void restore_context(error_context_t* econ) {
 
   while (csp > econ->save_csp) {
     pop_control_stack();
+  }
+  if (g_lpc_debug_flags & LPC_DEBUG_STEPPING) {
+    lpc_debugger_on_eval_exit();
   }
 
   while (cgsp != econ->save_cgsp) {

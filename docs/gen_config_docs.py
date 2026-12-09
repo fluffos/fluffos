@@ -51,6 +51,7 @@ CATEGORY_ORDER = [
     "Protocol Support",
     "Security",
     "Hooks",
+    "Debugger",
 ]
 
 # Built-in integer constants the table defaults may reference.

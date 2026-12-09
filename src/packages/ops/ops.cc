@@ -1158,6 +1158,11 @@ void f_switch() {
     i = pc[0] & 0xf;
   }
   end_tab = pc + end_off;
+  if (offset == end_off) {
+    COPY_SHORT(&offset, pc + SW_DEFAULT);
+    pc += offset;
+    return;
+  }
   /*
    * i is the table size as a power of 2.  Tells us where to start
    * searching.  i==14 is a special case.

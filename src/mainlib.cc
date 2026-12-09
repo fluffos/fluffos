@@ -23,6 +23,10 @@
 #endif
 #endif
 #include <unistd.h>
+#ifdef __linux__
+#include <csignal>
+#include <pthread.h>
+#endif
 #ifdef HAVE_JEMALLOC
 #define JEMALLOC_MANGLE
 #include <jemalloc/jemalloc.h>  // for mallctl
@@ -37,6 +41,7 @@
 #include "vm/internal/base/vm_stack.h"
 #include "comm.h"               // for init_user_conn
 #include "backend.h"            // for backend();
+#include "debugger/debug_hook.h"  // for lpc_debugger_init()
 
 // from lexer_utils.cc
 extern void print_all_predefines();
@@ -287,6 +292,18 @@ int driver_main(int argc, char** argv) {
     }
   }
 
+#ifdef __linux__
+  // Block SIGVTALRM before spawning background threads (e.g., jemalloc) so
+  // they inherit the mask if the eval timer falls back to SIGEV_SIGNAL.
+  // init_posix_timers() unblocks it on the main thread.
+  {
+    sigset_t vtalrm_mask;
+    sigemptyset(&vtalrm_mask);
+    sigaddset(&vtalrm_mask, SIGVTALRM);
+    pthread_sigmask(SIG_BLOCK, &vtalrm_mask, nullptr);
+  }
+#endif
+
 #ifdef HAVE_JEMALLOC
   {
     bool var = true;
@@ -419,6 +436,9 @@ int driver_main(int argc, char** argv) {
   if (!init_user_conn()) {
     exit(1);
   }
+
+  // Source-level debugger endpoint (no-op unless "debugger port" is set).
+  lpc_debugger_init();
 
   debug_message("Initializations complete.\n\n");
   setup_signal_handlers();

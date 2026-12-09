@@ -48,6 +48,11 @@ ObjectTable::Vector ObjectTable::children(Key const& key) {
   return it->second;
 }
 
+size_t ObjectTable::children_count(Key const& key) const {
+  auto it = children_.find(basename(key));
+  return it == children_.end() ? 0 : it->second.size();
+}
+
 // Attempt to find the object with name key in the object table and remove it
 // from both the objects map and the children map if found. Returns true if found,
 // otherwise false.

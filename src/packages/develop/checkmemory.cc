@@ -45,6 +45,7 @@
 #include <functional>
 #include <unordered_map>
 #include <vector>
+#include "debugger/debug_hook.h"  // lpc_debugger_local_names
 
 #if (defined(DEBUGMALLOC) && defined(DEBUGMALLOC_EXTENSIONS))
 
@@ -740,6 +741,7 @@ vm::Value check_all_blocks(int flag) {
     mark_hooks();
     mark_dns_requests();
     mark_promise_queue();
+    lpc_debugger_mark_values([](svalue_t* sv) { mark_svalue(sv); });
 #ifdef PACKAGE_FFI
     mark_ffi();
 #endif
@@ -887,10 +889,24 @@ vm::Value check_all_blocks(int flag) {
               prog->inherit[i].prog->extra_ref++;
             }
 
-            for (i = 0; i < prog->num_functions_defined; i++)
+            for (i = 0; i < prog->num_functions_defined; i++) {
               if (prog->function_table[i].funcname) {
                 EXTRA_REF(BLOCK(prog->function_table[i].funcname))++;
               }
+            }
+            if (lpc_local_names_t** table = lpc_debugger_local_names(prog)) {
+              DO_MARK(table, TAG_LOCAL_NAMES);
+              for (i = 0; i < prog->num_functions_defined; i++) {
+                if (lpc_local_names_t* names = table[i]) {
+                  DO_MARK(names, TAG_LOCAL_NAMES);
+                  for (int k = 0; k < names->count; k++) {
+                    if (names->names[k]) {
+                      EXTRA_REF(BLOCK(names->names[k]))++;
+                    }
+                  }
+                }
+              }
+            }
 
             for (i = 0; i < prog->num_strings; i++) {
               EXTRA_REF(BLOCK(prog->strings[i]))++;
@@ -999,6 +1015,10 @@ vm::Value check_all_blocks(int flag) {
           case TAG_LINENUMBERS:
             outbuf_addv(&out, "WARNING: Found orphan line number block: %s %04x\n", entry->desc,
                         entry->tag);
+            break;
+          case TAG_LOCAL_NAMES:
+            outbuf_addv(&out, "WARNING: Found orphan debugger local-names block: %s %04x\n",
+                        entry->desc, entry->tag);
             break;
           case TAG_OBJ_NAME:
             outbuf_addv(&out, "WARNING: Found orphan object name: %s %04x\n", entry->desc,

@@ -3,6 +3,7 @@
 #include "compiler.h"
 #include "compiler/internal/compiler_utils.h"
 
+#include <climits>  // for SHRT_MAX
 #include <cmath>    // for trunc
 #include <cstdlib>  // for qsort
 #include <cstdio>   // for sprintf
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include "vm/internal/base/machine.h"  // for error(), FIXME
+#include "debugger/debug_hook.h"        // lpc_debugger_adopt_local_names
 
 #ifdef PACKAGE_MUDLIB_STATS
 #include "packages/mudlib_stats/mudlib_stats.h"
@@ -1875,6 +1877,11 @@ int define_new_function(const char* name, int num_arg, int num_local, int flags,
     funp = reinterpret_cast<function_t*>(allocate_in_mem_block(A_FUNCTIONS, sizeof(function_t)));
     memset(funp->default_args_findex, 0, sizeof(funp->default_args_findex));
     funp->funcname = make_shared_string(name);
+    if (mem_block[A_LOCAL_NAMES].block) {
+      lpc_local_names_t* no_local_names = nullptr;  // A_LOCAL_NAMES stays parallel to A_FUNCTIONS
+      add_to_mem_block(A_LOCAL_NAMES, reinterpret_cast<char*>(&no_local_names),
+                       sizeof no_local_names);
+    }
     argument_start_index = INDEX_START_NONE;
     add_to_mem_block(A_ARGUMENT_INDEX, (char*)&argument_start_index, sizeof argument_start_index);
   }
@@ -2255,13 +2262,15 @@ short store_prog_string(const char* str) {
     /* search hash chain to see if it's there */
     for (i = *idxp; i >= 0; i = next_tab[i]) {
       if (p[i] == str) {
-        (reinterpret_cast<short*>(mem_block[A_STRING_REFS].block))[i]++;
+        short& ref = (reinterpret_cast<short*>(mem_block[A_STRING_REFS].block))[i];
+        if (ref < SHRT_MAX) {
+          ref++;
+        }
         return i;
       }
     }
     next = *idxp;
   } else {
-    *tagp |= mask;
     next = -1;
   }
 
@@ -2271,26 +2280,33 @@ short store_prog_string(const char* str) {
 
   if (freed_string >= 0) {
     /* reuse freed string */
-    int top;
-
+    int const top = mem_block[A_STRINGS].current_size / sizeof str;
     i = freed_string;
-
-    top = mem_block[A_STRINGS].current_size / sizeof str;
-    for (freed_string++; freed_string < top; freed_string++) {
-      if (p[freed_string] == nullptr) {
+    int next_free = i + 1;
+    for (; next_free < top; next_free++) {
+      if (p[next_free] == nullptr) {
         break;
       }
     }
-    if (freed_string >= top) {
-      freed_string = -1;
-    }
+    freed_string = (next_free < top) ? static_cast<short>(next_free) : -1;
   } else {
+    size_t const cur_count = mem_block[A_STRINGS].current_size / sizeof(char*);
+    if (cur_count >= SHRT_MAX) {
+      if (is_new_string) {
+        free_string(str);
+      }
+      yyerror("Too many strings in program (maximum %d).", SHRT_MAX);
+      // Pin slot 0 so error-recovery constant folding cannot free current_file.
+      if (cur_count > 0) {
+        (reinterpret_cast<short*>(mem_block[A_STRING_REFS].block))[0] = SHRT_MAX;
+      }
+      return 0;
+    }
     /* grow by one element. */
     allocate_in_mem_block(A_STRINGS, sizeof str);
     allocate_in_mem_block(A_STRING_NEXT, sizeof(short));
     allocate_in_mem_block(A_STRING_REFS, sizeof(short));
-    /* test if number of strings isn't too large ? */
-    i = mem_block[A_STRINGS].current_size / sizeof str - 1;
+    i = static_cast<short>(cur_count);
   }
   PROG_STRING(i) = str;
   if (!is_new_string) {
@@ -2298,6 +2314,7 @@ short store_prog_string(const char* str) {
   }
   (reinterpret_cast<short*>(mem_block[A_STRING_NEXT].block))[i] = next;
   (reinterpret_cast<short*>(mem_block[A_STRING_REFS].block))[i] = 1;
+  *tagp |= mask;
   *idxp = i;
   return i;
 }
@@ -2307,12 +2324,20 @@ void free_prog_string(short num) {
   char **p, *str;
   unsigned char hash, mask;
 
-  top = mem_block[A_STRINGS].current_size / sizeof(char*) - 1;
+  top = static_cast<short>(mem_block[A_STRINGS].current_size / sizeof(char*) - 1);
   if (num < 0 || num > top) {
     yyerror("free_prog_string: index out of range.\n");
     return;
   }
-  if (--(reinterpret_cast<short*>(mem_block[A_STRING_REFS].block))[num] >= 1) {
+  short& ref = (reinterpret_cast<short*>(mem_block[A_STRING_REFS].block))[num];
+  if (ref == SHRT_MAX) {
+    return;
+  }
+  if (ref <= 0) {
+    yyerror("free_prog_string: null string slot.\n");
+    return;
+  }
+  if (--ref >= 1) {
     return;
   }
 
@@ -2320,6 +2345,10 @@ void free_prog_string(short num) {
   next_tab = reinterpret_cast<short*>(mem_block[A_STRING_NEXT].block);
 
   str = p[num];
+  if (!str) {
+    yyerror("free_prog_string: null string slot.\n");
+    return;
+  }
   STRING_HASH(hash, str);
   idxp = &string_idx[hash];
 
@@ -3067,9 +3096,18 @@ program_t* compile_file(std::string_view source, const char* name, vm_context_t*
 
   {
     DEFER {
-      // Clean up parser if compile aborted via C++ Exception
+      // Clean up parser if compile aborted via C++ Exception (mirroring epilog()'s
+      // failure teardown so current_file / main_filename / overload warnings /
+      // include path / symbol file do not leak across compiles).
       if (std::uncaught_exceptions() > 0) {
+        deinit_include_path();
+        remove_overload_warnings(nullptr);
         clean_parser();
+        end_new_file();
+        if (current_file && current_file != saved_current_file) {
+          free_string(current_file);
+        }
+        symbol_end();
       }
 
       // Free the isolated scratchpads allocated for this level
@@ -3385,9 +3423,7 @@ static program_t* epilog(void) {
   if (num_parse_error > 0 || inherit_file) {
     /* don't print these; they can be wrong, since we didn't parse the
        entire file */
-    if (pragmas & PRAGMA_WARNINGS) {
-      remove_overload_warnings(nullptr);
-    }
+    remove_overload_warnings(nullptr);
     clean_parser();
     end_new_file();
     free_string(current_file);
@@ -3397,6 +3433,8 @@ static program_t* epilog(void) {
 
   if (pragmas & PRAGMA_WARNINGS) {
     show_overload_warnings();
+  } else {
+    remove_overload_warnings(nullptr);
   }
 
   /*
@@ -3594,6 +3632,30 @@ static program_t* epilog(void) {
     prog->function_table[i] = *FUNC(func_index_map[i]);
     // debug_message("Function table %d: %s\n", i, prog->function_table[i].funcname);
   }
+  // Debugger local-name tables follow the same reordering; each captured
+  // table moves to the debugger's per-program store (and its area slot is
+  // cleared, so the superseded-entry loop below frees only the leftovers).
+  if (mem_block[A_LOCAL_NAMES].block) {
+    lpc_local_names_t** table = nullptr;
+    for (i = 0; i < num_func; i++) {
+      lpc_local_names_t*& names = FUNC_LOCAL_NAMES(func_index_map[i]);
+      if (!names) {
+        continue;
+      }
+      if (!table) {
+        table = reinterpret_cast<lpc_local_names_t**>(DMALLOC(
+            num_func * sizeof(lpc_local_names_t*), TAG_LOCAL_NAMES, "epilog: local_names"));
+        for (int k = 0; k < num_func; k++) {
+          table[k] = nullptr;
+        }
+      }
+      table[i] = names;
+      names = nullptr;
+    }
+    if (table) {
+      lpc_debugger_adopt_local_names(prog, table);
+    }
+  }
 
   // Entries sorted past num_func were excluded from the program table
   // (address == ADDRESS_MAX: local prototypes/undefineds superseded by an
@@ -3607,6 +3669,10 @@ static program_t* epilog(void) {
       if (dead->funcname) {
         free_string(dead->funcname);
         dead->funcname = nullptr;
+      }
+      if (mem_block[A_LOCAL_NAMES].block) {
+        lpc_local_names_free(FUNC_LOCAL_NAMES(func_index_map[i]));
+        FUNC_LOCAL_NAMES(func_index_map[i]) = nullptr;
       }
     }
   }
@@ -3649,6 +3715,7 @@ static program_t* epilog(void) {
   if (prog_flags) {
     memcpy(p, prog_flags, (comp_last_inherited + num_func) * sizeof(unsigned short));
     FREE((char*)prog_flags);
+    prog_flags = nullptr;
   }
   p += align(sizeof(unsigned short) * (comp_last_inherited + num_func));
 
@@ -3680,6 +3747,14 @@ static program_t* epilog(void) {
   prog->strings = reinterpret_cast<char**>(p);
   prog->num_strings = mem_block[A_STRINGS].current_size / sizeof(char*);
   copy_in(A_STRINGS, &p);
+  // free_prog_string() nulls interior slots (without shifting indices) when
+  // constant folding drops a string literal while a higher slot stays live;
+  // fill surviving holes so prog->strings consumers always see valid strings.
+  for (i = 0; i < prog->num_strings; i++) {
+    if (!prog->strings[i]) {
+      prog->strings[i] = const_cast<char*>(make_shared_string(""));
+    }
+  }
 
   prog->num_variables_defined = mem_block[A_VAR_NAME].current_size / sizeof(char*);
   prog->num_variables_total = mem_block[A_VAR_TEMP].current_size / sizeof(variable_t);
@@ -3730,13 +3805,19 @@ static program_t* epilog(void) {
   lpc_lex_teardown_active();
 
   for (i = 0; i < NUMAREAS; i++) {
-    FREE((char*)mem_block[i].block);
+    if (mem_block[i].block) {
+      FREE((char*)mem_block[i].block);
+      mem_block[i].block = nullptr;
+      mem_block[i].current_size = 0;
+    }
   }
   if (comp_def_index_map) {
     FREE((char*)comp_def_index_map);
+    comp_def_index_map = nullptr;
   }
   if (func_index_map) {
     FREE((char*)func_index_map);
+    func_index_map = nullptr;
   }
 
   /*  marion
@@ -3770,9 +3851,17 @@ static bool prolog(std::string_view source, const char* name, void* scanner) {
   var_defined = 0;
 
   /* Initialize memory blocks where the result of the compilation
-   * will be stored.
+   * will be stored. A_LOCAL_NAMES is allocated only when debugger name
+   * capture is active so normal compiles pay zero for it.
    */
+  bool const capture_local_names = lpc_debugger_wants_local_names() != 0;
   for (i = 0; i < NUMAREAS; i++) {
+    if (i == A_LOCAL_NAMES && !capture_local_names) {
+      mem_block[i].block = nullptr;
+      mem_block[i].current_size = 0;
+      mem_block[i].max_size = 0;
+      continue;
+    }
     mem_block[i].block =
         reinterpret_cast<char*>(DMALLOC(START_BLOCK_SIZE, TAG_COMPILER, "prolog: 2"));
     mem_block[i].current_size = 0;
@@ -3794,6 +3883,14 @@ static bool prolog(std::string_view source, const char* name, void* scanner) {
   current_file = make_shared_string(name);
   current_file_id = add_program_file(name, 1);
 
+  // Consume-and-clear the fd BEFORE init_include_path(): a mid-compile
+  // master apply (e.g. inside get_include_path()) could
+  // otherwise clear prolog_source_is_fd before prolog() consumes it.
+  bool const use_fd = prolog_source_is_fd;
+  int const fd = prolog_source_fd;
+  prolog_source_is_fd = false;
+  prolog_source_fd = -1;
+
   init_include_path();
 
   /*
@@ -3804,12 +3901,6 @@ static bool prolog(std::string_view source, const char* name, void* scanner) {
     copy_structures(simul_efun_ob->prog);
   }
 
-  // Consume-and-clear the fd BEFORE loading: an exception unwind from the
-  // load must never leave a stale fd flag poisoning the next compile.
-  bool use_fd = prolog_source_is_fd;
-  int fd = prolog_source_fd;
-  prolog_source_is_fd = false;
-  prolog_source_fd = -1;
   if (use_fd) {
     if (!start_new_file_fd(fd, scanner)) {
       yyerror(scanner, "could not read source file");
@@ -3848,6 +3939,15 @@ static void clean_parser() {
       free_string(funp->funcname);
     }
   }
+  // An aborted compile still owns every captured debugger local-name table.
+  if (mem_block[A_LOCAL_NAMES].block) {
+    for (i = 0;
+         i < static_cast<int>(mem_block[A_LOCAL_NAMES].current_size / sizeof(lpc_local_names_t*));
+         i++) {
+      lpc_local_names_free(FUNC_LOCAL_NAMES(i));
+      FUNC_LOCAL_NAMES(i) = nullptr;
+    }
+  }
 
   for (i = 0; i < mem_block[A_FUNCTION_DEFS].current_size / sizeof(compiler_temp_t); i++) {
     fundefp = FUNCTION_TEMP(i)->next;
@@ -3860,7 +3960,9 @@ static void clean_parser() {
 
   n = mem_block[A_STRINGS].current_size / sizeof(char*);
   for (i = 0; i < n; i++) {
-    free_string(*(reinterpret_cast<char**>(mem_block[A_STRINGS].block) + i));
+    if (char* s = *(reinterpret_cast<char**>(mem_block[A_STRINGS].block) + i)) {
+      free_string(s);
+    }
   }
   n = mem_block[A_VAR_NAME].current_size / sizeof(char*);
   for (i = 0; i < n; i++) {
@@ -3869,13 +3971,19 @@ static void clean_parser() {
 
   prog = nullptr;
   for (i = 0; i < NUMAREAS; i++) {
-    FREE(mem_block[i].block);
+    if (mem_block[i].block) {
+      FREE(mem_block[i].block);
+      mem_block[i].block = nullptr;
+      mem_block[i].current_size = 0;
+    }
   }
   if (comp_def_index_map) {
     FREE((char*)comp_def_index_map);
+    comp_def_index_map = nullptr;
   }
   if (func_index_map) {
     FREE((char*)func_index_map);
+    func_index_map = nullptr;
   }
   if (comp_sorted_funcs) {
     FREE((char*)comp_sorted_funcs);
@@ -3883,6 +3991,7 @@ static void clean_parser() {
   }
   if (prog_flags) {
     FREE((char*)prog_flags);
+    prog_flags = nullptr;
   }
 
   /* don't need the parse trees any more */
@@ -3919,31 +4028,31 @@ char* the_file_name(const char* name) {
 }
 
 static int case_compare(const void* c1, const void* c2) {
-  /* sort DEFAULT to the end */
-  if ((*(parse_node_t**)c1)->kind == NODE_DEFAULT) {
-    return -1;
+  const parse_node_t* n1 = *reinterpret_cast<parse_node_t* const*>(c1);
+  const parse_node_t* n2 = *reinterpret_cast<parse_node_t* const*>(c2);
+  /* sort DEFAULT to the front */
+  if (n1->kind == NODE_DEFAULT || n2->kind == NODE_DEFAULT) {
+    return (n2->kind == NODE_DEFAULT) - (n1->kind == NODE_DEFAULT);
   }
-  if ((*(parse_node_t**)c2)->kind == NODE_DEFAULT) {
-    return 1;
-  }
-  return COMPARE_NUMS((*(parse_node_t**)c1)->r.number, (*(parse_node_t**)c2)->r.number);
+  return COMPARE_NUMS(n1->r.number, n2->r.number);
 }
 
 static int string_case_compare(const void* c1, const void* c2) {
-  LPC_INT x, y;
-
-  /* sort DEFAULT to the end */
-  if ((*(parse_node_t**)c1)->kind == NODE_DEFAULT) {
-    return -1;
+  const parse_node_t* n1 = *reinterpret_cast<parse_node_t* const*>(c1);
+  const parse_node_t* n2 = *reinterpret_cast<parse_node_t* const*>(c2);
+  /* sort DEFAULT to the front */
+  if (n1->kind == NODE_DEFAULT || n2->kind == NODE_DEFAULT) {
+    return (n2->kind == NODE_DEFAULT) - (n1->kind == NODE_DEFAULT);
   }
-  if ((*(parse_node_t**)c2)->kind == NODE_DEFAULT) {
-    return 1;
-  }
-  x = (*(parse_node_t**)c1)->r.number;
-  y = (*(parse_node_t**)c2)->r.number;
-  x = x ? (((POINTER_INT)PROG_STRING(x))) : 0;
-  y = y ? (((POINTER_INT)PROG_STRING(y))) : 0;
-  return COMPARE_NUMS(x, y);
+  size_t const nstrings = mem_block[A_STRINGS].current_size / sizeof(char*);
+  auto str_key = [nstrings](const parse_node_t* n) -> LPC_INT {
+    if (n->kind == NODE_CASE_STRING && n->r.number >= 0 &&
+        static_cast<size_t>(n->r.number) < nstrings && PROG_STRING(n->r.number) != nullptr) {
+      return reinterpret_cast<POINTER_INT>(PROG_STRING(n->r.number));
+    }
+    return 0;
+  };
+  return COMPARE_NUMS(str_key(n1), str_key(n2));
 }
 
 void prepare_cases(parse_node_t* pn, int start) {
@@ -3958,6 +4067,48 @@ void prepare_cases(parse_node_t* pn, int start) {
 
   if (ce_start == ce_end) {
     /* no cases */
+    pn->v.expr = nullptr;
+    mem_block[A_CASES].current_size = start;
+    return;
+  }
+
+  // Error recovery leaves invalid case nodes (e.g. mixed numeric/string labels
+  // or duplicate defaults) on A_CASES even after yyerror(). Reject malformed
+  // switch tables before qsort/string lookup instead of reading arbitrary OOB
+  // slots in PROG_STRING().
+  size_t const nstrings = mem_block[A_STRINGS].current_size / sizeof(char*);
+  int defaults = 0;
+  bool valid_cases = true;
+  for (parse_node_t** it = ce_start; it < ce_end; ++it) {
+    const parse_node_t* n = *it;
+    if (n->kind == NODE_DEFAULT) {
+      if (++defaults > 1 || n->v.expr != nullptr) {
+        valid_cases = false;
+        break;
+      }
+      continue;
+    }
+    if (pn->kind == NODE_SWITCH_STRINGS) {
+      bool const is_valid_str =
+          n->kind == NODE_CASE_STRING && n->r.number >= 0 &&
+          static_cast<size_t>(n->r.number) < nstrings && PROG_STRING(n->r.number) != nullptr;
+      bool const is_zero_case = n->kind == NODE_CASE_NUMBER && n->r.number == 0;
+      if (n->v.expr != nullptr || (!is_valid_str && !is_zero_case)) {
+        valid_cases = false;
+        break;
+      }
+    } else {
+      if (n->kind != NODE_CASE_NUMBER ||
+          (n->v.expr != nullptr && n->v.expr->kind != NODE_CASE_NUMBER)) {
+        valid_cases = false;
+        break;
+      }
+    }
+  }
+  if (!valid_cases) {
+    if (!num_parse_error) {
+      yyerror("Mixed case label list not allowed");
+    }
     pn->v.expr = nullptr;
     mem_block[A_CASES].current_size = start;
     return;
@@ -4008,8 +4159,8 @@ void prepare_cases(parse_node_t* pn, int start) {
         translate_absolute_line((*ce)->line, fi_base, &fi1, &l1, fi_end);
         translate_absolute_line((*(ce - 1))->line, fi_base, &fi2, &l2, fi_end);
       }
-      f1 = PROG_STRING(fi1 - 1);
-      f2 = PROG_STRING(fi2 - 1);
+      f1 = (fi1 > 0 && static_cast<size_t>(fi1 - 1) < nstrings) ? PROG_STRING(fi1 - 1) : nullptr;
+      f2 = (fi2 > 0 && static_cast<size_t>(fi2 - 1) < nstrings) ? PROG_STRING(fi2 - 1) : nullptr;
 
       p = strput(buf, end, "Overlapping cases: ");
       if (f1) {
@@ -4035,7 +4186,7 @@ void prepare_cases(parse_node_t* pn, int start) {
       last_key = (*ce)->v.expr->r.number;
       direct = 0;
     } else {
-      if (last_key + 1 != this_key) {
+      if (last_key == LPC_INT_MAX || last_key + 1 != this_key) {
         direct = 0;
       }
       last_key = this_key;

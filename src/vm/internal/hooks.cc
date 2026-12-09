@@ -400,13 +400,12 @@ int64_t us_since(std::chrono::steady_clock::time_point t0) {
 }
 
 void raw_timer_set(int64_t us) {
-  // Clear before arming, as set_eval() does. A handler's remaining budget
-  // is often only microseconds; arming first let the one-shot timer fire
-  // before the clear, which then erased the expiry for good -- the handler
-  // ran unmetered (seen on CI as a spinning hook that nothing stopped).
-  outoftime = 0;
+  // posix_eval_timer_set() atomically disarms/drains any expiring prior timer
+  // and clears outoftime = 0 before re-arming.
 #ifdef __linux__
-  posix_eval_timer_set(us > 0 ? us : 1);
+  posix_eval_timer_set(us > 0 ? static_cast<uint64_t>(us) : 1);
+#else
+  outoftime = 0;
 #endif
 }
 
@@ -1123,9 +1122,11 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
   }
   restore_simulate(sim);
 
-  /* A handler's error stops at the boundary that owns the budget it ran on,
-   * and is cleared BEFORE the accounting below decides what the caller is
-   * left with (that may set outoftime for the caller, which must stand).
+  /* A handler's error stops at the boundary that owns the budget it ran on:
+   * too_deep_error (and, for exempt calls, max_eval_error) is cleared BEFORE
+   * the accounting below, while outoftime is left to the accounting block
+   * (atomically cleared via raw_timer_set() on re-arm, or preserved for
+   * hooks_eval_slowpath() / caller abort).
    *
    * The outermost hook call owns its handler's budget (exempt): an eval-cost
    * or depth error is contained here. A nested call's handler ran on the
@@ -1141,12 +1142,18 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
   if (!ret) {
     eval_note_caught_error();
     if (exempt) {
-      eval_budget_reset();
+      /* Clear only max_eval_error here; never raw-clear outoftime under unmasked
+       * SIGVTALRM. If g_hook_caller_R >= 0 below, raw_timer_set() atomically
+       * clears outoftime and re-arms the clamped timer; if g_hook_caller_R < 0,
+       * leaving outoftime intact lets any concurrent SIGVTALRM enter
+       * hooks_eval_slowpath() on the caller's next opcode instead of leaving
+       * eval_timer_armed == 0 && outoftime == 0. */
+      max_eval_error = 0;
     }
   }
 
   if (exempt) {
-    int64_t const h = us_since(t0);
+    int64_t const h = std::max<int64_t>(0, us_since(g_hook_t0));
     g_hook_exempt--;
     a->eval_us += h;
     int64_t uncharged = h;
@@ -3047,3 +3054,33 @@ void hooks_on_set_eval() {
 }
 
 int64_t hooks_eval_credit() { return g_hook_eval_credit; }
+
+HookEvalState hooks_save_and_clear_eval_state() {
+  int64_t saved_at_ns = 0;
+  if (g_hook_exempt > 0) {
+    saved_at_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+  }
+  HookEvalState st{g_hook_eval_credit, g_hook_allow_used, g_hook_exempt, saved_at_ns};
+  g_hook_eval_credit = 0;
+  g_hook_allow_used = 0;
+  g_hook_exempt = 0;
+  refresh_eval_active();
+  return st;
+}
+
+void hooks_restore_eval_state(const HookEvalState& st) {
+  if (st.exempt > 0 && st.saved_at_ns > 0) {
+    int64_t const now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    if (now_ns > st.saved_at_ns) {
+      g_hook_t0 += std::chrono::nanoseconds(now_ns - st.saved_at_ns);
+    }
+  }
+  g_hook_eval_credit = st.credit;
+  g_hook_allow_used = st.allow_used;
+  g_hook_exempt = st.exempt;
+  refresh_eval_active();
+}

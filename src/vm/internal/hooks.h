@@ -92,6 +92,15 @@ bool hooks_eval_slowpath();
 void hooks_on_set_eval();
 int64_t hooks_eval_credit();
 
+struct HookEvalState {
+  int64_t credit = 0;
+  int64_t allow_used = 0;
+  int exempt = 0;
+  int64_t saved_at_ns = 0;
+};
+HookEvalState hooks_save_and_clear_eval_state();
+void hooks_restore_eval_state(const HookEvalState& st);
+
 /* True when a live handler may want to extend / restore the eval timer. */
 inline bool hooks_eval_may_continue() {
   return g_hook_eval_active != 0 && hooks_eval_slowpath();

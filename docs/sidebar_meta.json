@@ -191,7 +191,8 @@
       "websocket",
       "async",
       "hooks",
-      "tracing"
+      "tracing",
+      "debugger"
     ],
     "labels": {
       "lpc": "The LPC Language",
@@ -209,7 +210,8 @@
       "websocket": "WebSocket",
       "async": "Async and Promises",
       "hooks": "Hooks",
-      "tracing": "Tracing"
+      "tracing": "Tracing",
+      "debugger": "LPC Debugger"
     }
   },
   "driver": {

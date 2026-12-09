@@ -7,6 +7,9 @@ int get_config_item(svalue_t* res, svalue_t* arg) {
   if (num < 0 || num > RC_LAST_CONFIG_INT) {
     return 0;
   }
+  if (num == __RC_DEBUGGER_PASSWORD__) {
+    return 0;
+  }
   if (num >= RC_BASE_CONFIG_INT) {
     res->type = T_NUMBER;
     res->u.number = config_int[num - RC_BASE_CONFIG_INT];
@@ -37,6 +40,9 @@ vm::Value f_get_config(vm::EfunArgs& f, LPC_INT item) {
 void f_set_config(vm::EfunArgs&, LPC_INT num, vm::Arg value) {
   if (num < 0 || num > RC_LAST_CONFIG_INT) {
     error("Bad 1st argument to set_config()\n");
+  }
+  if (num == __RC_DEBUGGER_PORT__) {
+    error("Cannot modify debugger configuration via set_config().\n");
   }
   if (num < RC_BASE_CONFIG_INT) {
     error("Can not set string config through set_config() yet.\n");

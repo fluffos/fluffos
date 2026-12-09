@@ -9,6 +9,11 @@
 #include <set>
 #include <string>
 #include <thread>
+#ifdef __linux__
+#include <csignal>
+#include <pthread.h>
+#include "thirdparty/scope_guard/scope_guard.hpp"
+#endif
 
 #if HAVE_DIRENT_H
 #include <dirent.h>
@@ -171,6 +176,14 @@ void do_stuff(void* (*func)(struct Request*), struct Request* data) {
   std::lock_guard<std::mutex> const lock(reqs_lock);
 
   if (reqs.empty()) {
+#ifdef __linux__
+    sigset_t mask;
+    sigset_t oldmask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGVTALRM);
+    pthread_sigmask(SIG_BLOCK, &mask, &oldmask);
+    DEFER { pthread_sigmask(SIG_SETMASK, &oldmask, nullptr); };
+#endif
     std::thread(thread_func).detach();
   }
 

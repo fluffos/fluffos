@@ -8,7 +8,9 @@
 #include "base/internal/scratchpad.h"
 #include "compiler/internal/generate.h"
 #include "compiler/internal/grammar_rules.h"
+#include "debugger/debug_hook.h"
 
+#include <cstddef>
 #include <fmt/format.h>
 
 extern int context;       // defined in grammar.autogen.cc (via grammar.y preamble)
@@ -277,6 +279,42 @@ void rule_func(parse_node_t** function, LPC_INT type, LPC_INT optional_star, con
     fun = define_new_function(identifier, argument.num_arg, max_num_locals - argument.num_arg,
                               *func_types, PACKED_TYPE_BASIC(type) | optional_star);
     if (fun != -1) {
+      // Snapshot local/argument names for the debugger's variable inspector
+      // (DESIGN.md section 9) before free_all_local_names() discards them
+      // below. Captured at the top of this block, before the
+      // default-argument-closure loop, so an early `return` from that loop on
+      // a compile error can't skip it.
+      //
+      // The names are SHARED strings held by the debugger's own table, never
+      // interned into this program's string table: the program compiles to
+      // the same bytecode and strings whether or not a debugger is configured.
+      //
+      // Indexed by runtime_index, NOT array position: a local declared inside
+      // a for()/switch() block that already closed was dropped from
+      // locals_ptr[] by pop_n_locals() (so it can't be captured here) without
+      // giving its slot back to max_num_locals -- the slot stays reserved for
+      // this function. Those slots stay nullptr (argN/localN in the debugger).
+      if (max_num_locals > 0 && !FUNCTION_PROG(fun) && mem_block[A_LOCAL_NAMES].block) {
+        int const total = max_num_locals;
+        auto* names = reinterpret_cast<lpc_local_names_t*>(
+            DMALLOC(offsetof(lpc_local_names_t, names) + total * sizeof(const char*),
+                    TAG_LOCAL_NAMES, "rule_func: local_names"));
+        names->count = total;
+        for (int li = 0; li < total; li++) {
+          names->names[li] = nullptr;
+        }
+        for (int li = 0; li < current_number_of_locals; li++) {
+          int const slot = locals_ptr[li].runtime_index;
+          const char* lname = locals_ptr[li].ihe ? locals_ptr[li].ihe->name : nullptr;
+          if (slot >= 0 && slot < total && !names->names[slot] && lname && lname[0] != '\0') {
+            names->names[slot] = make_shared_string(lname);
+          }
+        }
+        lpc_local_names_t*& slot_names = FUNC_LOCAL_NAMES(FUNCTION_TEMP(fun)->u.index);
+        lpc_local_names_free(slot_names);  // a redefinition replaces an earlier capture
+        slot_names = names;
+      }
+
       *function = new_node_no_line();
       (*function)->kind = NODE_FUNCTION;
       (*function)->v.number = fun;

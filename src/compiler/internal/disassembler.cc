@@ -6,6 +6,11 @@
 #include "compiler/internal/lexer.h"
 #include "compiler/internal/icode.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
@@ -15,18 +20,120 @@
 // nlohmann::json model (lpcc --json bytecode envelope). There is no second
 // decoder to drift; the text output is a rendering of the same emissions.
 // --------------------------------------------------------------------------
+// Monotonic forward line-number lookup over prog->line_info/file_info:
+// disassemble() advances in increasing address order, so keeping one cursor
+// avoids re-scanning prog->line_info from 0 on every opcode (O(I + L) total
+// instead of O(I * L)). Falls back to get_explicit_line_number_info() outside
+// normal forward progression or when line tables are absent.
+struct DisasmLineCursor {
+  const program_t* prog = nullptr;
+  const unsigned char* li = nullptr;
+  const unsigned char* li_end = nullptr;
+  const lpc_file_info_t* fi_begin = nullptr;
+  const lpc_file_info_t* fi_end = nullptr;
+  int run_start = 0;
+  int run_end = 0;
+  ADDRESS_TYPE cur_abs = 0;
+  ADDRESS_TYPE last_abs = 0;
+  const char* cur_file = nullptr;
+  int cur_line = 0;
+  bool initialized = false;
+  bool valid = false;
+  bool have_run = false;
+  bool have_translated = false;
+
+  void init(const program_t* p) {
+    initialized = true;
+    prog = p;
+    have_run = false;
+    have_translated = false;
+    valid = (p && p->line_info && p->file_info && p->program);
+    if (!valid) {
+      return;
+    }
+    const lpc_file_info_t* fi = p->file_info;
+    li = p->line_info;
+    li_end = reinterpret_cast<const unsigned char*>(reinterpret_cast<const char*>(fi) + fi[0]);
+    fi_begin = fi + 2;
+    fi_end = fi + fi[1];
+    run_start = 0;
+    run_end = 0;
+    advance_run();
+  }
+
+  bool advance_run() {
+    if (!valid || li >= li_end) {
+      have_run = false;
+      return false;
+    }
+    int const sz = *li++;
+    if (li + sizeof(ADDRESS_TYPE) > li_end) {
+      have_run = false;
+      return false;
+    }
+    ADDRESS_TYPE abs_line;
+#if !defined(USE_32BIT_ADDRESSES)
+    COPY_SHORT(&abs_line, li);
+#else
+    COPY4(&abs_line, li);
+#endif
+    li += sizeof(ADDRESS_TYPE);
+    run_start = run_end;
+    run_end = run_start + sz;
+    cur_abs = abs_line;
+    have_run = true;
+    return true;
+  }
+
+  void lookup(char* p, program_t* target_prog, const char** ret_file, int* ret_line) {
+    if (!valid || target_prog != prog || !p) {
+      get_explicit_line_number_info(p, target_prog, ret_file, ret_line);
+      return;
+    }
+    ptrdiff_t const off = p - prog->program;
+    if (off < 0 || off > prog->program_size || (off < run_start && off > 0)) {
+      get_explicit_line_number_info(p, prog, ret_file, ret_line);
+      return;
+    }
+    while (have_run && off > run_end) {
+      if (!advance_run()) {
+        break;
+      }
+    }
+    if (!have_run) {
+      get_explicit_line_number_info(p, prog, ret_file, ret_line);
+      return;
+    }
+    if (!have_translated || cur_abs != last_abs) {
+      int file_idx = 0;
+      translate_absolute_line(cur_abs, const_cast<lpc_file_info_t*>(fi_begin), &file_idx,
+                              &cur_line, const_cast<lpc_file_info_t*>(fi_end));
+      const char* f = (file_idx >= 1 && file_idx <= prog->num_strings)
+                          ? prog->strings[file_idx - 1]
+                          : nullptr;
+      cur_file = f ? f : prog->filename;
+      last_abs = cur_abs;
+      have_translated = true;
+    }
+    *ret_file = cur_file;
+    *ret_line = cur_line;
+  }
+};
+
 struct DisSink {
   FILE* f = nullptr;             // text backend (legacy format) when non-null
   nlohmann::json* fns = nullptr; // json backend: array of function objects
   nlohmann::json* cur = nullptr; // current function's "instructions" array
-  const char* src_file = nullptr;  // current source position (json rows
+  std::vector<DisasmRow>* flat_rows = nullptr;  // flat C++ backend for debugger
+  const char* pending_sym = nullptr;            // first-row function symbol for flat_rows
+  const char* src_file = nullptr;  // current source position (json/flat rows
   int src_line = 0;                // carry it natively, no trailing annots)
+  DisasmLineCursor line_cursor;
 };
 
 static void disassemble(DisSink& sink, char* code /*code*/, int /*start*/ start, int /*end*/ end,
-                        program_t* prog /*prog*/);
+                        program_t* prog /*prog*/, int depth = 0);
 static const char* disassem_string(const char* /*str*/);
-static int short_compare(const void* /*a*/, const void* /*b*/);
 static void dump_line_numbers(FILE* /*f*/, program_t* /*prog*/);
 
 void dump_prog_details(program_t* prog, FILE* f, int flags) {
@@ -253,13 +360,6 @@ static const char* disassem_string(const char* str) {
 #define NUM_STRS prog->num_strings
 #define CLSS prog->classes
 
-static int short_compare(const void* a, const void* b) {
-  int x = *(unsigned short*)a;
-  int y = *(unsigned short*)b;
-
-  return x - y;
-}
-
 static const char* pushes[] = {"string", "number", "global", "local"};
 
 static std::string function_sig_string(program_t* prog, int idx) {
@@ -308,45 +408,54 @@ static std::string function_sig_string(program_t* prog, int idx) {
   return out;
 }
 
-static void disassemble(DisSink& sink, char* code, int start, int end, program_t* prog) {
+static void disassemble(DisSink& sink, char* code, int start, int end, program_t* prog, int depth) {
   extern int num_simul_efun;
   short instr;
-  int i, j, ri;
+  int i, j;
   LPC_INT iarg;
   unsigned short sarg;
   unsigned short offset;
   char *pc, buff[2048];
   int next_func;
 
-  short* offsets;
+  if (!code || !prog || start < 0 || end < start || depth > 64) {
+    return;
+  }
 
-  if (start == 0) {
-    /* sort offsets of functions */
-    offsets = reinterpret_cast<short*>(malloc(NUM_FUNS_D * 2 * sizeof(short)));
+  std::vector<std::pair<uint32_t, int>> offsets;
+  if (start == 0 && NUM_FUNS_D > 0 && prog->function_table && prog->function_flags) {
+    offsets.reserve(static_cast<size_t>(NUM_FUNS_D));
     for (i = 0; i < NUM_FUNS_D; i++) {
-      ri = i + prog->last_inherited;
-
-      if (prog->function_flags[ri] & FUNC_NO_CODE) {
-        offsets[i << 1] = end + 1;
-      } else {
-        offsets[i << 1] = prog->function_table[i].address;
-      }
-      offsets[(i << 1) + 1] = i;
+      int const ri = i + prog->last_inherited;
+      uint32_t const addr = (prog->function_flags[ri] & FUNC_NO_CODE)
+                                ? (static_cast<uint32_t>(end) + 1u)
+                                : static_cast<uint32_t>(prog->function_table[i].address);
+      offsets.emplace_back(addr, i);
     }
-    qsort(reinterpret_cast<char*>(&offsets[0]), NUM_FUNS_D, sizeof(short) * 2, short_compare);
+    std::sort(offsets.begin(), offsets.end(),
+              [](const std::pair<uint32_t, int>& a, const std::pair<uint32_t, int>& b) {
+                return a.first < b.first || (a.first == b.first && a.second < b.second);
+              });
     next_func = 0;
   } else {
-    offsets = nullptr;
     next_func = -1;
   }
 
   pc = code + start;
+  const char* const code_end = code + end;
+  auto has_bytes = [&](size_t n) -> bool {
+    return pc <= code_end && static_cast<size_t>(code_end - pc) >= n;
+  };
+  if (!sink.line_cursor.initialized && start == 0) {
+    sink.line_cursor.init(prog);
+  }
 
   const char* last_file = nullptr;
   int last_line = 0;
 
-  while ((pc - code) < end) {
-    if ((next_func >= 0) && ((pc - code) >= offsets[next_func])) {
+  while (pc < code_end) {
+    if ((next_func >= 0) &&
+        (static_cast<uint32_t>(pc - code) >= offsets[static_cast<size_t>(next_func)].first)) {
       if (next_func > 0) {
         if (sink.f && last_file && last_line > 0) {
           fprintf(sink.f, "; %s:%d\n", last_file, last_line);
@@ -354,20 +463,26 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         last_file = nullptr;
         last_line = 0;
       }
-      auto func_idx = offsets[next_func + 1];
-      std::string sig = function_sig_string(prog, func_idx);
-      if (sink.f) {
-        fprintf(sink.f, "\n;; Function: %s\n", sig.c_str());
+      int const func_idx = offsets[static_cast<size_t>(next_func)].second;
+      const char* func_name = prog->function_table[func_idx].funcname;
+      if (sink.flat_rows) {
+        sink.pending_sym = func_name;
       }
-      if (sink.fns) {
-        sink.fns->push_back({{"sig", sig},
-                             {"name", prog->function_table[func_idx].funcname},
-                             {"instructions", nlohmann::json::array()}});
-        sink.cur = &sink.fns->back()["instructions"];
+      if (sink.f || sink.fns) {
+        std::string sig = function_sig_string(prog, func_idx);
+        if (sink.f) {
+          fprintf(sink.f, "\n;; Function: %s\n", sig.c_str());
+        }
+        if (sink.fns) {
+          sink.fns->push_back({{"sig", sig},
+                               {"name", func_name},
+                               {"instructions", nlohmann::json::array()}});
+          sink.cur = &sink.fns->back()["instructions"];
+        }
       }
 
-      next_func += 2;
-      if (next_func >= (NUM_FUNS_D * 2)) {
+      next_func++;
+      if (next_func >= static_cast<int>(offsets.size())) {
         next_func = -1;
       }
     }
@@ -384,7 +499,7 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
     {
       const char* new_file = nullptr;
       int new_line = 0;
-      get_explicit_line_number_info(pc, prog, &new_file, &new_line);
+      sink.line_cursor.lookup(pc, prog, &new_file, &new_line);
       if (last_file != new_file || last_line != new_line) {
         if (sink.f && last_file && last_line > 0) {
           fprintf(sink.f, "; %s:%d\n", last_file, last_line);
@@ -404,13 +519,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
 
     switch (instr) {
       case F_PUSH: {
-        // Up to 255 packed push-descriptors (i, below) can be packed into a
-        // single instruction by the compiler's constant-push peephole; bound
-        // every append against buff's actual remaining space instead of
-        // trusting each individual descriptor's rendering to stay small.
-        // fmt::format_to_n does NOT null-terminate, so reserve the last byte
-        // (buff is otherwise only zeroed at buff[0], not throughout) --
-        // buff is later read back as a C string via "%s".
+        if (!has_bytes(1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         char* p = buff;
         char* const buff_end = buff + sizeof(buff) - 1;
         auto append = [&](auto format_str, auto&&... args) {
@@ -420,6 +533,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         append(FMT_STRING("push "));
         i = EXTRACT_UCHAR(pc++);
         while (i--) {
+          if (!has_bytes(1)) {
+            append(FMT_STRING("<truncated>"));
+            pc = const_cast<char*>(code_end);
+            break;
+          }
           j = EXTRACT_UCHAR(pc++);
           append(FMT_STRING("{} {}"), pushes[(j & PUSH_WHAT) >> 6], j & PUSH_MASK);
           if (i) {
@@ -428,11 +546,6 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
             break;
           }
         }
-        // format_to_n never null-terminates; buff isn't zero-filled beyond
-        // buff[0] (leftover content from a wider previous instruction could
-        // still be sitting past `p`), so terminate explicitly. p <= buff_end
-        // always holds (the append lambda's own bound), and buff_end leaves
-        // this write in-bounds.
         *p = '\0';
         break;
       }
@@ -454,6 +567,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       case F_LOR_EQ:
       case F_LAND_EQ:
       case F_NULLISH_EQ:
+        if (!has_bytes(2)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_SHORT(&sarg, pc);
         offset = (pc - code) + sarg;
         sprintf(buff, "%04x (%04x)", static_cast<unsigned>(sarg), static_cast<unsigned>(offset));
@@ -462,12 +580,22 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
 
       case F_NEXT_FOREACH:
       case F_BBRANCH_LT:
+        if (!has_bytes(2)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_SHORT(&sarg, pc);
         offset = (pc - code) - sarg;
         sprintf(buff, "%04x (%04x)", static_cast<unsigned>(sarg), static_cast<unsigned>(offset));
         pc += 2;
         break;
       case F_FOREACH: {
+        if (!has_bytes(1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         int flags = EXTRACT_UCHAR(pc++);
         const char *left = "local", *right = "local";
 
@@ -486,11 +614,46 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         }
 
         if (flags & FOREACH_MAPPING) {
-          char* tmp = pc++;
-          sprintf(buff, "(mapping) %s %i, %s %i", left, EXTRACT_UCHAR(tmp), right,
-                  EXTRACT_UCHAR(pc++));
+          size_t const lsz = (flags & FOREACH_LEFT_GLOBAL) ? 2 : 1;
+          size_t const rsz = (flags & FOREACH_RIGHT_GLOBAL) ? 2 : 1;
+          if (!has_bytes(lsz + rsz)) {
+            snprintf(buff, sizeof(buff), "<truncated>");
+            pc = const_cast<char*>(code_end);
+            break;
+          }
+          unsigned short lidx = 0;
+          unsigned short ridx = 0;
+          if (flags & FOREACH_LEFT_GLOBAL) {
+            LOAD2(lidx, pc);
+          } else {
+            lidx = EXTRACT_UCHAR(pc++);
+          }
+          if (flags & FOREACH_RIGHT_GLOBAL) {
+            LOAD2(ridx, pc);
+          } else {
+            ridx = EXTRACT_UCHAR(pc++);
+          }
+          snprintf(buff, sizeof(buff), "(mapping) %s %u, %s %u", left, static_cast<unsigned>(lidx),
+                   right, static_cast<unsigned>(ridx));
+        } else if (flags & FOREACH_RIGHT_GLOBAL) {
+          left = "global";
+          if (!has_bytes(2)) {
+            snprintf(buff, sizeof(buff), "<truncated>");
+            pc = const_cast<char*>(code_end);
+            break;
+          }
+          unsigned short lidx = 0;
+          LOAD2(lidx, pc);
+          snprintf(buff, sizeof(buff), "(array | string) %s %u", left,
+                   static_cast<unsigned>(lidx));
         } else {
-          sprintf(buff, "(array | string) %s %i", left, EXTRACT_UCHAR(pc++));
+          if (!has_bytes(1)) {
+            snprintf(buff, sizeof(buff), "<truncated>");
+            pc = const_cast<char*>(code_end);
+            break;
+          }
+          snprintf(buff, sizeof(buff), "(array | string) %s %u", left,
+                   static_cast<unsigned>(EXTRACT_UCHAR(pc++)));
         }
         break;
       }
@@ -498,6 +661,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       case F_BBRANCH_WHEN_ZERO:
       case F_BBRANCH_WHEN_NON_ZERO:
       case F_BBRANCH:
+        if (!has_bytes(2)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_SHORT(&sarg, pc);
         offset = (pc - code) - sarg;
         sprintf(buff, "%04x (%04x)", static_cast<unsigned>(sarg), static_cast<unsigned>(offset));
@@ -513,6 +681,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
 #endif
       case F_CATCH:
       case F_ACATCH:
+        if (!has_bytes(2)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_SHORT(&sarg, pc);
         sprintf(buff, "%04x", static_cast<unsigned>(sarg));
         pc += 2;
@@ -520,6 +693,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
 
       case F_AGGREGATE:
       case F_AGGREGATE_ASSOC:
+        if (!has_bytes(2)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_SHORT(&sarg, pc);
         sprintf(buff, "%d", sarg);
         pc += 2;
@@ -529,12 +707,22 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       case F_KILL_REFS:
       case F_MEMBER:
       case F_MEMBER_LVALUE:
+        if (!has_bytes(1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         sprintf(buff, "%d", EXTRACT_UCHAR(pc++));
         break;
 
       case F_MAP_MEMBER:
       case F_MAP_MEMBER_LVALUE:
       case F_MAP_MEMBER_OPTIONAL:
+        if (!has_bytes(2)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_SHORT(&sarg, pc);
         sprintf(buff, "%d", sarg);
         pc += 2;
@@ -544,6 +732,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         break;
 
       case F_EXPAND_VARARGS: {
+        if (!has_bytes(1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         int which = EXTRACT_UCHAR(pc++);
         if (which) {
           sprintf(buff, "%d from top of stack", which);
@@ -554,12 +747,27 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
 
       case F_NEW_EMPTY_CLASS:
       case F_NEW_CLASS: {
-        int which = EXTRACT_UCHAR(pc++);
-        snprintf(buff, sizeof(buff), "%s", STRS[CLSS[which].classname]);
+        if (!has_bytes(1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
+        int const which = EXTRACT_UCHAR(pc++);
+        if (CLSS && which < prog->num_classes && STRS && CLSS[which].classname < NUM_STRS &&
+            STRS[CLSS[which].classname]) {
+          snprintf(buff, sizeof(buff), "%s", STRS[CLSS[which].classname]);
+        } else {
+          snprintf(buff, sizeof(buff), "<invalid class %d>", which);
+        }
         break;
       }
 
       case F_CALL_FUNCTION_BY_ADDRESS: {
+        if (!has_bytes(sizeof(short) + 1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_SHORT(&sarg, pc);
         pc += sizeof(short);
         const uint8_t args = EXTRACT_UCHAR(pc++);
@@ -571,12 +779,19 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       } break;
 
       case F_CALL_INHERITED: {
-        program_t* newprog;
-
-        newprog = (prog->inherit + EXTRACT_UCHAR(pc++))->prog;
+        if (!has_bytes(4)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
+        int const inh = EXTRACT_UCHAR(pc++);
         COPY_SHORT(&sarg, pc);
         pc += 3;
-        if (sarg < (newprog->num_functions_defined + newprog->last_inherited)) {
+        program_t* newprog =
+            (prog->inherit && inh < prog->num_inherited) ? prog->inherit[inh].prog : nullptr;
+        if (!newprog) {
+          snprintf(buff, sizeof(buff), "<invalid inherit %d>", inh);
+        } else if (sarg < (newprog->num_functions_defined + newprog->last_inherited)) {
           snprintf(buff, sizeof(buff), "%30s::%-12s %5d", newprog->filename,
                    function_name(newprog, sarg), sarg);
         } else {
@@ -588,31 +803,57 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       case F_ASSIGN_GLOBAL:
       case F_VOID_ASSIGN_GLOBAL:
       case F_GLOBAL: {
-        short iarg;
-        LOAD2(iarg, pc);
-        if (iarg < NUM_VARS) {
-          snprintf(buff, sizeof(buff), "%s(%d)", variable_name(prog, iarg), iarg);
+        if (!has_bytes(2)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
+        unsigned short iarg_u;
+        LOAD2(iarg_u, pc);
+        if (iarg_u < NUM_VARS) {
+          snprintf(buff, sizeof(buff), "%s(%u)", variable_name(prog, iarg_u),
+                   static_cast<unsigned>(iarg_u));
         } else {
-          sprintf(buff, "<out of range %d >", iarg);
+          sprintf(buff, "<out of range %u >", static_cast<unsigned>(iarg_u));
         }
         break;
       }
       case F_LOOP_INCR:
+        if (!has_bytes(1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         sprintf(buff, "LV%d", EXTRACT_UCHAR(pc));
         pc++;
         break;
       case F_LOCAL_OP:
       case F_INDEX_LOCAL_OP: {
+        if (!has_bytes(2)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         int const op = EXTRACT_UCHAR(pc++);
         snprintf(buff, sizeof(buff), "%s LV%d", query_instr_name(op), EXTRACT_UCHAR(pc));
         pc++;
         break;
       }
       case F_INDEX_OP:
+        if (!has_bytes(1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         snprintf(buff, sizeof(buff), "%s", query_instr_name(EXTRACT_UCHAR(pc++)));
         break;
       case F_MEMBER_OP:
       case F_MEMBER_INDEX_OP: {
+        if (!has_bytes(2)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         int const op = EXTRACT_UCHAR(pc++);
         snprintf(buff, sizeof(buff), "%s member %d", query_instr_name(op), EXTRACT_UCHAR(pc));
         pc++;
@@ -620,6 +861,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       }
       case F_MAP_MEMBER_OP:
       case F_MAP_MEMBER_INDEX_OP: {
+        if (!has_bytes(3)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         int const op = EXTRACT_UCHAR(pc++);
         COPY_SHORT(&sarg, pc);
         pc += 2;
@@ -628,18 +874,29 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       }
       case F_GLOBAL_OP:
       case F_INDEX_GLOBAL_OP: {
+        if (!has_bytes(3)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         int const op = EXTRACT_UCHAR(pc++);
-        short iarg;
-        LOAD2(iarg, pc);
-        if (iarg < NUM_VARS) {
-          snprintf(buff, sizeof(buff), "%s %s(%d)", query_instr_name(op), variable_name(prog, iarg),
-                   iarg);
+        unsigned short iarg_u;
+        LOAD2(iarg_u, pc);
+        if (iarg_u < NUM_VARS) {
+          snprintf(buff, sizeof(buff), "%s %s(%u)", query_instr_name(op),
+                   variable_name(prog, iarg_u), static_cast<unsigned>(iarg_u));
         } else {
-          snprintf(buff, sizeof(buff), "%s <out of range %d >", query_instr_name(op), iarg);
+          snprintf(buff, sizeof(buff), "%s <out of range %u >", query_instr_name(op),
+                   static_cast<unsigned>(iarg_u));
         }
         break;
       }
       case F_WHILE_DEC:
+        if (!has_bytes(3)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_SHORT(&sarg, pc + 1);
         offset = (pc - code) - sarg;
         sprintf(buff, "LV%d--, branch %04x (%04x)", EXTRACT_UCHAR(pc), static_cast<unsigned>(sarg),
@@ -653,15 +910,20 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       case F_ASSIGN_LOCAL:
       case F_REF:
       case F_REF_LVALUE:
+        if (!has_bytes(1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         sprintf(buff, "LV%d", EXTRACT_UCHAR(pc));
         pc++;
         break;
       case F_LOOP_COND_NUMBER:
-        // Layout per do_loop_cond_number(): 1-byte local, sizeof(LPC_INT)
-        // (8-byte) literal, 2-byte BACKWARD branch offset. This used to
-        // advance only 4 past the literal, desyncing the address stream --
-        // every later instruction in the section decoded as garbage and the
-        // next function's listing was swallowed.
+        if (!has_bytes(3 + sizeof(LPC_INT))) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         i = EXTRACT_UCHAR(pc++);
         COPY_INT(&iarg, pc);
         pc += sizeof(LPC_INT);
@@ -672,6 +934,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
                 offset);
         break;
       case F_LOOP_COND_LOCAL:
+        if (!has_bytes(4)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         i = EXTRACT_UCHAR(pc++);
         iarg = EXTRACT_UCHAR(pc++); /* local index is an unsigned byte */
         COPY_SHORT(&sarg, pc);
@@ -681,8 +948,13 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
                 sarg, offset);
         break;
       case F_STRING:
+        if (!has_bytes(2)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_SHORT(&sarg, pc);
-        if (sarg < NUM_STRS) {
+        if (sarg < NUM_STRS && STRS) {
           sprintf(buff, "\"%s\"", disassem_string(STRS[sarg]));
         } else {
           sprintf(buff, "<out of range %d>", sarg);
@@ -690,7 +962,12 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         pc += 2;
         break;
       case F_SHORT_STRING:
-        if (EXTRACT_UCHAR(pc) < NUM_STRS) {
+        if (!has_bytes(1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
+        if (EXTRACT_UCHAR(pc) < NUM_STRS && STRS) {
           sprintf(buff, "\"%s\"", disassem_string(STRS[EXTRACT_UCHAR(pc)]));
         } else {
           sprintf(buff, "<out of range %d>", EXTRACT_UCHAR(pc));
@@ -698,6 +975,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         pc++;
         break;
       case F_SIMUL_EFUN:
+        if (!has_bytes(3)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_SHORT(&sarg, pc);
         if (sarg >= num_simul_efun || !simuls[sarg].func) {
           sprintf(buff, "<invalid %d> %d\n", sarg, pc[2]);
@@ -708,18 +990,38 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         break;
 
       case F_FUNCTION_CONSTRUCTOR:
+        if (!has_bytes(1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         switch (EXTRACT_UCHAR(pc++)) {
           case FP_SIMUL:
+            if (!has_bytes(2)) {
+              snprintf(buff, sizeof(buff), "<truncated>");
+              pc = const_cast<char*>(code_end);
+              break;
+            }
             LOAD_SHORT(sarg, pc);
             snprintf(buff, sizeof(buff), "<simul_efun> \"%s\"",
                      (sarg < num_simul_efun && simuls[sarg].func) ? simuls[sarg].func->funcname
                                                                   : "<removed>");
             break;
           case FP_EFUN:
+            if (!has_bytes(2)) {
+              snprintf(buff, sizeof(buff), "<truncated>");
+              pc = const_cast<char*>(code_end);
+              break;
+            }
             LOAD_SHORT(sarg, pc);
-            sprintf(buff, "<efun> %s", instrs[sarg].name);
+            snprintf(buff, sizeof(buff), "<efun> %s", query_instr_name(sarg));
             break;
           case FP_LOCAL:
+            if (!has_bytes(2)) {
+              snprintf(buff, sizeof(buff), "<truncated>");
+              pc = const_cast<char*>(code_end);
+              break;
+            }
             LOAD_SHORT(sarg, pc);
             if (sarg < NUM_FUNS) {
               snprintf(buff, sizeof(buff), "<local_fun> %s", function_name(prog, sarg));
@@ -729,6 +1031,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
             break;
           case FP_FUNCTIONAL:
           case FP_FUNCTIONAL | FP_NOT_BINDABLE: {
+            if (!has_bytes(3)) {
+              snprintf(buff, sizeof(buff), "<truncated>");
+              pc = const_cast<char*>(code_end);
+              break;
+            }
             uint8_t num_args = EXTRACT_UCHAR(pc++);
             uint16_t size;
             LOAD_SHORT(size, pc);
@@ -737,6 +1044,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
           }
           case FP_ANONYMOUS:
           case FP_ANONYMOUS | FP_NOT_BINDABLE:
+            if (!has_bytes(4)) {
+              snprintf(buff, sizeof(buff), "<truncated>");
+              pc = const_cast<char*>(code_end);
+              break;
+            }
             COPY_SHORT(&sarg, &pc[2]);
             sprintf(buff,
                     "<anonymous function, %d args, %d locals, ends at "
@@ -749,6 +1061,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       case F_SHORT_INT: {
         short iarg_tmp;
 
+        if (!has_bytes(sizeof(iarg_tmp))) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_SHORT(&iarg_tmp, pc);
         sprintf(buff, "short %d", iarg_tmp);
         pc += sizeof(iarg_tmp);
@@ -757,6 +1074,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       case F_NUMBER: {
         LPC_INT iarg_tmp;
 
+        if (!has_bytes(sizeof(LPC_INT))) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_INT(&iarg_tmp, pc);
         sprintf(buff, "%" LPC_INT_FMTSTR_P, iarg_tmp);
         pc += sizeof(LPC_INT);
@@ -765,6 +1087,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       case F_REAL: {
         LPC_FLOAT farg;
 
+        if (!has_bytes(sizeof(LPC_FLOAT))) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         COPY_FLOAT(&farg, pc);
         sprintf(buff, "%" LPC_FLOAT_FMTSTR_P, farg);
         pc += sizeof(LPC_FLOAT);
@@ -773,11 +1100,21 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       case F_SSCANF:
       case F_PARSE_COMMAND:
       case F_BYTE:
+        if (!has_bytes(1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         sprintf(buff, "%d", EXTRACT_UCHAR(pc));
         pc++;
         break;
 
       case F_NBYTE:
+        if (!has_bytes(1)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         sprintf(buff, "-%d", EXTRACT_UCHAR(pc));
         pc++;
         break;
@@ -789,12 +1126,24 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         char* aptr;
         char* parg;
 
+        if (!has_bytes(7)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         ttype = EXTRACT_UCHAR(pc);
         COPY_SHORT(&stable, pc + 1);
         COPY_SHORT(&etable, pc + 3);
         COPY_SHORT(&def, pc + 5);
-        addr = pc - code;
+        addr = static_cast<unsigned int>(pc - code);
         aptr = pc;
+        unsigned int const tstart = addr + stable;
+        unsigned int const tend = addr + etable;
+        if (addr + 7 > tstart || tstart > tend || tend > static_cast<unsigned int>(end)) {
+          snprintf(buff, sizeof(buff), "<invalid switch table>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
 
         nlohmann::json swrow;
         if (sink.fns) {
@@ -807,24 +1156,34 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         if (sink.f) fprintf(sink.f, "switch\n");
         if (sink.f) {
           fprintf(sink.f, "      type: %02x table: %04x-%04x deflt: %04x\n",
-                  static_cast<unsigned>(ttype), addr + stable, addr + etable, addr + def);
+                  static_cast<unsigned>(ttype), tstart, tend, addr + def);
         }
         if (sink.fns) {
           swrow["type"] = ttype;
-          swrow["tstart"] = addr + stable;
-          swrow["tend"] = addr + etable;
+          swrow["tstart"] = tstart;
+          swrow["tend"] = tend;
           swrow["deflt"] = addr + def;
           sink.cur->push_back(swrow);
         }
-        // Body instructions between the header and the table go to the SAME
-        // sink (json rows land in the current function like any other).
-        /* recursively disassemble stuff in switch */
-        disassemble(sink, code, pc - code + 7, addr + stable, prog);
+        if (sink.flat_rows) {
+          DisasmRow row;
+          row.addr = iaddr;
+          row.mnemonic = "switch";
+          if (sink.src_line > 0 && sink.src_file != nullptr) {
+            row.file = sink.src_file;
+            row.line = sink.src_line;
+          }
+          if (sink.pending_sym && *sink.pending_sym) {
+            row.sym = sink.pending_sym;
+          }
+          sink.pending_sym = nullptr;
+          sink.flat_rows->push_back(std::move(row));
+        }
+        disassemble(sink, code, static_cast<int>(addr + 7), static_cast<int>(tstart), prog,
+                    depth + 1);
 
         nlohmann::json* swcases = nullptr;
         if (sink.fns && sink.cur != nullptr) {
-          // find our switch row again (the recursion may have appended rows,
-          // but our row object was copied in -- locate by address)
           for (auto& r : *sink.cur) {
             if (r.contains("a") && r["a"] == iaddr && r["m"] == "switch") {
               swcases = &r["cases"];
@@ -833,7 +1192,6 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
           }
         }
 
-        /* now print out table - ugly... */
         if (sink.f) {
           fprintf(sink.f, "      switch table (for %04x)\n", static_cast<unsigned>(pc - code - 1));
         }
@@ -846,29 +1204,27 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         }
 
         pc += stable;
+        char* const table_end = aptr + etable;
         if (ttype == 0) {
           i = 0;
-          // The table ends with a sizeof(LPC_INT)-wide minval (LPC_INT is
-          // 64-bit); stop the short-offset walk before it, not 4 bytes before.
-          while (pc < aptr + etable - (int)sizeof(LPC_INT)) {
-            COPY_SHORT(&sarg, pc);
-            if (sink.f) fprintf(sink.f, "\t%2d: %04x\n", i, addr + sarg);
-            if (swcases) swcases->push_back({{"i", i}, {"to", addr + sarg}});
-            i++;
-            pc += 2;
+          if (pc + sizeof(LPC_INT) <= table_end) {
+            while (pc + 2 + sizeof(LPC_INT) <= table_end) {
+              COPY_SHORT(&sarg, pc);
+              if (sink.f) fprintf(sink.f, "\t%2d: %04x\n", i, addr + sarg);
+              if (swcases) swcases->push_back({{"i", i}, {"to", addr + sarg}});
+              i++;
+              pc += 2;
+            }
+            if (pc + sizeof(LPC_INT) <= table_end) {
+              COPY_INT(&iarg, pc);
+              if (sink.f) fprintf(sink.f, "\tminval = %" LPC_INT_FMTSTR_P "\n", iarg);
+              if (swcases) swcases->push_back({{"minval", iarg}});
+              pc += sizeof(LPC_INT);
+            }
           }
-          COPY_INT(&iarg, pc);
-          if (sink.f) fprintf(sink.f, "\tminval = %" LPC_INT_FMTSTR_P "\n", iarg);
-          if (swcases) swcases->push_back({{"minval", iarg}});
-          pc += sizeof(LPC_INT);
+          pc = table_end;
         } else {
-          while (pc < aptr + etable) {
-            // Table keys are written by icode.cc as ins_int() -- an LPC_INT
-            // (8 bytes) even on 32-bit targets, where string-case pointers
-            // are WIDENED into it (the runtime f_switch walks the table the
-            // same way, SWITCH_CASE_SIZE = sizeof(LPC_INT) + sizeof(short)).
-            // A sizeof(char*) stride here happens to coincide on 64-bit
-            // hosts but desyncs on wasm32 and reads wild pointers.
+          while (pc + 2 + sizeof(LPC_INT) <= table_end) {
             LPC_INT key;
             COPY_INT(&key, pc);
             parg = reinterpret_cast<char*>(static_cast<POINTER_INT>(key));
@@ -889,30 +1245,50 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
             }
             pc += 2 + sizeof(LPC_INT);
           }
+          pc = table_end;
         }
         continue;
       }
       case F_EFUNV: {
+        if (!has_bytes(3)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         short efun;
         LOAD_SHORT(efun, pc);
-        auto args = EXTRACT_UCHAR(pc++);
-        sprintf(buff, "EFUN_V (ARGS: %d) %s(%d)", args, query_instr_name(efun), efun);
-        sprintf(buff, "EFUN: %s(%d)", query_instr_name(efun), efun);
+        pc++;
+        snprintf(buff, sizeof(buff), "EFUN: %s(%d)", query_instr_name(efun), efun);
         break;
       }
       case F_EFUN0:
       case F_EFUN1:
       case F_EFUN2:
       case F_EFUN3: {
+        if (!has_bytes(2)) {
+          snprintf(buff, sizeof(buff), "<truncated>");
+          pc = const_cast<char*>(code_end);
+          break;
+        }
         short efun;
         LOAD_SHORT(efun, pc);
-        sprintf(buff, "EFUN: %s(%d)", query_instr_name(efun), efun);
+        snprintf(buff, sizeof(buff), "EFUN: %s(%d)", query_instr_name(efun), efun);
         break;
       }
       case 0:
         if (sink.f) fprintf(sink.f, "*** zero opcode ***\n");
         if (sink.fns && sink.cur != nullptr) {
           sink.cur->push_back({{"a", iaddr}, {"m", "*** zero opcode ***"}});
+        }
+        if (sink.flat_rows) {
+          DisasmRow row;
+          row.addr = iaddr;
+          row.mnemonic = "*** zero opcode ***";
+          if (sink.pending_sym && *sink.pending_sym) {
+            row.sym = sink.pending_sym;
+          }
+          sink.pending_sym = nullptr;
+          sink.flat_rows->push_back(std::move(row));
         }
         continue;
       default:
@@ -954,15 +1330,31 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         }
         sink.cur->push_back(row);
       }
+      if (sink.flat_rows) {
+        while (p > tmp && *(p - 1) == ' ') {
+          p--;
+        }
+        *p = '\0';
+        DisasmRow row;
+        row.addr = iaddr;
+        row.bytes = tmp;
+        row.mnemonic = query_instr_name(instr);
+        row.operands = buff;
+        if (sink.src_line > 0 && sink.src_file != nullptr) {
+          row.file = sink.src_file;
+          row.line = sink.src_line;
+        }
+        if (sink.pending_sym && *sink.pending_sym) {
+          row.sym = sink.pending_sym;
+        }
+        sink.pending_sym = nullptr;
+        sink.flat_rows->push_back(std::move(row));
+      }
     }
   }
 
   // print last line
-  if (sink.f) fprintf(sink.f, "; %s:%d\n", last_file, last_line);
-
-  if (offsets) {
-    free(offsets);
-  }
+  if (sink.f) fprintf(sink.f, "; %s:%d\n", last_file ? last_file : "(null)", last_line);
 }
 
 #define INCLUDE_DEPTH 10
@@ -1091,6 +1483,18 @@ static nlohmann::json prog_details_json(program_t* prog, int flags) {
     }
   }
   return p;
+}
+
+std::vector<DisasmRow> disassemble_program_rows_vec(program_t* prog) {
+  std::vector<DisasmRow> rows;
+  if (!prog) {
+    return rows;
+  }
+  rows.reserve(static_cast<size_t>(prog->program_size) / 2);
+  DisSink sink;
+  sink.flat_rows = &rows;
+  disassemble(sink, prog->program, 0, prog->program_size, prog);
+  return rows;
 }
 
 static void collect_programs_json(program_t* prog, int flags, nlohmann::json& out) {
