@@ -1584,31 +1584,28 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
     err = "cannot open file";
     return false;
   }
-  int fd = open(canon.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  int const fd = open(canon.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) {
     err = "cannot open file";
     return false;
   }
-  DEFER {
-    if (fd >= 0) {
-      close(fd);
-    }
-  };
   struct stat st{};
   if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
     err = "cannot open file";
     return false;
   }
   if (st.st_size < 0 || static_cast<uintmax_t>(st.st_size) > kMaxSourceBytes) {
+    close(fd);
     err = "file too large";
     return false;
   }
   FILE* fp = fdopen(fd, "rb");
   if (!fp) {
+    close(fd);
     err = "cannot open file";
     return false;
   }
-  fd = -1;  // ownership transferred to `fp`
   DEFER { std::fclose(fp); };
   out.clear();
   out.reserve(static_cast<size_t>(st.st_size));
