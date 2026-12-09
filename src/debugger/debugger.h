@@ -5,7 +5,6 @@
 #ifndef DEBUGGER_DEBUGGER_H
 #define DEBUGGER_DEBUGGER_H
 
-#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <deque>
@@ -101,11 +100,6 @@ struct BpCacheSlot {
   uint64_t pc_mask = 0;
 };
 
-struct EvalCacheEntry {
-  program_t* prog = nullptr;
-  int runtime_index = -1;
-};
-
 // One requested source breakpoint (per setBreakpoints entry).
 struct SrcBp {
   int id = 0;
@@ -125,21 +119,6 @@ struct SrcBp {
   HitOp hit_op = HitOp::kUnparsed;
   int64_t hit_n = 0;
   int64_t hit_count = 0;
-
-  // DAP `condition` (an LPC expression: stop only when it is true) and
-  // `logMessage` (a logpoint: log, never stop; `{expr}` interpolates), both
-  // evaluated in the hitting frame (DESIGN.md 18.5). `compiled_log_expr` is
-  // pre-translated from `log_message`.
-  std::string condition;
-  std::string log_message;
-  std::string compiled_log_expr;
-};
-
-// What a breakpoint hit should do (breakpoint_hit()).
-enum class BpAction {
-  kSkip,       // condition false, hit count not reached, or a logpoint
-  kStop,       // stop normally
-  kStopError,  // the condition (or log message) failed to compile or errored
 };
 
 // One DAP function breakpoint (setFunctionBreakpoints): `fn`, or `path::fn`
@@ -166,7 +145,6 @@ struct VarHandle {
   } kind;
   int frame = 0;
   void* ptr = nullptr;
-  bool pinned = false;
 };
 
 struct HandleKey {
@@ -188,24 +166,6 @@ struct HandleKeyHash {
   }
 };
 
-struct EvalCacheKey {
-  const program_t* ob_prog = nullptr;
-  const program_t* ctx_prog = nullptr;
-  int ctx_idx = -1;
-  bool inherited = false;
-  std::vector<std::string> names;
-  std::string expr;
-
-  bool operator<(const EvalCacheKey& o) const {
-    if (ob_prog != o.ob_prog) return ob_prog < o.ob_prog;
-    if (ctx_prog != o.ctx_prog) return ctx_prog < o.ctx_prog;
-    if (ctx_idx != o.ctx_idx) return ctx_idx < o.ctx_idx;
-    if (inherited != o.inherited) return inherited < o.inherited;
-    if (names != o.names) return names < o.names;
-    return expr < o.expr;
-  }
-};
-
 constexpr int kHandleBase = 1000;
 constexpr size_t kMaxHandles = 16384;
 constexpr size_t kMaxSourceRefs = 16384;
@@ -214,24 +174,13 @@ constexpr size_t kDisasmCacheMaxProgs = 16;
 constexpr size_t kMaxBreakpointsPerFile = 1024;
 constexpr size_t kMaxTotalBreakpoints = 4096;
 constexpr size_t kMaxBreakpointsPerRequest = 2 * kMaxTotalBreakpoints;
-constexpr size_t kMaxBpExprBytes = 8192;
 constexpr size_t kMaxHitConditionBytes = 64;
 constexpr size_t kMaxFuncBpNameBytes = 512;
 constexpr size_t kMaxSourcePathBytes = 4096;
-constexpr size_t kMaxEvalExprBytes = 65000;  // strictly below lexer YYLMAX (65536)
 constexpr size_t kMaxBpsPerAddr = 64;
 constexpr size_t kMaxTotalBpBindings = 131072;
 constexpr int64_t kPendingCloseTimeoutMs = 2000;
 constexpr size_t kBpCacheSize = 64;
-constexpr uint64_t kMaxNonStoppingBpEvalUs = 500000;  // 0.5s total non-stopping BP eval cap per hit
-constexpr int64_t kMaxNonStoppingBpEvalNs =
-    static_cast<int64_t>(kMaxNonStoppingBpEvalUs) * 1000LL;
-
-inline int64_t steady_now_ns() {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
 
 inline size_t bp_cache_index(const program_t* prog) {
   uintptr_t const u = reinterpret_cast<uintptr_t>(prog);
@@ -301,7 +250,6 @@ struct Session {
   bool in_hook = false;
   bool in_error_hook = false;
   bool in_eval = false;
-  int64_t bp_hit_deadline_ns = 0;
 
   StepMode step_mode = StepMode::kNone;
   // A step whose async body parked at an `await`: the coroutine id to stop in
@@ -370,25 +318,11 @@ struct Session {
   // ---- stopped-state handles ----
   std::vector<VarHandle> handles;
   std::unordered_map<HandleKey, int, HandleKeyHash> handle_dedup;
-  // Values pinned only for the duration of the current stop (compound eval
-  // results and expanded handles across mutating evals); freed on resume.
-  std::vector<svalue_t> stop_pinned;
-  std::unordered_set<void*> stop_pinned_ptrs;
 
-  // Compound values setVariable / eval-writeback displaced, each holding one
-  // reference for any in-flight VM lvalue on the stack. Released by
-  // release_displaced() as soon as the VM is idle (!stopped && !in_hook &&
-  // csp < control_stack).
+  // Compound values setVariable displaced, each holding one reference for any
+  // in-flight VM lvalue on the stack. Released by release_displaced() as soon
+  // as the VM is idle (!stopped && !in_hook && csp < control_stack).
   std::vector<svalue_t> displaced;
-  // Transient VM values saved across nested debugger expression evaluations.
-  std::vector<svalue_t> saved_vm_values;
-
-  // Compiled expression programs (DESIGN.md 18.5). Each holds a program
-  // reference; evicted on object destruct / program free / detach / cap.
-  std::map<EvalCacheKey, EvalCacheEntry> eval_cache;
-  // Programs currently executing inside evaluate(), pinned against an
-  // eviction triggered mid-eval and marked for check_memory().
-  std::vector<program_t*> active_eval_progs;
 };
 
 extern Session g_session;
@@ -435,7 +369,6 @@ __attribute__((noinline))
 void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const char* desc,
                    const char* text);
 void detach_client(bool close_socket);
-void release_stop_pinned();
 void release_displaced(bool force = false);  // idle main loop / shutdown / detach
 
 // ---- breakpoints.cc ----
@@ -445,10 +378,8 @@ void breakpoints_on_program_loaded(program_t* prog);
 void breakpoints_on_program_freed(program_t* prog);
 void breakpoints_clear_all();
 bool breakpoint_hit_should_stop(int bp_id);
-BpAction breakpoint_hit(int bp_id, std::string& err);
 djson set_function_breakpoints_request(const djson& args, std::string* err = nullptr);
 bool is_function_breakpoint(int bp_id);
-bool breakpoint_needs_eval(int bp_id);
 
 // ---- inspect.cc ----
 std::string strip_client_root_prefix(const std::string& path);
@@ -460,14 +391,7 @@ djson build_scopes(int frame_id);
 djson build_variables(int ref, int start, int count);
 djson set_variable_request(const djson& args, std::string& err, bool* invalidated = nullptr);
 djson build_loaded_sources();
-bool evaluate_in_frame(int frame_id, const std::string& expr, svalue_t* out, std::string& err,
-                       bool* wrote_back = nullptr, bool* timed_out = nullptr);
-bool lpc_value_is_true(const svalue_t* v);
-djson evaluate_request(const djson& args, std::string& err, bool* invalidated = nullptr);
-djson evaluate_object_request(const djson& args, std::string& err, bool* invalidated = nullptr);
-void eval_cache_clear();
-void eval_cache_evict_program(const program_t* prog);
-void eval_cache_on_program_loaded(const program_t* prog);
+djson evaluate_request(const djson& args, std::string& err);
 // "0x..." memory reference for a bytecode address in `prog`.
 std::string instruction_reference(program_t* prog, const char* addr);
 void program_ids_forget(const program_t* prog);

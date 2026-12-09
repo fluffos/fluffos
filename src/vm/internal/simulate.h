@@ -60,10 +60,6 @@ object_t* hook_get_restrict_destruct();
 void hook_set_restrict_destruct(object_t*);
 int hook_get_num_objects_this_thread();
 void hook_set_num_objects_this_thread(int);
-int hook_get_num_error();
-void hook_set_num_error(int);
-int hook_get_num_mudlib_error();
-void hook_set_num_mudlib_error(int);
 
 void print_svalue(svalue_t*);
 void do_write(svalue_t*);

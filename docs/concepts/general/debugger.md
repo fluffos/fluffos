@@ -8,7 +8,7 @@ speaking the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-
 (DAP) with standard `Content-Length` framing — the same protocol VS Code,
 `nvim-dap`, and many other editors use natively. When enabled, a debugger
 client can attach to a running driver, set breakpoints in mudlib source
-files, single-step LPC execution, evaluate expressions, inspect disassembly,
+files, single-step LPC execution, inspect expressions (hover), inspect disassembly,
 and inspect (and edit) the call stack, local variables, and any loaded
 object.
 
@@ -73,23 +73,17 @@ See [Configuration](/driver/config) for the full option reference
   e.g. `>= 3` or `% 2`; a bare number means `>= N`. Breakpoints work inside
   `#include`d header files too, not just the top-level source file, and
   follow their code when a file is hot-reloaded with `recompile_object()`.
-- A breakpoint can carry an LPC **condition** (stop only when it is true)
-  or be a **logpoint** (`sum is {a + b}` prints to the debug console without
-  stopping). Both are evaluated in the hitting frame on first hit (since a
-  pending breakpoint's program may not be loaded yet); if a condition or
-  logpoint fails to compile or errors at run time, the VM stops with reason
-  "exception" and reports the diagnostic.
+  Expression conditions (`condition`) and logpoints (`logMessage`) are
+  currently disabled (rejected as unverified with a disabled diagnostic) and
+  tracked for a follow-up release.
 - **Function breakpoints** stop at the first line of a named function:
   `create` (every program that defines it) or `/std/room::create` (that
   program only). They bind to files loaded later, too.
-- **Evaluate** (watch expressions, the debug console, hover) runs an LPC
-  expression in the stopped frame: the object's globals (private ones
-  included), its functions, efuns and simul_efuns, and the frame's arguments
-  and locals, which an assignment writes back (`i = 5`). Hover resolves
-  plain variables and side-effect-free member/index paths (`arr[0]`,
-  `m["k"]`, `m.k`, `ob->var`) without executing code (works even with
-  `debugger eval : 0`). `fluffos/eval` (and `evaluate` without a
-  `frameId`) also evaluates expressions against loaded objects while running.
+- **Hover inspection**: while paused, DAP `evaluate` with `context: "hover"`
+  resolves plain variables and side-effect-free member/index paths (`arr[0]`,
+  `m["k"]`, `m.k`, `ob->var`) without executing code. Compiled expression
+  evaluation (`watch` / `repl` / default `evaluate`, and `fluffos/eval`) is
+  currently disabled and tracked for a follow-up release.
 - **Disassembly**: stack frames carry `instructionPointerReference`; DAP
   `disassemble` renders bytecode windows around an address, and `next` /
   `stepIn` with `granularity: "instruction"` step one opcode at a time.
@@ -108,8 +102,7 @@ See [Configuration](/driver/config) for the full option reference
   including object variables — always shows real names.)
 - Values can be edited while stopped (DAP `setVariable`): frame arguments
   and locals, object variables, array elements, and mapping values accept a
-  new integer, float, or double-quoted string literal. For anything else,
-  assign through evaluate (`m["key"] = ({ 1, 2 })`).
+  new integer, float, or double-quoted string literal.
 
 ## Connecting from an editor
 
@@ -156,17 +149,13 @@ void process_order(mapping order) {
 
 The debugger operates at driver level: it can read and write any object's
 variables regardless of mudlib `valid_read`/`valid_write` policy (see
-`setVariable` above), and evaluate, conditions and logpoints execute
-arbitrary LPC as the stopped object. Treat `debugger port` like a root shell
+`setVariable` above), and read mudlib source files directly. Treat `debugger port` like a root shell
 on the mudlib:
 
 - Leave it disabled (the default) on production/shared servers.
 - Prefer loopback-only binding plus an SSH tunnel over exposing it
   directly, even with a password set.
 - Rotate `debugger password` like any other credential.
-- `debugger eval : 0` turns off evaluate, conditions and logpoints, for
-  inspection without code execution (hover still inspects plain variables
-  and member/index paths).
 - Your master object decides who may attach:
   [valid_debugger](/apply/master/valid_debugger) is required, and is the
   place for an IP allowlist, logging or rate-limiting on top of the password
@@ -177,7 +166,7 @@ on the mudlib:
 
 ## See Also
 
-- [Configuration](/driver/config) — the `debugger port` / `debugger eval` /
+- [Configuration](/driver/config) — the `debugger port` /
   `debugger address` / `debugger password` options
 - [valid_debugger](/apply/master/valid_debugger) — the master's say over who
   may attach

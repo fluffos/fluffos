@@ -741,14 +741,7 @@ vm::Value check_all_blocks(int flag) {
     mark_hooks();
     mark_dns_requests();
     mark_promise_queue();
-    {
-      lpc_debugger_mark_values([](svalue_t* sv) { mark_svalue(sv); });
-      lpc_debugger_mark_programs([](program_t* p) {
-        if (p) {
-          p->extra_ref++;
-        }
-      });
-    }
+    lpc_debugger_mark_values([](svalue_t* sv) { mark_svalue(sv); });
 #ifdef PACKAGE_FFI
     mark_ffi();
 #endif

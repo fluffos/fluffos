@@ -50,17 +50,12 @@ void lpc_debugger_on_error(const char* err, int caught);
 // breakpoint-address invalidation.
 void lpc_debugger_on_program_loaded(program_t* prog);
 void lpc_debugger_on_program_freed(program_t* prog);
-void lpc_debugger_on_program_replaced(program_t* old_prog);
 void lpc_debugger_on_eval_exit();
 
 // Values the debugger holds references to outside the object graph (the
-// compound values setVariable displaced and eval-result pins), for the
-// Debug-build ref-count checker's mark phase (packages/develop/checkmemory.cc).
+// compound values setVariable displaced), for the Debug-build ref-count
+// checker's mark phase (packages/develop/checkmemory.cc).
 void lpc_debugger_mark_values(void (*mark)(struct svalue_t*));
-// Mark any program_t* held by the debugger (e.g. eval_cache) for check_memory().
-void lpc_debugger_mark_programs(void (*mark)(program_t*));
-// Notify debugger when an object is destructed so stale eval_cache entries can be evicted.
-void lpc_debugger_on_object_destructed(struct object_t* ob);
 
 // async/await (DESIGN.md section 18.2, M2). `await` parks the running async
 // body off the control stack and resumes it later, so a step over an await

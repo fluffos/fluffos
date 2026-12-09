@@ -19,10 +19,6 @@ ScratchString* rule_identifier_defined_name(ident_hash_elem_t* ihe) {
 }
 
 parse_node_t* rule_modifier_change(LPC_INT modifiers) {
-  if (g_compile.debugger_eval && g_compile.debugger_eval_started) {
-    yyerror("Illegal to change modifiers inside debugger expression.");
-    return nullptr;
-  }
   if (!modifiers) {
     yyerror("modifier list may not be empty.");
   }

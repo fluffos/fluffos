@@ -13,7 +13,6 @@
 #include "vm/internal/base/efun_args.h"
 #include "vm/internal/base/machine.h"
 #include "vm/internal/eval_limit.h"
-#include "vm/internal/hooks.h"
 #include "vm/internal/master.h"
 #include "vm/internal/otable.h"
 #include "vm/internal/simulate.h"
@@ -83,8 +82,8 @@ djson capabilities() {
       {"supportsHitConditionalBreakpoints", true},
       {"supportsFunctionBreakpoints", true},
       {"supportsEvaluateForHovers", true},
-      {"supportsConditionalBreakpoints", true},
-      {"supportsLogPoints", true},
+      {"supportsConditionalBreakpoints", false},
+      {"supportsLogPoints", false},
       {"supportsDisassembleRequest", true},
       {"supportsSteppingGranularity", true},
       {"exceptionBreakpointFilters",
@@ -295,47 +294,9 @@ bool handle_breakpoint_hit() {
 
   std::vector<int> const ids = it->second;
   std::vector<int> hit_bp_ids;
-  std::string bp_error;
-  bool hit_error = false;
-  bool const was_attached = s.attached;
-  int64_t const prev_deadline = s.bp_hit_deadline_ns;
-  s.bp_hit_deadline_ns = steady_now_ns() + kMaxNonStoppingBpEvalNs;
-  DEFER { s.bp_hit_deadline_ns = prev_deadline; };
-
-  bool eval_budget_spent = false;
   for (int id : ids) {
-    if (!s.stopped && !eval_budget_spent) {
-      if (outoftime && !hooks_eval_may_continue()) {
-        eval_budget_spent = true;
-      } else if (s.bp_hit_deadline_ns > 0 && steady_now_ns() >= s.bp_hit_deadline_ns) {
-        g_lpc_debug_poll_countdown = 1;
-        eval_budget_spent = true;
-      }
-    }
-    if (eval_budget_spent && breakpoint_needs_eval(id)) {
-      continue;
-    }
-    std::string err;
-    switch (breakpoint_hit(id, err)) {
-      case BpAction::kStop:
-        hit_bp_ids.push_back(id);
-        break;
-      case BpAction::kStopError:
-        bp_error = std::move(err);
-        hit_error = true;
-        break;
-      case BpAction::kSkip:
-        break;
-    }
-    if (was_attached && !s.attached) {
-      return false;
-    }
-    if (hit_error) {
-      s.last_error = bp_error;
-      s.last_error_caught = true;
-      enter_stopped("exception", nullptr, "Breakpoint condition failed",
-                    bp_error.empty() ? nullptr : bp_error.c_str());
-      return true;
+    if (breakpoint_hit_should_stop(id)) {
+      hit_bp_ids.push_back(id);
     }
   }
   if (!hit_bp_ids.empty()) {
@@ -573,25 +534,16 @@ void handle_request(const djson& msg) try {
   } else if (cmd == "evaluate") {
     if (s.stopped) {
       std::string err;
-      bool invalidated = false;
-      djson body = evaluate_request(args, err, &invalidated);
-      if (body.is_null()) {
-        send_response(msg, false, nullptr, err.c_str());
-      } else {
-        send_response(msg, true, std::move(body), nullptr);
-        maybe_send_invalidated(invalidated);
-      }
-    } else if (!s.in_hook && !(args.contains("frameId") && args["frameId"].is_number()) &&
-               json_str(args, "context", "") != "hover") {
-      std::string err;
-      djson body = evaluate_object_request(args, err, nullptr);
+      djson body = evaluate_request(args, err);
       if (body.is_null()) {
         send_response(msg, false, nullptr, err.c_str());
       } else {
         send_response(msg, true, std::move(body), nullptr);
       }
+    } else if (json_str(args, "context", "") == "hover") {
+      send_response(msg, false, nullptr, "hover evaluation is available while the VM is stopped");
     } else {
-      send_response(msg, false, nullptr, "evaluation is available while the VM is stopped");
+      send_response(msg, false, nullptr, "expression evaluation is disabled");
     }
   } else if (cmd == "exceptionInfo") {
     send_response(msg, true,
@@ -638,21 +590,7 @@ void handle_request(const djson& msg) try {
   } else if (cmd == "fluffos_files" || cmd == "fluffos/files") {
     send_response(msg, true, build_file_list(json_str(args, "path", "/")), nullptr);
   } else if (cmd == "fluffos_eval" || cmd == "fluffos/eval") {
-    if (!s.stopped && s.in_hook) {
-      send_response(msg, false, nullptr, "cannot evaluate while an instruction hook is active");
-    } else {
-      std::string err;
-      bool invalidated = false;
-      djson body = (s.stopped && args.contains("frameId") && args["frameId"].is_number())
-                       ? evaluate_request(args, err, &invalidated)
-                       : evaluate_object_request(args, err, &invalidated);
-      if (body.is_null()) {
-        send_response(msg, false, nullptr, err.c_str());
-      } else {
-        send_response(msg, true, std::move(body), nullptr);
-        maybe_send_invalidated(invalidated);
-      }
-    }
+    send_response(msg, false, nullptr, "expression evaluation is disabled");
   } else {
     send_response(msg, false, nullptr, "unsupported request");
   }
@@ -693,15 +631,6 @@ void invalidate_step_depth_cache() {
   s.step_depth_csp = nullptr;
   s.step_depth_cached = -1;
   s.step_depth_top_is_real = false;
-}
-
-void release_stop_pinned() {
-  auto& s = g_session;
-  for (auto& v : s.stop_pinned) {
-    free_svalue(&v, "debugger stop_pinned");
-  }
-  s.stop_pinned.clear();
-  s.stop_pinned_ptrs.clear();
 }
 
 void send_event(const char* event, djson body) {
@@ -790,7 +719,6 @@ void detach_client(bool close_socket) {
   invalidate_step_depth_cache();
   invalidate_bp_cache();
   s.pause_pending = false;
-  s.bp_hit_deadline_ns = 0;
   s.pause_reason = nullptr;
   s.pause_desc = nullptr;
   s.break_uncaught = false;
@@ -809,9 +737,7 @@ void detach_client(bool close_socket) {
   }
   s.handles.clear();
   s.handle_dedup.clear();
-  release_stop_pinned();
   release_displaced();
-  eval_cache_clear();  // frees programs only; runs no LPC
   s.prog_ids.clear();
   s.id_progs.clear();
   s.disasm_cache.clear();
@@ -898,7 +824,6 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
     s.resume = false;
     s.handles.clear();
     s.handle_dedup.clear();
-    release_stop_pinned();
     if (!saved_eval.outoftime && saved_eval.hook_state.exempt == 0) {
       uint64_t const fresh_us = max_eval_cost > 0 ? max_eval_cost : 1000000;
       constexpr uint64_t kMaxUsForNs = UINT64_MAX / 1000ull;
@@ -1080,27 +1005,8 @@ void lpc_debugger_on_program_loaded(program_t* prog) {
   if (!prog) {
     return;
   }
-  if (!dbg::g_session.eval_cache.empty()) {
-    dbg::eval_cache_on_program_loaded(prog);
-  }
   if (!dbg::g_session.bps.empty() || !dbg::g_session.fbps.empty()) {
     dbg::breakpoints_on_program_loaded(prog);
-  }
-}
-
-void lpc_debugger_on_object_destructed(object_t* ob) {
-  if (!ob || !ob->prog || dbg::g_session.eval_cache.empty()) {
-    return;
-  }
-  if ((ob->flags & O_CLONE) && ObjectTable::instance().children_count(ob->obname) > 1) {
-    return;
-  }
-  dbg::eval_cache_evict_program(ob->prog);
-}
-
-void lpc_debugger_on_program_replaced(program_t* old_prog) {
-  if (old_prog && !dbg::g_session.eval_cache.empty()) {
-    dbg::eval_cache_evict_program(old_prog);
   }
 }
 
@@ -1109,9 +1015,6 @@ void lpc_debugger_on_program_freed(program_t* prog) {
     return;
   }
   auto& s = dbg::g_session;
-  if (!s.eval_cache.empty()) {
-    dbg::eval_cache_evict_program(prog);
-  }
   if (!s.bp_by_prog.empty()) {
     dbg::breakpoints_on_program_freed(prog);
   }
@@ -1216,24 +1119,6 @@ void lpc_debugger_mark_values(void (*mark)(svalue_t*)) {
   }
   for (auto& v : dbg::g_session.displaced) {
     mark(&v);
-  }
-  for (auto& v : dbg::g_session.stop_pinned) {
-    mark(&v);
-  }
-  for (auto& v : dbg::g_session.saved_vm_values) {
-    mark(&v);
-  }
-}
-
-void lpc_debugger_mark_programs(void (*mark)(program_t*)) {
-  if (!mark) {
-    return;
-  }
-  for (const auto& [key, entry] : dbg::g_session.eval_cache) {
-    mark(entry.prog);
-  }
-  for (program_t* prog : dbg::g_session.active_eval_progs) {
-    mark(prog);
   }
 }
 

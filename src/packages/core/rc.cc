@@ -41,7 +41,7 @@ void f_set_config(vm::EfunArgs&, LPC_INT num, vm::Arg value) {
   if (num < 0 || num > RC_LAST_CONFIG_INT) {
     error("Bad 1st argument to set_config()\n");
   }
-  if (num == __RC_DEBUGGER_PORT__ || num == __RC_DEBUGGER_EVAL__) {
+  if (num == __RC_DEBUGGER_PORT__) {
     error("Cannot modify debugger configuration via set_config().\n");
   }
   if (num < RC_BASE_CONFIG_INT) {

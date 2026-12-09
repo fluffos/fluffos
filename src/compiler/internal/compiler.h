@@ -497,13 +497,6 @@ struct CompileState {
   // Structured diagnostics stream + one-shot context.
   std::vector<Diagnostic> diags;
   bool diags_quiet = false;
-  // Set only by the source debugger's expression evaluator
-  // (src/debugger/inspect.cc) while it compiles a watch/console expression
-  // into a program that inherits the stopped object's: inherited `private`
-  // (hidden) variables and functions are usable by name, so an expression can
-  // read anything the object's own code can. Cleared by the same caller.
-  bool debugger_eval = false;
-  bool debugger_eval_started = false;
   // Arena-backed like the Diagnostic they are moved into, so staging a
   // note costs no allocation. These are members of a global that outlives
   // any one compile, so they follow the documented stale-object rule:
@@ -662,7 +655,7 @@ program_t* compile_file(std::string_view source, const char*,
                         ScratchArena* arena = nullptr);
 
 void reset_function_blocks(void);
-void copy_variables(program_t*, int, bool direct = false);
+void copy_variables(program_t*, int);
 void copy_structures(const program_t*);
 int copy_functions(program_t*, int);
 void type_error(const char*, int);

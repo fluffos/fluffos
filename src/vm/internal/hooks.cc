@@ -405,7 +405,7 @@ void raw_timer_set(int64_t us) {
 #ifdef __linux__
   posix_eval_timer_set(us > 0 ? static_cast<uint64_t>(us) : 1);
 #else
-  outoftime = eval_limit_hard_deadline_expired() ? 1 : 0;
+  outoftime = 0;
 #endif
 }
 
@@ -1053,11 +1053,7 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
    * auto-detach limit, though it ran nothing. Skip it instead; the
    * exhaustion stays set and stops the enclosing handler at its next opcode.
    * (The same test the interpreter makes before each opcode.) */
-  if (eval_limit_hard_deadline_expired() ||
-      (g_hook_depth > 0 && outoftime && !hooks_eval_may_continue())) {
-    if (eval_limit_hard_deadline_expired()) {
-      outoftime = 1;
-    }
+  if (g_hook_depth > 0 && outoftime && !hooks_eval_may_continue()) {
     a->skipped++;
     pop_args();
     return HookRun::Skipped;
@@ -1164,10 +1160,7 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
     int64_t const left = budget - g_hook_allow_used;
     uncharged = left > 0 ? (h < left ? h : left) : 0;
     g_hook_allow_used += uncharged;
-    if (eval_limit_hard_deadline_expired()) {
-      outoftime = 1;
-      refresh_eval_active();
-    } else if (g_hook_caller_R >= 0) {
+    if (g_hook_caller_R >= 0) {
       int64_t const remaining = g_hook_caller_R - (h - uncharged);
       if (remaining > 0) {
         raw_timer_set(remaining);
@@ -1525,9 +1518,6 @@ void hooks_clear() {
 }
 
 bool hooks_eval_slowpath() {
-  if (eval_limit_hard_deadline_expired()) {
-    return false;
-  }
   if (g_hook_exempt) {
     int64_t const el = us_since(g_hook_t0);
     if (g_hook_caller_R < 0) {

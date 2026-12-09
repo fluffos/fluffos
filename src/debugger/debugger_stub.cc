@@ -16,15 +16,12 @@ void lpc_debugger_instruction_hook() {}
 void lpc_debugger_on_error(const char* /*err*/, int /*caught*/) {}
 void lpc_debugger_on_program_loaded(program_t* /*prog*/) {}
 void lpc_debugger_on_program_freed(program_t* /*prog*/) {}
-void lpc_debugger_on_program_replaced(program_t* /*old_prog*/) {}
 void lpc_debugger_on_eval_exit() {}
-void lpc_debugger_on_object_destructed(object_t* /*ob*/) {}
 int lpc_debugger_attached() { return 0; }
 void lpc_debugger_on_coroutine_parked(uint64_t /*id*/, intptr_t /*async_depth*/) {}
 void lpc_debugger_on_coroutine_resumed(uint64_t /*id*/) {}
 void lpc_debugger_on_coroutine_freed(uint64_t /*id*/) {}
 void lpc_debugger_mark_values(void (*/*mark*/)(svalue_t*)) {}
-void lpc_debugger_mark_programs(void (*/*mark*/)(program_t*)) {}
 void lpc_debugger_break() {}
 int lpc_debugger_wants_local_names() { return 0; }
 // Never called: nothing captures names when wants_local_names() is 0.

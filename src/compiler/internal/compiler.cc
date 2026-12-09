@@ -444,10 +444,8 @@ static const Diagnostic& capture_diagnostic(bool is_warning, const char* message
     } else if (void* scanner = lpc_lex_active_scanner()) {
       d.column = yyget_extra(scanner)->token_start_column + 1;
     }
-    if (!g_compile.debugger_eval) {
-      auto src_line = lpc_lex_current_source_line();
-      d.snippet.assign(src_line.data(), src_line.size());
-    }
+    auto src_line = lpc_lex_current_source_line();
+    d.snippet.assign(src_line.data(), src_line.size());
   }
   d.notes = std::move(compiler_pending_notes);
   compiler_pending_notes.clear();
@@ -706,26 +704,26 @@ static void fix_class_type(int* t, const program_t* from) {
  * It is very important that they are stored in the same order with the
  * same index.
  */
-void copy_variables(program_t* from, int type, bool direct) {
+void copy_variables(program_t* from, int type) {
   int i;
 
   for (i = 0; i < from->num_inherited; i++) {
     int t = DECL_MODIFY(type, from->inherit[i].type_mod);
 
     /* 'private' vars become 'hidden' */
-    if (!direct && (from->inherit[i].type_mod & DECL_PRIVATE)) {
+    if (from->inherit[i].type_mod & DECL_PRIVATE) {
       t = (t & ~DECL_PRIVATE) | DECL_HIDDEN;
     }
 
     t &= ~FUNC_VARARGS; /* for 'varargs inherit' */
 
-    copy_variables(from->inherit[i].prog, t, false);
+    copy_variables(from->inherit[i].prog, t);
   }
   for (i = 0; i < from->num_variables_defined; i++) {
     int t = DECL_MODIFY(from->variable_types[i], type);
 
     /* 'private' vars become 'hidden' */
-    if (!direct && (from->variable_types[i] & DECL_PRIVATE)) {
+    if (from->variable_types[i] & DECL_PRIVATE) {
       t = (t & ~DECL_PRIVATE) | DECL_HIDDEN;
     }
 
@@ -2402,8 +2400,8 @@ int validate_function_call(int f, parse_node_t* args) {
     pn = pn->r.expr;
   }
 
-  /* Make sure it isn't private (a debugger expression may: g_compile.debugger_eval) */
-  if ((funflags & DECL_HIDDEN) && !g_compile.debugger_eval) {
+  /* Make sure it isn't private */
+  if (funflags & DECL_HIDDEN) {
     yyerror("Illegal to call inherited private function '%s'", funp->funcname);
   }
 
@@ -2859,7 +2857,7 @@ void yyerror(const char* fmt, ...) {
   }
   report_compile_diagnostic(capture_diagnostic(/*is_warning=*/false, buf));
 #ifdef PACKAGE_MUDLIB_STATS
-  if (compiler_vm_context && !g_compile.debugger_eval) {
+  if (compiler_vm_context) {
     add_errors_for_file(current_file, 1);
   }
 #endif
@@ -3836,7 +3834,6 @@ static program_t* epilog(void) {
   clean_up_locals();
   free_unused_identifiers();
   end_new_file();
-  g_compile.debugger_eval_started = false;
 
   return prog;
 }
@@ -3847,7 +3844,6 @@ static program_t* epilog(void) {
 static bool prolog(std::string_view source, const char* name, void* scanner) {
   int i;
 
-  g_compile.debugger_eval_started = false;
   function_context.num_parameters = -1;
   num_parse_error = 0;
   num_parse_warn = 0;
@@ -3858,7 +3854,7 @@ static bool prolog(std::string_view source, const char* name, void* scanner) {
    * will be stored. A_LOCAL_NAMES is allocated only when debugger name
    * capture is active so normal compiles pay zero for it.
    */
-  bool const capture_local_names = lpc_debugger_wants_local_names() && !g_compile.debugger_eval;
+  bool const capture_local_names = lpc_debugger_wants_local_names() != 0;
   for (i = 0; i < NUMAREAS; i++) {
     if (i == A_LOCAL_NAMES && !capture_local_names) {
       mem_block[i].block = nullptr;
@@ -3888,7 +3884,7 @@ static bool prolog(std::string_view source, const char* name, void* scanner) {
   current_file_id = add_program_file(name, 1);
 
   // Consume-and-clear the fd BEFORE init_include_path(): a mid-compile
-  // master apply (e.g. debugger eval inside get_include_path()) could
+  // master apply (e.g. inside get_include_path()) could
   // otherwise clear prolog_source_is_fd before prolog() consumes it.
   bool const use_fd = prolog_source_is_fd;
   int const fd = prolog_source_fd;
@@ -4003,7 +3999,6 @@ static void clean_parser() {
   uninitialize_parser();
   clean_up_locals();
   free_unused_identifiers();
-  g_compile.debugger_eval_started = false;
 }
 
 char* the_file_name(const char* name) {
@@ -4051,8 +4046,8 @@ static int string_case_compare(const void* c1, const void* c2) {
   }
   size_t const nstrings = mem_block[A_STRINGS].current_size / sizeof(char*);
   auto str_key = [nstrings](const parse_node_t* n) -> LPC_INT {
-    if (n->kind == NODE_CASE_STRING && n->r.number > 0 &&
-        static_cast<size_t>(n->r.number) < nstrings) {
+    if (n->kind == NODE_CASE_STRING && n->r.number >= 0 &&
+        static_cast<size_t>(n->r.number) < nstrings && PROG_STRING(n->r.number) != nullptr) {
       return reinterpret_cast<POINTER_INT>(PROG_STRING(n->r.number));
     }
     return 0;
@@ -4111,6 +4106,9 @@ void prepare_cases(parse_node_t* pn, int start) {
     }
   }
   if (!valid_cases) {
+    if (!num_parse_error) {
+      yyerror("Mixed case label list not allowed");
+    }
     pn->v.expr = nullptr;
     mem_block[A_CASES].current_size = start;
     return;

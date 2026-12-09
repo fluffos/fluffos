@@ -15,8 +15,6 @@
 #include <unordered_set>
 
 #include "vm/internal/base/machine.h"
-#include "vm/internal/eval_limit.h"
-#include "vm/internal/hooks.h"
 #include "vm/internal/otable.h"
 #include "vm/internal/simulate.h"
 
@@ -35,20 +33,6 @@ std::string_view strip_ext_view(std::string_view s) {
     s.remove_suffix(2);
   }
   return s;
-}
-
-bool non_stopping_bp_budget_exhausted(const Session& s) {
-  if (s.stopped || !s.in_hook) {
-    return false;
-  }
-  if (outoftime && !hooks_eval_may_continue()) {
-    return true;
-  }
-  if (s.bp_hit_deadline_ns > 0 && steady_now_ns() >= s.bp_hit_deadline_ns) {
-    g_lpc_debug_poll_countdown = 1;
-    return true;
-  }
-  return false;
 }
 
 void collect_prog_rec(program_t* p, std::unordered_set<program_t*>& out, const program_t* skip) {
@@ -649,74 +633,6 @@ void collect_changed_source_bp_events(const std::unordered_set<std::string>& can
   }
 }
 
-// A logpoint message as an LPC template literal: `{expr}` interpolates,
-// `{{`/`}}` escape literal braces, and everything else is literal text.
-std::string logpoint_expression(const std::string& msg) {
-  size_t const n = msg.size();
-  std::vector<size_t> next_close;
-  if (msg.find('{') != std::string::npos) {
-    next_close.assign(n + 1, n);
-    size_t dq1 = n;
-    size_t dq2 = n;
-    size_t sq1 = n;
-    size_t sq2 = n;
-    for (size_t p = n; p-- > 0;) {
-      char const ch = msg[p];
-      if (ch == '}') {
-        next_close[p] = p;
-      } else if (ch == '"') {
-        next_close[p] = (dq1 < n) ? next_close[dq1 + 1] : n;
-      } else if (ch == '\'') {
-        next_close[p] = (sq1 < n) ? next_close[sq1 + 1] : n;
-      } else if (ch == '{') {
-        size_t const inner = next_close[p + 1];
-        next_close[p] = (inner < n) ? next_close[inner + 1] : n;
-      } else {
-        next_close[p] = next_close[p + 1];
-      }
-      size_t const dq0 = (ch == '"') ? p : (ch == '\\' ? dq2 : dq1);
-      dq2 = dq1;
-      dq1 = dq0;
-      size_t const sq0 = (ch == '\'') ? p : (ch == '\\' ? sq2 : sq1);
-      sq2 = sq1;
-      sq1 = sq0;
-    }
-  }
-
-  std::string e = "`";
-  for (size_t i = 0; i < n; i++) {
-    char const c = msg[i];
-    if (c == '{') {
-      if (i + 1 < n && msg[i + 1] == '{') {
-        e += '{';
-        i++;
-        continue;
-      }
-      size_t const close_pos = next_close[i + 1];
-      if (close_pos < n) {
-        e += "${";
-        e.append(msg, i + 1, close_pos - i - 1);
-        e += '}';
-        i = close_pos;
-        continue;
-      }
-    } else if (c == '}' && i + 1 < n && msg[i + 1] == '}') {
-      e += '}';
-      i++;
-      continue;
-    }
-    if (c == '`' || c == '\\' || c == '$') {
-      e += '\\';
-    }
-    if (c == '\n') {
-      e += "\\n";
-      continue;
-    }
-    e += c;
-  }
-  return e + "`";
-}
-
 }  // namespace
 
 std::string canonical_lpc_path(const char* path) {
@@ -848,26 +764,13 @@ djson set_breakpoints_request(const djson& args, std::string* err) {
       if (req.hit_condition.size() > kMaxHitConditionBytes) {
         bp.hit_condition_valid = false;
         bp_err = "hitCondition exceeds maximum length";
-      } else if (req.condition.size() > kMaxBpExprBytes) {
+      } else if (!req.condition.empty() || !req.log_message.empty()) {
         bp.hit_condition_valid = false;
-        bp_err = "condition exceeds maximum length";
-      } else if (req.log_message.size() > kMaxBpExprBytes) {
-        bp.hit_condition_valid = false;
-        bp_err = "logMessage exceeds maximum length";
+        bp_err = "conditions and logpoints are disabled";
       } else {
         bp.hit_condition = req.hit_condition;
-        bp.condition = req.condition;
-        bp.log_message = req.log_message;
         bp.hit_condition_valid =
             parse_hit_condition(bp.hit_condition, bp.hit_op, bp.hit_n, bp_err);
-        if (bp.hit_condition_valid && (!bp.condition.empty() || !bp.log_message.empty()) &&
-            !CONFIG_INT(__RC_DEBUGGER_EVAL__)) {
-          bp.hit_condition_valid = false;
-          bp_err = "conditions and logpoints are disabled ('debugger eval : 0')";
-        }
-        if (bp.hit_condition_valid && !bp.log_message.empty()) {
-          bp.compiled_log_expr = logpoint_expression(bp.log_message);
-        }
       }
       hit_errs.push_back(bp.hit_condition_valid ? "" : bp_err);
       list.push_back(std::move(bp));
@@ -954,9 +857,9 @@ djson set_function_breakpoints_request(const djson& args, std::string* err) {
       } else if (raw_hit.size() > kMaxHitConditionBytes) {
         fb.bp.hit_condition_valid = false;
         bp_err = "hitCondition exceeds maximum length";
-      } else if (raw_cond.size() > kMaxBpExprBytes) {
+      } else if (!raw_cond.empty()) {
         fb.bp.hit_condition_valid = false;
-        bp_err = "condition exceeds maximum length";
+        bp_err = "conditions are disabled";
       } else {
         fb.name = std::move(raw_name);
         size_t const sep = fb.name.rfind("::");
@@ -967,14 +870,8 @@ djson set_function_breakpoints_request(const djson& args, std::string* err) {
           fb.fn = fb.name;
         }
         fb.bp.hit_condition = std::move(raw_hit);
-        fb.bp.condition = std::move(raw_cond);
         fb.bp.hit_condition_valid =
             parse_hit_condition(fb.bp.hit_condition, fb.bp.hit_op, fb.bp.hit_n, bp_err);
-        if (fb.bp.hit_condition_valid && !fb.bp.condition.empty() &&
-            !CONFIG_INT(__RC_DEBUGGER_EVAL__)) {
-          fb.bp.hit_condition_valid = false;
-          bp_err = "conditions are disabled ('debugger eval : 0')";
-        }
         if (fb.fn.empty()) {
           fb.bp.hit_condition_valid = false;
           bp_err = "expected a function name, or path::function";
@@ -1017,83 +914,6 @@ djson set_function_breakpoints_request(const djson& args, std::string* err) {
 bool is_function_breakpoint(int bp_id) {
   auto it = g_session.bp_by_id.find(bp_id);
   return it != g_session.bp_by_id.end() && it->second && it->second->is_function;
-}
-
-bool breakpoint_needs_eval(int bp_id) {
-  auto it = g_session.bp_by_id.find(bp_id);
-  return it != g_session.bp_by_id.end() && it->second &&
-         (!it->second->condition.empty() || !it->second->log_message.empty());
-}
-
-BpAction breakpoint_hit(int bp_id, std::string& err) {
-  auto& s = g_session;
-  auto it = s.bp_by_id.find(bp_id);
-  if (it == s.bp_by_id.end() || !it->second) {
-    return BpAction::kStop;  // shouldn't happen; fail open rather than never stopping
-  }
-  // Copy fields locally before evaluate_in_frame(), which can run LPC or
-  // overflow outq -> close_client_now() -> breakpoints_clear_all().
-  std::string const cond = it->second->condition;
-  std::string const log_msg = it->second->log_message;
-  std::string log_expr = it->second->compiled_log_expr;
-  bool const was_attached = s.attached;
-
-  if (!cond.empty()) {
-    if (non_stopping_bp_budget_exhausted(s)) {
-      return BpAction::kSkip;
-    }
-    svalue_t v{};
-    bool eval_timed_out = false;
-    if (!evaluate_in_frame(0, cond, &v, err, nullptr, &eval_timed_out)) {
-      if (err == "breakpoint evaluation budget exhausted" ||
-          (eval_timed_out && !s.stopped && s.in_hook && outoftime && !hooks_eval_may_continue())) {
-        return BpAction::kSkip;
-      }
-      err = "breakpoint condition `" + cond + "`: " + err;
-      return BpAction::kStopError;
-    }
-    bool const holds = lpc_value_is_true(&v);
-    free_svalue(&v, "breakpoint condition");
-    if (was_attached && !s.attached) {
-      return BpAction::kSkip;
-    }
-    if (!holds) {
-      return BpAction::kSkip;
-    }
-  }
-  if (!s.bp_by_id.count(bp_id)) {
-    return BpAction::kSkip;
-  }
-  if (!breakpoint_hit_should_stop(bp_id)) {
-    return BpAction::kSkip;
-  }
-  if (!log_msg.empty()) {
-    if (non_stopping_bp_budget_exhausted(s)) {
-      return BpAction::kSkip;
-    }
-    if (log_expr.empty()) {
-      log_expr = logpoint_expression(log_msg);
-    }
-    svalue_t v{};
-    bool eval_timed_out = false;
-    if (!evaluate_in_frame(0, log_expr, &v, err, nullptr, &eval_timed_out)) {
-      if (err == "breakpoint evaluation budget exhausted" ||
-          (eval_timed_out && !s.stopped && s.in_hook && outoftime && !hooks_eval_may_continue())) {
-        return BpAction::kSkip;
-      }
-      err = "logpoint `" + log_msg + "`: " + err;
-      return BpAction::kStopError;
-    }
-    std::string line =
-        v.type == T_STRING ? std::string(v.u.string, SVALUE_STRLEN(&v)) : std::string("?");
-    free_svalue(&v, "logpoint");
-    if (was_attached && !s.attached) {
-      return BpAction::kSkip;
-    }
-    send_event("output", {{"category", "console"}, {"output", line + "\n"}});
-    return BpAction::kSkip;
-  }
-  return BpAction::kStop;
 }
 
 bool breakpoint_hit_should_stop(int bp_id) {

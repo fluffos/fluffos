@@ -157,9 +157,7 @@ extern int max_eval_error;
  *   a catch cannot swallow it). Only the owner of the exhausted budget clears
  *   it: eval_budget_reset() raw-clears max_eval_error and outoftime and is
  *   only used at boundaries where no caller's timer stays live across it (the
- *   promise drain for a turn's deliveries in promise.cc, and isolated
- *   debugger evaluations in src/debugger/inspect.cc wrapped in
- *   eval_limit_save()/eval_limit_restore()). An outermost hook_call() clears
+ *   promise drain for a turn's deliveries in promise.cc). An outermost hook_call() clears
  *   only max_eval_error directly and relies on raw_timer_set()
  *   (posix_eval_timer_set()) to atomically drain/clear outoftime when
  *   re-arming the caller's timer (never raw-clearing outoftime under unmasked
@@ -191,21 +189,6 @@ extern refed_t* lv_parent;
 /* Drop the temporary container a member lvalue parked (see interpret.cc);
  * only safe when no store is in flight, e.g. from check_memory(). */
 void release_parked_lvalue_owner();
-
-/* Saved VM transient state around debugger expression evaluation (so stopping
- * between opcodes -- e.g. F_EXPAND_VARARGS or F_MEMBER_LVALUE -- and running
- * an eval doesn't corrupt the paused frame's registers). */
-struct DebugEvalVmState {
-  int num_varargs;
-  int lv_owner_type;
-  refed_t* lv_owner;
-  const char* lv_owner_str;
-  int lv_parent_type;
-  refed_t* lv_parent;
-  svalue_t parked_owner;
-};
-void debug_eval_save_vm_state(DebugEvalVmState* out);
-void debug_eval_restore_vm_state(DebugEvalVmState* in);
 
 void kill_ref(ref_t*);
 ref_t* make_ref(void);

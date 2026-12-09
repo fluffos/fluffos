@@ -64,12 +64,6 @@ bool rule_inheritence(parse_node_t** result_node, int type_mod,
     inherit_file_source.clear();
     return true;
   }
-  if (g_compile.debugger_eval && g_compile.debugger_eval_started) {
-    yyerror("Illegal to inherit inside debugger expression.");
-    inherit_file = 0;
-    inherit_file_source.clear();
-    return true;
-  }
 
   /* master::inherit_program(from, path, priv) -- the master may redirect
      the inheritance to another file (string return), supply the inherited
@@ -81,7 +75,7 @@ bool rule_inheritence(parse_node_t** result_node, int type_mod,
   ScratchString inherit_path(*inherit_file_name);
   std::string inline_source;
   bool have_inline_source = false;
-  if (compiler_vm_context && master_ob && !g_compile.debugger_eval) {
+  if (compiler_vm_context && master_ob) {
     push_malloced_string(add_slash(main_file_name()));
     push_malloced_string(string_copy(inherit_path.c_str(), "inherit_program"));
     push_number((type_mod & DECL_PRIVATE) ? 1 : 0);
@@ -141,7 +135,7 @@ bool rule_inheritence(parse_node_t** result_node, int type_mod,
 
   /* The following has to come before copy_vars - Sym */
   copy_structures(ob->prog);
-  copy_variables(ob->prog, type_mod, g_compile.debugger_eval);
+  copy_variables(ob->prog, type_mod);
   initializer = copy_functions(ob->prog, type_mod);
   if (initializer >= 0) {
     parse_node_t *node, *newnode;
@@ -172,13 +166,6 @@ LPC_INT rule_func_type(LPC_INT type, LPC_INT optional_star, const ScratchString*
 #ifdef SENSIBLE_MODIFIERS
   int acc_mod;
 #endif
-  if (g_compile.debugger_eval) {
-    if (g_compile.debugger_eval_started) {
-      yyerror("Illegal to declare functions inside debugger expression.");
-    } else if (*identifier == "__dbg_eval") {
-      g_compile.debugger_eval_started = true;
-    }
-  }
   pending_func_decl_line = current_line_base + current_line;
   func_present = 1;
   flags = PACKED_TYPE_MODS(type);
@@ -419,10 +406,6 @@ void rule_func(parse_node_t** function, LPC_INT type, LPC_INT optional_star, con
 
 ident_hash_elem_t* rule_define_class(LPC_INT* classname_idx_out, const ScratchString* class_name) {
   ident_hash_elem_t* ihe;
-
-  if (g_compile.debugger_eval && g_compile.debugger_eval_started) {
-    yyerror("Illegal to define class inside debugger expression.");
-  }
 
   ihe = find_or_add_ident(PROG_STRING(*classname_idx_out = store_prog_string(class_name)),
                           FOA_GLOBAL_SCOPE);

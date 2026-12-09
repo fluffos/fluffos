@@ -120,12 +120,7 @@ void init_posix_timers(void) {
 void posix_eval_timer_set(uint64_t micros) {
   constexpr uint64_t kMaxUsForNs = std::numeric_limits<uint64_t>::max() / 1000ull;
   uint64_t const requested_ns = (micros < kMaxUsForNs ? micros : kMaxUsForNs) * 1000ull;
-  uint64_t clamped_ns = requested_ns;
-  if (!eval_limit_clamp_timer_ns(requested_ns, &clamped_ns)) {
-    posix_eval_timer_restore_ns(0, &outoftime, 1);
-    return;
-  }
-  posix_eval_timer_restore_ns(clamped_ns, &outoftime, 0);
+  posix_eval_timer_restore_ns(requested_ns, &outoftime, 0);
 }
 
 /* Return the number of microseconds remaining on the eval_timer */

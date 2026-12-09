@@ -478,8 +478,26 @@ async function verifyMasterSetVariable(c, localsScope, telnet, bpLine) {
   await verifyMasterStepAndContinue(c, telnet, bpLine);
 }
 
+function isDisabledError(res) {
+  return Boolean(res && !res.success && String(res.message).includes("disabled"));
+}
+
+function isRejectedDisabledBp(res) {
+  const bp = firstBp(res);
+  return Boolean(bp && !bp.verified && String(bp.message).includes("disabled"));
+}
+
+function hasExpectedEvalCaps(body) {
+  return body.supportsConditionalBreakpoints === false && body.supportsLogPoints === false;
+}
+
 function hasInitFilters(init) {
-  return isSuccessBody(init) && Array.isArray(init.body.exceptionBreakpointFilters);
+  return (
+    isSuccessBody(init) &&
+    Array.isArray(init.body.exceptionBreakpointFilters) &&
+    hasExpectedEvalCaps(init.body) &&
+    init.body.supportsEvaluateForHovers === true
+  );
 }
 
 function isBpVerifiedAt(bp0, bpLine) {
@@ -560,7 +578,7 @@ async function testRunningIntrospection(c, port) {
   check("fluffos/objects slash alias returns matching objects", listsMasterObject(slashObj));
 
   const runEval = await c.request("fluffos/eval", { expression: "6 * 7" });
-  check("fluffos/eval evaluates while running", hasEvalResult(runEval, "42"), JSON.stringify(runEval));
+  check("fluffos/eval reports disabled", isDisabledError(runEval), JSON.stringify(runEval));
 
   const src = await c.request("source", { path: "/single/master.lpc" });
   check("source returns real file content", hasSourceText(src, "object connect()"));
@@ -665,29 +683,12 @@ async function checkHoverValues(ev) {
   check("hover never evaluates an expression", !h2.success, JSON.stringify(h2));
 }
 
-async function checkEvalExpressions(ev) {
-  const e1 = await ev("a + b");
-  check("evaluate an expression over the arguments", hasEvalResult(e1, "5"), JSON.stringify(e1));
-
-  const e2 = await ev("secret + stop + 1");
-  check("evaluate reads object globals, private ones included", hasEvalResult(e2, "8"), JSON.stringify(e2));
-
-  const e3 = await ev("query_parked_result() + 1");
-  check("evaluate calls the object's own functions", hasEvalResult(e3, "1"), JSON.stringify(e3));
-
-  const e4 = await ev("no_such_variable + 1");
-  check("a compile error comes back as the message", !e4.success && /no_such_variable|[Uu]ndefined/.test(e4.message || ""), JSON.stringify(e4));
-
-  const e5 = await ev("error(\"dap-smoke eval boom\")");
-  check("a runtime error comes back as the message", !e5.success && String(e5.message).includes("dap-smoke eval boom"), JSON.stringify(e5));
-}
-
 async function checkMemoryCleanAfterEval(ctx) {
   ctx.out = "";
   ctx.telnet.write("eval return \"/clone/dap_fixture\"->check_mem_clean()\r\n");
   const got = await waitFor(() => ctx.out.includes("Result = "), 10000);
   const clean = got && ctx.out.includes("Result = \"\"");
-  check("check_memory reports clean refs after evaluate cache activity", clean, ctx.out.slice(-200));
+  check("check_memory reports clean refs after debugger session activity", clean, ctx.out.slice(-200));
 }
 
 async function testFixtureEvaluateAndHover(ctx) {
@@ -696,18 +697,21 @@ async function testFixtureEvaluateAndHover(ctx) {
   ctx.runCaller();
   const inAdd = await waitEvent(c, "stopped", 15000);
   const fe = await fetchTopFrame(c);
-  check("stops in add() for evaluation", inAdd && frameStartsWith(fe, "add ("), JSON.stringify(fe));
+  check("stops in add() for hover and disassembly", inAdd && frameStartsWith(fe, "add ("), JSON.stringify(fe));
 
   const ev = (expr, mode) => c.request("evaluate", { expression: expr, frameId: fe.id, context: mode || "watch" });
-  await checkEvalExpressions(ev);
   await checkHoverValues(ev);
 
-  const e6 = await ev("a = 40", "repl");
-  check("an assignment in the console writes the argument", hasEvalResult(e6, "40"), JSON.stringify(e6));
+  const eWatch = await ev("a + b", "watch");
+  check("watch evaluate reports disabled", isDisabledError(eWatch), JSON.stringify(eWatch));
+  const eRepl = await ev("a = 40", "repl");
+  check("repl evaluate reports disabled", isDisabledError(eRepl), JSON.stringify(eRepl));
+
+  await testDisassemblyWindow(ctx, fe, ctx.fixLine("DAP_STEP_INTO_TARGET"));
 
   await c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [] });
   await c.request("continue", { threadId: 1 });
-  check("the resumed code uses the written value", await waitFor(() => ctx.out.includes("Result = 430"), 10000), ctx.out.slice(-200));
+  check("the resumed code completes with normal value", await waitFor(() => ctx.out.includes("Result = 50"), 10000), ctx.out.slice(-200));
 
   await checkMemoryCleanAfterEval(ctx);
 }
@@ -769,57 +773,22 @@ async function testDisassemblyWindow(ctx, fc, target) {
   await verifyDisassembleEdges(c, ip, target);
 }
 
-function hasOutputText(c, expected) {
-  return c.msgs.some((m) => m.type === "event" && m.event === "output" && m.body.output === expected);
-}
-
-async function checkSingleLogpoint(ctx, target, logMessage, expectedOut, label) {
+async function testConditionsAndLogpointsDisabled(ctx) {
   const c = ctx.c;
-  await ctx.setBp({ line: target, logMessage: logMessage });
-  ctx.runCaller();
-  const logged = await waitFor(() => hasOutputText(c, expectedOut), 10000);
-  const logStop = c.msgs.find((m) => m.type === "event" && m.event === "stopped");
-  check(label, logged && !logStop, JSON.stringify(c.msgs.filter((m) => m.type === "event").map((m) => [m.event, m.body && m.body.output])));
-  await waitFor(() => ctx.out.includes("Result = 50"), 10000);
-}
-
-async function testFalseAndTrueConditions(ctx, target) {
-  const c = ctx.c;
-  await ctx.setBp({ line: target, condition: "a == 99" });
-  ctx.runCaller();
-  const noStop = await waitEvent(c, "stopped", 3000);
-  const completed = await waitFor(() => ctx.out.includes("Result = 50"), 10000);
-  check("a false condition does not stop", noStop === null && completed, JSON.stringify(noStop));
-
-  await ctx.setBp({ line: target, condition: "a == 2 && b == 3" });
-  ctx.runCaller();
-  const condStop = await waitEvent(c, "stopped", 15000);
-  const fc = await fetchTopFrame(c);
-  check("a true condition stops", stoppedWithReason(condStop, "breakpoint") && frameStartsWith(fc, "add ("), JSON.stringify(condStop));
-
-  await testDisassemblyWindow(ctx, fc, target);
-  await c.request("continue", { threadId: 1 });
-  await waitFor(() => ctx.out.includes("Result = 50"), 10000);
-}
-
-async function testBrokenCondition(ctx, target) {
-  const c = ctx.c;
-  await ctx.setBp({ line: target, condition: "no_such_thing > 1" });
-  ctx.runCaller();
-  const badStop = await waitEvent(c, "stopped", 15000);
-  const badOk = stoppedWithReason(badStop, "exception") && String(badStop.body.text).includes("no_such_thing");
-  check("a broken condition stops and says why", badOk, JSON.stringify(badStop));
-  await c.request("continue", { threadId: 1 });
-  await waitFor(() => ctx.out.includes("Result = 50"), 10000);
-}
-
-async function testConditionAndLogpoints(ctx) {
   const target = ctx.fixLine("DAP_STEP_INTO_TARGET");
-  await testFalseAndTrueConditions(ctx, target);
-  await testBrokenCondition(ctx, target);
-  await checkSingleLogpoint(ctx, target, "add({a}, {b})", "add(2, 3)\n", "a logpoint logs its interpolated message and does not stop");
-  await checkSingleLogpoint(ctx, target, "x={{ok}} {sprintf(\"{%d}\", a)}", "x={ok} {2}\n", "logpoint handles escaped braces and quoted braces in expressions");
-  await ctx.c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [] });
+  const condRes = await ctx.setBp({ line: target, condition: "a == 2" });
+  check("conditional breakpoint is rejected as disabled", isRejectedDisabledBp(condRes), JSON.stringify(condRes.body));
+
+  const logRes = await ctx.setBp({ line: target, logMessage: "add(a, b)" });
+  check("logpoint is rejected as disabled", isRejectedDisabledBp(logRes), JSON.stringify(logRes.body));
+
+  const fbpRes = await c.request("setFunctionBreakpoints", { breakpoints: [{ name: "add", condition: "1" }] });
+  check("conditional function breakpoint is rejected as disabled", isRejectedDisabledBp(fbpRes), JSON.stringify(fbpRes.body));
+
+  await c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [] });
+  await c.request("setFunctionBreakpoints", { breakpoints: [] });
+  ctx.runCaller();
+  check("caller completes after rejected conditions and logpoints", await waitFor(() => ctx.out.includes("Result = 50"), 10000), ctx.out.slice(-200));
 }
 
 async function writeStopAtPause(c, spinFrame) {
@@ -1012,7 +981,7 @@ function hasExited(proc) {
 async function runFixtureSuite(ctx) {
   await testFixtureStepping(ctx);
   await testFixtureEvaluateAndHover(ctx);
-  await testConditionAndLogpoints(ctx);
+  await testConditionsAndLogpointsDisabled(ctx);
   await testExceptionAndPauseAndFnBp(ctx);
   await testAsyncAndCoroutines(ctx);
 }

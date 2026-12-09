@@ -794,36 +794,6 @@ void release_parked_lvalue_owner() {
   parked_lvalue_owner = const0;
 }
 
-void debug_eval_save_vm_state(DebugEvalVmState* out) {
-  out->num_varargs = num_varargs;
-  out->lv_owner_type = lv_owner_type;
-  out->lv_owner = lv_owner;
-  out->lv_owner_str = lv_owner_str;
-  out->lv_parent_type = lv_parent_type;
-  out->lv_parent = lv_parent;
-  out->parked_owner = parked_lvalue_owner;
-
-  num_varargs = 0;
-  lv_owner_type = 0;
-  lv_owner = nullptr;
-  lv_owner_str = nullptr;
-  lv_parent_type = 0;
-  lv_parent = nullptr;
-  parked_lvalue_owner = const0;
-}
-
-void debug_eval_restore_vm_state(DebugEvalVmState* in) {
-  release_parked_lvalue_owner();
-  parked_lvalue_owner = in->parked_owner;
-  in->parked_owner = const0;
-  num_varargs = in->num_varargs;
-  lv_owner_type = in->lv_owner_type;
-  lv_owner = in->lv_owner;
-  lv_owner_str = in->lv_owner_str;
-  lv_parent_type = in->lv_parent_type;
-  lv_parent = in->lv_parent;
-}
-
 /* ||=, &&= and ??= keep their lvalue on the stack while the right-hand side
  * -- arbitrary LPC -- runs, and only then store through it. If that LPC drops
  * the last reference to the container the lvalue points into (`ga[0] ||=
@@ -1705,33 +1675,27 @@ void pop_control_stack() {
     function_to_call_t ftc = {};
     ftc.f.fp = stuff->func.u.fp;
     int s = outoftime;
-    if (!eval_limit_hard_deadline_expired()) {
-      if (outoftime) {
-        set_eval(max_eval_cost);
-      }
-      if (!outoftime) {
-        save_command_giver(stuff->tp.u.ob);
-        playerchanged = 0;
-        safe_call_efun_callback(&ftc, 0);
-        object_t* cgo = command_giver;
-        /* Hold cgo across restore_command_giver(): the restore frees the
-         * command_giver ref, which could be cgo's last -- set_command_giver()
-         * below would then add_ref freed memory. */
-        if (playerchanged && cgo) {
-          add_ref(cgo, "pop_control_stack: playerchanged");
-        }
-        restore_command_giver();
-        if (playerchanged) {
-          set_command_giver(cgo);
-          if (cgo) {
-            free_object(&cgo, "pop_control_stack: playerchanged");
-          }
-        }
+    if (outoftime) {
+      set_eval(max_eval_cost);
+    }
+    save_command_giver(stuff->tp.u.ob);
+    playerchanged = 0;
+    safe_call_efun_callback(&ftc, 0);
+    object_t* cgo = command_giver;
+    /* Hold cgo across restore_command_giver(): the restore frees the
+     * command_giver ref, which could be cgo's last -- set_command_giver()
+     * below would then add_ref freed memory. */
+    if (playerchanged && cgo) {
+      add_ref(cgo, "pop_control_stack: playerchanged");
+    }
+    restore_command_giver();
+    if (playerchanged) {
+      set_command_giver(cgo);
+      if (cgo) {
+        free_object(&cgo, "pop_control_stack: playerchanged");
       }
     }
-    if (s || eval_limit_hard_deadline_expired()) {
-      outoftime = 1;
-    }
+    outoftime = s;
     free_svalue(&(stuff->func), "pop_stack");
     free_svalue(&(stuff->tp), "pop_stack");
 

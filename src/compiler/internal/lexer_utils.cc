@@ -1522,7 +1522,7 @@ static void start_new_file_prepared(char* prepared_base, size_t prepared_body, v
   // its content becomes a pushed buffer scanned before the main file's
   // first byte.
   const char* glf = CONFIG_STR(__GLOBAL_INCLUDE_FILE__);
-  if (!g_compile.debugger_eval && glf != nullptr && strlen(glf) != 0) {
+  if (glf != nullptr && strlen(glf) != 0) {
     lpc_lex_handle_include(glf, yyscanner);
   }
 }
@@ -2203,9 +2203,9 @@ void set_inc_list(const char* list) {
 }
 
 void init_include_path() {
-  // No VM context (or debugger eval expression compile): keep the config-file
-  // include path (inc_list) as-is without calling master::get_include_path().
-  if (!compiler_vm_context || g_compile.debugger_eval) {
+  // No VM context: keep the config-file include path (inc_list) as-is --
+  // there is no master object to ask, and no eval stack to push onto.
+  if (!compiler_vm_context) {
     inc_path = inc_list;
     return;
   }
@@ -2351,7 +2351,7 @@ bool lpc_lex_handle_include(std::string_view rest, void* yyscanner) {
     bool check_local = delim == '"';
     std::string inline_source;
     bool have_inline_source = false;
-    if (compiler_vm_context && master_ob && !g_compile.debugger_eval) {
+    if (compiler_vm_context && master_ob) {
       push_malloced_string(add_slash(main_file_name()));
       push_malloced_string(add_slash(current_file));
       push_malloced_string(string_copy(filename.c_str(), "include_file"));

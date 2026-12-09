@@ -62,11 +62,14 @@ void rule_case_range(parse_node_t** result, parse_node_t* label1, parse_node_t* 
   if (label1->kind != NODE_CASE_NUMBER || label2->kind != NODE_CASE_NUMBER) {
     yyerror("String case labels not allowed as range bounds");
   }
+  if (context & SWITCH_STRINGS) {
+    yyerror("Mixed case label list not allowed");
+  }
   if (label1->r.number > label2->r.number) {
     return;
   }
 
-  context |= SWITCH_RANGES;
+  context |= SWITCH_NUMBERS | SWITCH_RANGES;
   *result = label1;
   (*result)->v.expr = label2;
   add_to_mem_block(A_CASES, (char*)&label1, sizeof(label1));
@@ -76,8 +79,11 @@ void rule_case_range_from(parse_node_t** result, parse_node_t* label1) {
   if (label1->kind != NODE_CASE_NUMBER) {
     yyerror("String case labels not allowed as range bounds");
   }
+  if (context & SWITCH_STRINGS) {
+    yyerror("Mixed case label list not allowed");
+  }
 
-  context |= SWITCH_RANGES;
+  context |= SWITCH_NUMBERS | SWITCH_RANGES;
   *result = label1;
   (*result)->v.expr = new_node();
   (*result)->v.expr->kind = NODE_CASE_NUMBER;
@@ -89,8 +95,11 @@ void rule_case_range_to(parse_node_t** result, parse_node_t* label2) {
   if (label2->kind != NODE_CASE_NUMBER) {
     yyerror("String case labels not allowed as range bounds");
   }
+  if (context & SWITCH_STRINGS) {
+    yyerror("Mixed case label list not allowed");
+  }
 
-  context |= SWITCH_RANGES;
+  context |= SWITCH_NUMBERS | SWITCH_RANGES;
   *result = new_node();
   (*result)->kind = NODE_CASE_NUMBER;
   (*result)->r.number = LPC_INT_MIN;
@@ -128,7 +137,7 @@ void rule_case_label_constant(parse_node_t** result, LPC_INT val) {
 void rule_case_label_string(parse_node_t** result, const ScratchString* str) {
   POINTER_INT p_str = store_prog_string(str);
 
-  if (context & SWITCH_NUMBERS) {
+  if (context & (SWITCH_NUMBERS | SWITCH_RANGES)) {
     yyerror("Mixed case label list not allowed");
   }
   context |= SWITCH_STRINGS;
