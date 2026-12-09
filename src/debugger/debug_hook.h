@@ -54,6 +54,8 @@ void lpc_debugger_on_program_freed(program_t* prog);
 // Returns how many; *out points at them.
 struct svalue_t;
 int lpc_debugger_held_values(struct svalue_t** out);
+// Mark any program_t* held by the debugger (e.g. eval_cache) for check_memory().
+void lpc_debugger_mark_programs(void (*mark)(program_t*));
 
 // async/await (DESIGN.md section 18.2, M2). `await` parks the running async
 // body off the control stack and resumes it later, so a step over an await
@@ -89,6 +91,7 @@ int lpc_debugger_wants_local_names();
 struct lpc_local_names_t {
   int count;
   const char* names[];
+  const char* at(int i) const { return (i >= 0 && i < count) ? names[i] : nullptr; }
 };
 // Releases the names' references and the block (nullptr is a no-op).
 void lpc_local_names_free(lpc_local_names_t* names);

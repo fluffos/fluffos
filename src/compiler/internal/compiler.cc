@@ -28,10 +28,10 @@
 #include <vector>
 
 #include "vm/internal/base/machine.h"  // for error(), FIXME
+#include "debugger/debug_hook.h"        // lpc_debugger_adopt_local_names
 
 #ifdef PACKAGE_MUDLIB_STATS
 #include "packages/mudlib_stats/mudlib_stats.h"
-#include "debugger/debug_hook.h"  // lpc_debugger_adopt_local_names
 #endif
 
 // Align to pointer-size boundary, this will work fine for both x86 & x86_64, because we don't use

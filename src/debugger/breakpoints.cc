@@ -14,6 +14,7 @@
 #include "base/std.h"
 
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <set>
@@ -179,10 +180,20 @@ bool parse_hit_condition(const std::string& cond, std::string& op, long& n, std:
         "integer, e.g. '>= 3' or '5'";
     return false;
   }
-  n = strtol(cond.c_str() + digits_start, nullptr, 10);
+  errno = 0;
+  char* endp = nullptr;
+  n = strtol(cond.c_str() + digits_start, &endp, 10);
+  if (errno == ERANGE || endp == cond.c_str() + digits_start) {
+    err = "hitCondition integer is out of range";
+    return false;
+  }
   skip_ws();
   if (i != cond.size()) {
     err = "unexpected trailing text in hitCondition: '" + cond.substr(i) + "'";
+    return false;
+  }
+  if (op == "%" && n <= 0) {
+    err = "hitCondition modulo divisor must be positive";
     return false;
   }
   return true;
@@ -328,7 +339,8 @@ djson set_breakpoints_request(const djson& args) {
   auto& s = g_session;
 
   std::string client_path;
-  if (args.contains("source") && args["source"].contains("path")) {
+  if (args.contains("source") && args["source"].is_object() &&
+      args["source"].contains("path") && args["source"]["path"].is_string()) {
     client_path = args["source"]["path"].get<std::string>();
   }
   std::string canon = canonical_lpc_path(client_path.c_str());
@@ -339,18 +351,23 @@ djson set_breakpoints_request(const djson& args) {
     std::string condition;
     std::string log_message;
   };
+  auto field_str = [](const djson& obj, const char* key) -> std::string {
+    if (!obj.is_object()) {
+      return std::string();
+    }
+    auto it = obj.find(key);
+    return (it != obj.end() && it->is_string()) ? it->get<std::string>() : std::string();
+  };
   std::vector<ReqBp> reqs;
-  if (args.contains("breakpoints")) {
+  if (args.contains("breakpoints") && args["breakpoints"].is_array()) {
     for (const auto& b : args["breakpoints"]) {
       // line MUST go through json_arg_int: a float / oversized-integer literal
       // reaches nlohmann's static_cast<int>(float) UB, which aborts under the
       // sanitizer/CI build and is NOT catchable by dispatch's try/catch.
-      reqs.push_back({json_arg_int(b, "line", 0),
-                      b.is_object() ? b.value("hitCondition", "") : std::string(),
-                      b.is_object() ? b.value("condition", "") : std::string(),
-                      b.is_object() ? b.value("logMessage", "") : std::string()});
+      reqs.push_back({json_arg_int(b, "line", 0), field_str(b, "hitCondition"),
+                      field_str(b, "condition"), field_str(b, "logMessage")});
     }
-  } else if (args.contains("lines")) {
+  } else if (args.contains("lines") && args["lines"].is_array()) {
     for (const auto& l : args["lines"]) {
       reqs.push_back({json_to_int(l, 0), "", "", ""});
     }
@@ -412,9 +429,16 @@ djson set_function_breakpoints_request(const djson& args) {
   s.fbps.clear();
   std::vector<std::string> errs;
   if (args.contains("breakpoints") && args["breakpoints"].is_array()) {
+    auto field_str = [](const djson& obj, const char* key) -> std::string {
+      if (!obj.is_object()) {
+        return std::string();
+      }
+      auto it = obj.find(key);
+      return (it != obj.end() && it->is_string()) ? it->get<std::string>() : std::string();
+    };
     for (const auto& b : args["breakpoints"]) {
       FuncBp fb;
-      fb.name = b.is_object() ? b.value("name", "") : std::string();
+      fb.name = field_str(b, "name");
       size_t const sep = fb.name.rfind("::");
       if (sep != std::string::npos) {
         fb.path = canonical_lpc_path(fb.name.substr(0, sep).c_str());
@@ -423,8 +447,8 @@ djson set_function_breakpoints_request(const djson& args) {
         fb.fn = fb.name;
       }
       fb.bp.id = s.next_bp_id++;
-      fb.bp.hit_condition = b.is_object() ? b.value("hitCondition", "") : std::string();
-      fb.bp.condition = b.is_object() ? b.value("condition", "") : std::string();
+      fb.bp.hit_condition = field_str(b, "hitCondition");
+      fb.bp.condition = field_str(b, "condition");
       std::string op, err;
       long n = 0;
       fb.bp.hit_condition_valid = parse_hit_condition(fb.bp.hit_condition, op, n, err);
@@ -464,17 +488,42 @@ bool is_function_breakpoint(int bp_id) {
 namespace {
 
 // A logpoint message as an LPC template literal: `{expr}` interpolates,
-// everything else is literal text (backtick, backslash and $ escaped; a
-// newline kept as \n, since a raw one inside a template literal collapses).
+// `{{`/`}}` escape literal braces, and everything else is literal text
+// (backtick, backslash and $ escaped; a newline kept as \n, since a raw one
+// inside a template literal collapses).
 std::string logpoint_expression(const std::string& msg) {
   std::string e = "`";
   for (size_t i = 0; i < msg.size(); i++) {
     char const c = msg[i];
     if (c == '{') {
+      if (i + 1 < msg.size() && msg[i + 1] == '{') {
+        e += '{';
+        i++;
+        continue;
+      }
       int depth = 1;
       size_t j = i + 1;
+      char quote = 0;
+      bool esc = false;
       while (j < msg.size() && depth > 0) {
-        depth += msg[j] == '{' ? 1 : (msg[j] == '}' ? -1 : 0);
+        char const ch = msg[j];
+        if (quote) {
+          if (esc) {
+            esc = false;
+          } else if (ch == '\\') {
+            esc = true;
+          } else if (ch == quote) {
+            quote = 0;
+          }
+        } else {
+          if (ch == '"' || ch == '\'') {
+            quote = ch;
+          } else if (ch == '{') {
+            depth++;
+          } else if (ch == '}') {
+            depth--;
+          }
+        }
         j++;
       }
       if (depth == 0) {
@@ -482,6 +531,10 @@ std::string logpoint_expression(const std::string& msg) {
         i = j - 1;
         continue;
       }
+    } else if (c == '}' && i + 1 < msg.size() && msg[i + 1] == '}') {
+      e += '}';
+      i++;
+      continue;
     }
     if (c == '`' || c == '\\' || c == '$') {
       e += '\\';
@@ -525,7 +578,8 @@ BpAction breakpoint_hit(int bp_id, std::string& err) {
       err = "logpoint `" + bp.log_message + "`: " + err;
       return BpAction::kStopError;
     }
-    std::string line = v.type == T_STRING ? std::string(v.u.string) : std::string("?");
+    std::string line =
+        v.type == T_STRING ? std::string(v.u.string, SVALUE_STRLEN(&v)) : std::string("?");
     free_svalue(&v, "logpoint");
     send_event("output", {{"category", "console"}, {"output", line + "\n"}});
     return BpAction::kSkip;

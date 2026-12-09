@@ -134,6 +134,7 @@ struct VarHandle {
   } kind;
   int frame = 0;
   void* ptr = nullptr;
+  bool pinned = false;
 };
 
 constexpr int kHandleBase = 1000;
@@ -168,6 +169,7 @@ struct Session {
   int bad_msgs_logged = 0;          // unparseable-message log lines this connection
   int64_t last_bad_token = 0;       // time of the last failed token: throttles retries
   bool pending_close = false;       // close once outq drains (see transport_kill_client)
+  bool in_lws_callback = false;     // true while inside an lws protocol callback
 
   // ---- session ----
   bool enabled = false;  // "debugger port" configured and listener up
@@ -182,6 +184,7 @@ struct Session {
   bool resume = false;                 // stop loop exit signal
   bool in_hook = false;
   bool in_error_hook = false;
+  bool in_eval = false;
   int poll_countdown = kPollEvery;
 
   StepMode step_mode = StepMode::kNone;
@@ -191,7 +194,7 @@ struct Session {
   uint64_t step_await_coro = 0;
   StepMode step_await_mode = StepMode::kNone;  // the step to continue on resume
   intptr_t step_depth = 0;
-  const char* step_file = nullptr;  // shared-string ptr from prog->strings
+  std::string step_file;
   int step_line = 0;
   bool step_instruction = false;  // granularity "instruction": stop on the next opcode
 
@@ -246,6 +249,9 @@ struct Session {
   // program, the frame's function and the generated source. Each holds a
   // program reference; freed at detach and when the cache fills.
   std::map<std::string, program_t*> eval_cache;
+  // Programs currently executing inside evaluate(), pinned against an
+  // eval_cache_clear() triggered mid-eval and marked for check_memory().
+  std::vector<program_t*> active_eval_progs;
 
   uint64_t saved_eval = 0;
 };
@@ -323,6 +329,7 @@ bool evaluate_in_frame(int frame_id, const std::string& expr, svalue_t* out, std
                        bool* wrote_back = nullptr);
 bool lpc_value_is_true(const svalue_t* v);
 djson evaluate_request(const djson& args, std::string& err);  // DAP evaluate
+djson evaluate_object_request(const djson& args, std::string& err);  // idle/object eval
 void eval_cache_clear();
 // "0x..." memory reference for a bytecode address in `prog`.
 std::string instruction_reference(program_t* prog, const char* addr);

@@ -10,6 +10,7 @@
 #include <ctime>
 #include <cstdio>
 #include <exception>
+#include <string_view>
 
 #include "ghc/filesystem.hpp"
 
@@ -41,10 +42,11 @@ namespace {
 // Compares a client token with the configured secret in time independent of
 // where they first differ, so response timing doesn't leak the password.
 bool token_matches(const std::string& token, const char* secret) {
-  size_t const n = strlen(secret);
+  std::string_view const sv(secret);
+  size_t const n = sv.size();
   unsigned char diff = token.size() == n ? 0 : 1;
   for (size_t i = 0; i < n; i++) {
-    diff |= static_cast<unsigned char>(secret[i]) ^
+    diff |= static_cast<unsigned char>(sv[i]) ^
             static_cast<unsigned char>(i < token.size() ? token[i] : 0);
   }
   return diff == 0;
@@ -139,16 +141,25 @@ void arm_pause(const char* reason, const char* desc) {
 
 void arm_step(StepMode mode, bool instruction) {
   auto& s = g_session;
+  intptr_t const depth = csp - &control_stack[0];
+  if (mode == StepMode::kOut && depth <= 0) {
+    s.step_mode = StepMode::kNone;
+    s.step_instruction = false;
+    s.step_file.clear();
+    s.step_line = 0;
+    update_flags();
+    return;
+  }
   s.step_mode = mode;
   s.step_instruction = instruction;
-  s.step_depth = csp - &control_stack[0];
-  s.step_file = nullptr;
+  s.step_depth = depth;
+  s.step_file.clear();
   s.step_line = 0;
   if (current_prog) {
     const char* file;
     int line;
     get_explicit_line_number_info(pc + 1, current_prog, &file, &line);
-    s.step_file = file;
+    s.step_file = file ? file : "";
     s.step_line = line;
   }
   update_flags();
@@ -156,7 +167,7 @@ void arm_step(StepMode mode, bool instruction) {
 
 void handle_request(const djson& msg) try {
   auto& s = g_session;
-  std::string cmd = msg.value("command", "");
+  std::string cmd = json_str(msg, "command", "");
   // Bind by const reference -- never COPY arguments. nlohmann's parser and
   // destructor are iterative, but its COPY CONSTRUCTOR recurses once per
   // nesting level, so `djson args = msg["arguments"]` on a deeply-nested
@@ -169,7 +180,8 @@ void handle_request(const djson& msg) try {
   // only when BOTH operands are const lvalues of the same type, hence the
   // static empty object rather than a `djson::object()` prvalue.
   static const djson empty_args = djson::object();
-  const djson& args = msg.contains("arguments") ? msg["arguments"] : empty_args;
+  const djson& args =
+      (msg.contains("arguments") && msg["arguments"].is_object()) ? msg["arguments"] : empty_args;
 
   if (cmd == "initialize") {
     send_response(msg, true, capabilities(), nullptr);
@@ -179,7 +191,7 @@ void handle_request(const djson& msg) try {
   if (cmd == "attach") {
     const char* pw = CONFIG_STR(__RC_DEBUGGER_PASSWORD__);
     if (pw && *pw) {
-      std::string token = args.value("token", "");
+      std::string token = json_str(args, "token", "");
       if (!token_matches(token, pw)) {
         debug_message("Debugger: attach rejected (bad token).\n");
         s.last_bad_token = time(nullptr);  // throttles the next attempt
@@ -285,7 +297,7 @@ void handle_request(const djson& msg) try {
     } else {
       arm_step(cmd == "next" ? StepMode::kOver
                              : (cmd == "stepIn" ? StepMode::kIn : StepMode::kOut),
-               args.is_object() && args.value("granularity", "") == "instruction");
+               json_str(args, "granularity", "") == "instruction");
       send_response(msg, true, djson::object(), nullptr);
       s.resume = true;
     }
@@ -341,9 +353,7 @@ void handle_request(const djson& msg) try {
       }
     }
   } else if (cmd == "evaluate") {
-    if (!s.stopped) {
-      send_response(msg, false, nullptr, "evaluation is available while the VM is stopped");
-    } else {
+    if (s.stopped) {
       std::string err;
       djson body = evaluate_request(args, err);
       if (body.is_null()) {
@@ -351,6 +361,16 @@ void handle_request(const djson& msg) try {
       } else {
         send_response(msg, true, body, nullptr);
       }
+    } else if (!s.in_hook && !args.contains("frameId") && json_str(args, "context", "") != "hover") {
+      std::string err;
+      djson body = evaluate_object_request(args, err);
+      if (body.is_null()) {
+        send_response(msg, false, nullptr, err.c_str());
+      } else {
+        send_response(msg, true, body, nullptr);
+      }
+    } else {
+      send_response(msg, false, nullptr, "evaluation is available while the VM is stopped");
     }
   } else if (cmd == "exceptionInfo") {
     send_response(msg, true,
@@ -359,9 +379,9 @@ void handle_request(const djson& msg) try {
                         {"breakMode", s.last_error_caught ? "always" : "unhandled"}},
                   nullptr);
   } else if (cmd == "source") {
-    std::string path = args.value("path", "");
-    if (path.empty() && args.contains("source")) {
-      path = args["source"].value("path", "");
+    std::string path = json_str(args, "path", "");
+    if (path.empty() && args.contains("source") && args["source"].is_object()) {
+      path = json_str(args["source"], "path", "");
     }
     std::string content, err;
     if (read_mudlib_file(path, content, err)) {
@@ -371,15 +391,28 @@ void handle_request(const djson& msg) try {
     }
   } else if (cmd == "loadedSources") {
     send_response(msg, true, build_loaded_sources(), nullptr);
-  } else if (cmd == "fluffos_objects") {
+  } else if (cmd == "fluffos_objects" || cmd == "fluffos/objects") {
     send_response(msg, true,
-                  build_objects_list(args.value("filter", ""), json_arg_int(args, "start", 0),
+                  build_objects_list(json_str(args, "filter", ""), json_arg_int(args, "start", 0),
                                      json_arg_int(args, "count", 0)),
                   nullptr);
-  } else if (cmd == "fluffos_object") {
-    send_response(msg, true, build_object_info(args.value("name", "")), nullptr);
-  } else if (cmd == "fluffos_files") {
-    send_response(msg, true, build_file_list(args.value("path", "/")), nullptr);
+  } else if (cmd == "fluffos_object" || cmd == "fluffos/object") {
+    send_response(msg, true, build_object_info(json_str(args, "name", "")), nullptr);
+  } else if (cmd == "fluffos_files" || cmd == "fluffos/files") {
+    send_response(msg, true, build_file_list(json_str(args, "path", "/")), nullptr);
+  } else if (cmd == "fluffos_eval" || cmd == "fluffos/eval") {
+    if (!s.stopped && s.in_hook) {
+      send_response(msg, false, nullptr, "cannot evaluate while an instruction hook is active");
+    } else {
+      std::string err;
+      djson body = (s.stopped && args.contains("frameId")) ? evaluate_request(args, err)
+                                                           : evaluate_object_request(args, err);
+      if (body.is_null()) {
+        send_response(msg, false, nullptr, err.c_str());
+      } else {
+        send_response(msg, true, body, nullptr);
+      }
+    }
   } else {
     send_response(msg, false, nullptr, "unsupported request");
   }
@@ -394,6 +427,10 @@ void handle_request(const djson& msg) try {
   // double-respond for the same request.
   debug_message("Debugger: request '%s' failed: %s.\n", json_str(msg, "command", "").c_str(),
                 e.what());
+  send_response(msg, false, nullptr, "internal error handling request");
+} catch (const char* e) {
+  debug_message("Debugger: request '%s' aborted by LPC error: %s.\n",
+                json_str(msg, "command", "").c_str(), e ? e : "");
   send_response(msg, false, nullptr, "internal error handling request");
 }
 
@@ -477,6 +514,9 @@ void detach_client(bool close_socket) {
   breakpoints_clear_all();
   s.step_mode = StepMode::kNone;
   s.step_await_coro = 0;
+  s.step_file.clear();
+  s.step_line = 0;
+  s.step_instruction = false;
   s.pause_pending = false;
   s.pause_reason = nullptr;
   s.pause_desc = nullptr;
@@ -533,6 +573,8 @@ void enter_stopped(const char* reason, int hit_bp_id, const char* desc, const ch
   // One-shot arms are consumed by stopping.
   s.step_mode = StepMode::kNone;
   s.step_await_coro = 0;
+  s.step_file.clear();
+  s.step_instruction = false;
   s.pause_pending = false;
   update_flags();
 
@@ -598,22 +640,28 @@ void lpc_debugger_init() {
   cfg.address = addr;
   const char* tls = CONFIG_STR(__RC_DEBUGGER_TLS__);
   if (tls && *tls) {
-    // Same syntax and path rules as external_port_N_tls.
-    char cert[256] = {0}, key[256] = {0};
-    if (sscanf(tls, "cert=%255s key=%255s", cert, key) != 2) {
-      debug_message("Debugger: 'debugger tls' must be 'cert=<file> key=<file>'; debugger disabled.\n");
-      return;
+    if (cfg.ws_port <= 0) {
+      debug_message(
+          "Debugger: 'debugger tls' only applies to 'debugger port' (not 'debugger tcp port').\n");
+    } else {
+      // Same syntax and path rules as external_port_N_tls.
+      char cert[256] = {0}, key[256] = {0};
+      if (sscanf(tls, "cert=%255s key=%255s", cert, key) != 2) {
+        debug_message(
+            "Debugger: 'debugger tls' must be 'cert=<file> key=<file>'; debugger disabled.\n");
+        return;
+      }
+      std::error_code ec;
+      auto const root = ghc::filesystem::u8path(CONFIG_STR(__MUD_LIB_DIR__));
+      auto const cert_path = ghc::filesystem::absolute(root / cert, ec);
+      auto const key_path = ghc::filesystem::absolute(root / key, ec);
+      if (ec || !ghc::filesystem::exists(cert_path, ec) || !ghc::filesystem::exists(key_path, ec)) {
+        debug_message("Debugger: 'debugger tls' cert or key file missing; debugger disabled.\n");
+        return;
+      }
+      cfg.tls_cert = cert_path.string();
+      cfg.tls_key = key_path.string();
     }
-    std::error_code ec;
-    auto const root = ghc::filesystem::u8path(CONFIG_STR(__MUD_LIB_DIR__));
-    auto const cert_path = ghc::filesystem::absolute(root / cert, ec);
-    auto const key_path = ghc::filesystem::absolute(root / key, ec);
-    if (ec || !ghc::filesystem::exists(cert_path, ec) || !ghc::filesystem::exists(key_path, ec)) {
-      debug_message("Debugger: 'debugger tls' cert or key file missing; debugger disabled.\n");
-      return;
-    }
-    cfg.tls_cert = cert_path.string();
-    cfg.tls_key = key_path.string();
   }
   if (!dbg::transport_init(cfg)) {
     debug_message("Debugger: failed to listen on %s (port %d, tcp port %d); debugger disabled.\n",
@@ -649,6 +697,10 @@ void lpc_debugger_shutdown() {
   if (!s.enabled) {
     return;
   }
+  if (s.attached && s.client) {
+    dbg::send_event("terminated", dbg::djson::object());
+    dbg::transport_pump();
+  }
   dbg::detach_client(true);
   dbg::release_displaced();
   if (s.pump_ev) {
@@ -661,7 +713,7 @@ void lpc_debugger_shutdown() {
 
 void lpc_debugger_instruction_hook() {
   auto& s = dbg::g_session;
-  if (s.in_hook || s.stopped) {
+  if (s.in_hook || s.stopped || s.in_eval) {
     return;
   }
   s.in_hook = true;
@@ -712,7 +764,7 @@ void lpc_debugger_instruction_hook() {
       const char* file;
       int line;
       get_explicit_line_number_info(pc + 1, current_prog, &file, &line);
-      if (line != s.step_line || file != s.step_file) {
+      if (line != s.step_line || (!file ? !s.step_file.empty() : s.step_file != file)) {
         stop = true;
       }
     }
@@ -737,7 +789,7 @@ void lpc_debugger_instruction_hook() {
 
 void lpc_debugger_on_error(const char* err, int caught) {
   auto& s = dbg::g_session;
-  if (!s.attached || s.stopped || s.in_error_hook || s.in_hook) {
+  if (!s.attached || s.stopped || s.in_error_hook || s.in_hook || s.in_eval) {
     return;
   }
   if (!(s.break_all || (s.break_uncaught && !caught))) {
@@ -751,10 +803,12 @@ void lpc_debugger_on_error(const char* err, int caught) {
 }
 
 void lpc_debugger_on_program_loaded(program_t* prog) {
+  dbg::eval_cache_clear();
   dbg::breakpoints_on_program_loaded(prog);
 }
 
 void lpc_debugger_on_program_freed(program_t* prog) {
+  dbg::eval_cache_clear();
   dbg::breakpoints_on_program_freed(prog);
   dbg::program_ids_forget(prog);
   auto it = dbg::g_local_names.find(prog);
@@ -844,6 +898,18 @@ int lpc_debugger_held_values(struct svalue_t** out) {
   auto& d = dbg::g_session.displaced;
   *out = d.empty() ? nullptr : d.data();
   return static_cast<int>(d.size());
+}
+
+void lpc_debugger_mark_programs(void (*mark)(program_t*)) {
+  if (!mark) {
+    return;
+  }
+  for (const auto& [key, prog] : dbg::g_session.eval_cache) {
+    mark(prog);
+  }
+  for (program_t* prog : dbg::g_session.active_eval_progs) {
+    mark(prog);
+  }
 }
 
 int lpc_debugger_wants_local_names() {

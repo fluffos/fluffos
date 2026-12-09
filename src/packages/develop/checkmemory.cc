@@ -747,6 +747,11 @@ vm::Value check_all_blocks(int flag) {
       for (int k = 0; k < n; k++) {
         mark_svalue(&held[k]);
       }
+      lpc_debugger_mark_programs([](program_t* p) {
+        if (p) {
+          p->extra_ref++;
+        }
+      });
     }
 #ifdef PACKAGE_FFI
     mark_ffi();

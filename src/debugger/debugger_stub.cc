@@ -23,6 +23,7 @@ int lpc_debugger_held_values(struct svalue_t** out) {
   *out = nullptr;
   return 0;
 }
+void lpc_debugger_mark_programs(void (*/*mark*/)(program_t*)) {}
 void lpc_debugger_break() {}
 int lpc_debugger_wants_local_names() { return 0; }
 // Never called: nothing captures names when wants_local_names() is 0.

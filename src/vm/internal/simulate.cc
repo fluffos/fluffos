@@ -2561,7 +2561,7 @@ void _error_handler(char* err) {
 
   // Source-level debugger: optionally stop here, where the control stack is
   // still fully intact (same reason mudlib_error_handler can collect a trace).
-  if (g_lpc_debug_flags) {
+  if (g_lpc_debug_flags && !num_error) {
     lpc_debugger_on_error(err, caught_by_lpc);
   }
 

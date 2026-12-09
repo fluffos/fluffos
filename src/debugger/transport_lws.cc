@@ -30,6 +30,12 @@ namespace {
 
 constexpr size_t kMaxInboundMsg = 4u << 20;  // 4 MiB: a hostile client cap
 
+struct CallbackScope {
+  bool saved;
+  CallbackScope() : saved(g_session.in_lws_callback) { g_session.in_lws_callback = true; }
+  ~CallbackScope() { g_session.in_lws_callback = saved; }
+};
+
 // Hands queued messages to lws until the pipe chokes. Returns -1 when the
 // connection should now close (the caller's callback returns it).
 int drain_outq(struct lws* wsi) {
@@ -76,6 +82,7 @@ int drain_outq(struct lws* wsi) {
 
 int dap_callback(struct lws* wsi, enum lws_callback_reasons reason, void* /*user*/, void* in,
                  size_t len) {
+  CallbackScope cb_scope;
   auto& s = g_session;
   switch (reason) {
     case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION:
@@ -132,6 +139,9 @@ int dap_callback(struct lws* wsi, enum lws_callback_reasons reason, void* /*user
         std::string msg;
         msg.swap(s.inbuf);
         dispatch_message(msg);
+        if (s.pending_close && s.outq.empty()) {
+          return -1;
+        }
       }
       break;
     }
@@ -152,6 +162,7 @@ int dap_callback(struct lws* wsi, enum lws_callback_reasons reason, void* /*user
 // that starts with a header line of our choosing.
 int raw_callback(struct lws* wsi, enum lws_callback_reasons reason, void* /*user*/, void* in,
                  size_t len) {
+  CallbackScope cb_scope;
   auto& s = g_session;
   switch (reason) {
     case LWS_CALLBACK_RAW_ADOPT:
@@ -186,6 +197,9 @@ int raw_callback(struct lws* wsi, enum lws_callback_reasons reason, void* /*user
       if (!ok) {
         debug_message("Debugger: closing a TCP client that does not speak DAP framing.\n");
         s.inbuf.clear();
+        return -1;
+      }
+      if (s.pending_close && s.outq.empty()) {
         return -1;
       }
       break;
@@ -397,6 +411,17 @@ void transport_send(const djson& msg) {
 void transport_kill_client(bool flush) {
   auto& s = g_session;
   if (!s.client) {
+    return;
+  }
+  if (s.in_lws_callback) {
+    if (!flush) {
+      s.outq.clear();
+      s.outq_bytes = 0;
+    }
+    s.pending_close = true;
+    if (!s.outq.empty()) {
+      lws_callback_on_writable(s.client);
+    }
     return;
   }
   if (flush && !s.outq.empty()) {
