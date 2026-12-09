@@ -881,6 +881,21 @@ else ()
   add_executable(lpcshell "main_lpcshell.cc")
   target_link_libraries(lpcshell PUBLIC ${FLUFFOS_LINK})
 
+  add_library(liblpcdbg STATIC
+    "lpcdbg/dap_client.cc"
+    "lpcdbg/syntax.cc"
+    "lpcdbg/session.cc"
+    "lpcdbg/tui.cc"
+  )
+  target_include_directories(liblpcdbg PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(liblpcdbg PUBLIC Threads::Threads)
+  if (WIN32)
+    target_link_libraries(liblpcdbg PUBLIC ws2_32)
+  endif ()
+
+  add_executable(lpcdbg "main_lpcdbg.cc")
+  target_link_libraries(lpcdbg PRIVATE liblpcdbg)
+
   add_executable(symbol "main_symbol.cc")
   target_link_libraries(symbol PUBLIC ${FLUFFOS_LINK})
 
@@ -914,7 +929,7 @@ print_target_properties(driver)
 install(TARGETS ${GENERATED_DOCS}
         RUNTIME DESTINATION bin)
 
-install(TARGETS driver lpcc lpcshell symbol o2json json2o
+install(TARGETS driver lpcc lpcshell lpcdbg symbol o2json json2o
   RUNTIME DESTINATION bin)
 
 # LPC stdlib files

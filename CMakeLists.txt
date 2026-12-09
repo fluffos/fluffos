@@ -382,6 +382,14 @@ if (NODE_EXECUTABLE)
           TIMEOUT 200
           LABELS "e2e"
           RESOURCE_LOCK "fluffos_external_ports")
+
+  add_test(NAME lpcdbg-live
+          COMMAND "${NODE_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/lpcdbg-smoke.js"
+                  $<TARGET_FILE:driver> $<TARGET_FILE:lpcdbg> "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(lpcdbg-live PROPERTIES
+          TIMEOUT 120
+          LABELS "debugger"
+          RESOURCE_LOCK "fluffos_external_ports")
 endif ()
 
 if (NODE_EXECUTABLE AND OPENSSL_EXECUTABLE)

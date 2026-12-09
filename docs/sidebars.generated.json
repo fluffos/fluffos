@@ -4045,6 +4045,12 @@
       },
       {
         "type": "doc",
+        "id": "cli/lpcdbg",
+        "key": "cli/lpcdbg",
+        "label": "lpcdbg — interactive LPC debugger"
+      },
+      {
+        "type": "doc",
         "id": "cli/symbol",
         "key": "cli/symbol",
         "label": "symbol — LPC inspector"

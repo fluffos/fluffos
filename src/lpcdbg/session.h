@@ -1,0 +1,205 @@
+#pragma once
+
+#include "lpcdbg/dap_client.h"
+#include "lpcdbg/syntax.h"
+
+#include <deque>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace lpcdbg {
+
+enum class LayoutMode { Src, Split, Asm, None };
+
+enum class MsgLevel { Normal, Prompt, Info, Success, Warn, Error, Accent };
+
+struct OutputLine {
+  std::string text;
+  MsgLevel level = MsgLevel::Normal;
+};
+
+struct LineBp {
+  int num = 0;
+  int dap_id = 0;
+  std::string path;
+  int line = 0;
+  bool verified = false;
+  std::string hit_condition;
+  std::string message;
+};
+
+struct FuncBp {
+  int num = 0;
+  int dap_id = 0;
+  std::string name;
+  bool verified = false;
+  std::string hit_condition;
+  std::string message;
+};
+
+struct FrameInfo {
+  int id = 0;
+  std::string name;
+  std::string path;
+  int source_ref = 0;
+  int line = 0;
+  std::string ip_ref;
+};
+
+struct ThreadInfo {
+  int id = 0;
+  std::string name;
+};
+
+struct DisasmInsn {
+  std::string address;
+  std::string bytes;
+  std::string instruction;
+  std::string symbol;
+  int line = 0;
+  std::string path;
+};
+
+struct CachedSource {
+  std::string path;
+  std::vector<std::string> lines;
+  std::vector<std::vector<StyledSpan>> highlights;
+};
+
+struct SessionOptions {
+  std::string host = "127.0.0.1";
+  int port = 4711;
+  std::string token;
+  std::string local_root;
+  int timeout_ms = 10000;
+};
+
+class DebugSession {
+ public:
+  using LineSink = std::function<void(const OutputLine&)>;
+
+  explicit DebugSession(SessionOptions opts);
+  ~DebugSession();
+
+  DebugSession(const DebugSession&) = delete;
+  DebugSession& operator=(const DebugSession&) = delete;
+
+  bool connect_and_attach(std::string& err);
+  void disconnect();
+
+  // Pump pending async DAP events (breakpoint bindings, stopped, disconnect).
+  bool process_events();
+
+  // Execute one user/script command. Empty line repeats last stepping/continue command.
+  // Returns false when the session should exit (e.g. `q` / `quit` / `detach`).
+  bool execute_command(const std::string& raw_line);
+
+  bool pause_target();
+  void set_layout(LayoutMode mode);
+
+  // Event wakeup fd on POSIX (-1 on Windows or when disconnected).
+  int wake_fd() const { return client_.wake_fd(); }
+  void drain_wake() { client_.drain_wake(); }
+
+  void set_line_sink(LineSink sink) { line_sink_ = std::move(sink); }
+
+  const SessionOptions& options() const { return opts_; }
+  bool is_connected() const { return client_.is_connected(); }
+  bool is_attached() const { return attached_; }
+  bool is_detached() const { return detached_; }
+  bool is_paused() const { return paused_; }
+  bool last_command_ok() const { return last_cmd_ok_; }
+
+  LayoutMode layout() const { return layout_; }
+  int active_thread_id() const { return active_thread_id_; }
+  size_t selected_frame_idx() const { return selected_frame_; }
+  const FrameInfo* current_frame() const;
+
+  const std::vector<ThreadInfo>& threads() const { return threads_; }
+  const std::vector<FrameInfo>& frames() const { return frames_; }
+  const std::vector<DisasmInsn>& disasm() const { return disasm_; }
+  const std::vector<LineBp>& line_breakpoints() const { return line_bps_; }
+  const std::vector<FuncBp>& func_breakpoints() const { return func_bps_; }
+  const std::string& current_file() const { return current_file_; }
+  const CachedSource* current_source() const;
+  const std::deque<OutputLine>& output_lines() const { return output_; }
+  std::string to_mudlib_path(std::string path) const;
+
+  // Available command prefixes for tab completion.
+  static std::vector<std::string> complete_command(std::string_view prefix);
+
+ private:
+  void log(const std::string& text, MsgLevel level = MsgLevel::Normal);
+  bool send_req(const std::string& cmd, const nlohmann::json& args, nlohmann::json& out_resp,
+                std::string& err);
+
+  void handle_event(const nlohmann::json& ev);
+  void handle_stopped_event(const nlohmann::json& body);
+  bool wait_for_stop(int timeout_ms);
+  bool dispatch_exec_cmd(const std::string& verb, const std::string& arg, bool& handled,
+                         bool& clear_repeat);
+  bool dispatch_inspect_cmd(const std::string& verb, const std::string& arg, bool& handled);
+
+  void refresh_threads();
+  void refresh_frames(int thread_id);
+  void refresh_disasm(int count = 16);
+  const CachedSource* ensure_source(const std::string& path, int source_ref);
+
+  bool sync_line_breakpoints(const std::string& path);
+  bool sync_func_breakpoints();
+  bool cmd_break(const std::string& arg, bool force_func);
+  bool cmd_delete(const std::string& arg);
+  bool cmd_step(const std::string& dap_cmd, bool instruction_granularity);
+  bool cmd_backtrace();
+  bool cmd_frame(const std::string& arg);
+  bool cmd_info(const std::string& arg);
+  bool cmd_print(const std::string& expr);
+  bool cmd_set_var(const std::string& arg);
+  bool cmd_list(const std::string& arg);
+  bool cmd_thread(const std::string& arg);
+  bool cmd_disassemble(const std::string& arg);
+  bool cmd_layout(const std::string& arg);
+  bool cmd_catch(const std::string& arg);
+  bool cmd_objects(const std::string& filter);
+  bool cmd_object(const std::string& name);
+  bool cmd_files(const std::string& path);
+  bool cmd_sources();
+  bool cmd_wait(const std::string& arg);
+  bool cmd_help(const std::string& topic);
+
+  std::string find_file_in_scope(const FrameInfo& fr, int source_ref, const std::string& path);
+  void print_scopes_filtered(const std::string& filter_scope);
+
+  SessionOptions opts_;
+  DapClient client_;
+  LineSink line_sink_;
+
+  bool attached_ = false;
+  bool detached_ = false;
+  bool paused_ = false;
+  bool last_cmd_ok_ = true;
+  bool show_pc_on_stop_ = false;
+  LayoutMode layout_ = LayoutMode::Src;
+
+  int active_thread_id_ = 1;
+  size_t selected_frame_ = 0;
+  std::vector<ThreadInfo> threads_;
+  std::vector<FrameInfo> frames_;
+  std::vector<DisasmInsn> disasm_;
+
+  int next_bp_num_ = 1;
+  std::vector<LineBp> line_bps_;
+  std::vector<FuncBp> func_bps_;
+
+  int print_counter_ = 1;
+  std::string current_file_;
+  std::string last_repeatable_cmd_;
+  std::unordered_map<std::string, CachedSource> source_cache_;
+  std::deque<OutputLine> output_;
+};
+
+std::string normalize_mudlib_path(std::string path);
+
+}  // namespace lpcdbg
