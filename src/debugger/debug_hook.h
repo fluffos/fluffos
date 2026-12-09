@@ -2,8 +2,8 @@
 //
 // This header is the ONLY debugger header included from core driver code
 // (interpret.cc, simulate.cc, program.cc, mainlib.cc) and from the
-// packages/debugger efuns.  It is deliberately self-contained: no VM or
-// libwebsockets headers, so it can be included anywhere.
+// packages/debugger efuns. It is deliberately self-contained: no VM or
+// transport headers, so it can be included anywhere.
 //
 // The native implementation lives in src/debugger/*.cc; the WASM target links
 // src/debugger/debugger_stub.cc instead (per-target link-time selection, same

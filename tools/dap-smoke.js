@@ -1,957 +1,1059 @@
 #!/usr/bin/env node
-// dap-smoke.js -- end-to-end smoke test for the WebSocket LPC debugger
-// (src/debugger/DESIGN.md) against the NATIVE driver.
+// dap-smoke.js -- end-to-end smoke test for the LPC DAP debug server
+// (src/debugger/DESIGN.md) against the NATIVE driver over plain TCP
+// (Content-Length framing).
 //
 //   node tools/dap-smoke.js [driver] [testsuite-dir]
 //     driver        default build/src/driver (relative to the repo root)
 //     testsuite-dir default testsuite/
 //
-// Boots `driver etc/config.dap-smoke.test` (a copy of the normal test config
-// with a "debugger port" line added) and drives a real DAP session over the
-// "dap" websocket subprotocol: authentication (accept + reject), attach,
-// setBreakpoints with extension-blind path matching and snap-to-next-line,
-// hitting a breakpoint from a real player command over the telnet port,
-// stack/scopes/variables inspection, stepping, continue (world resumes),
-// object/file browsing while running, source fetch, and a disconnect-while-
-// stopped safety-net check (killing the client must un-freeze the mud).
-//
-// No npm dependencies: same minimal RFC6455 client as tools/ws-smoke.js.
-// Exit code 0 = all checks passed.
+// No npm dependencies. Exit code 0 = all checks passed.
 
-'use strict';
+"use strict";
 
-const net = require('net');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
-const tls = require('tls');
-const { spawn } = require('child_process');
+const net = require("net");
+const fs = require("fs");
+const path = require("path");
+const childProcess = require("child_process");
 
-const repoRoot = path.resolve(__dirname, '..');
-const driverPath = path.resolve(process.argv[2] || path.join(repoRoot, 'build/src/driver'));
-const suiteDir = path.resolve(process.argv[3] || path.join(repoRoot, 'testsuite'));
-const baseConfigRel = 'etc/config.test';
-const dapConfigRel = 'etc/config.dap-smoke.test';
-// Breakpoint target: the `err = catch(login_ob = ...)` line in master::connect().
-// Located by content, not a hard-coded number, so edits above it in
-// testsuite/single/master.lpc don't silently retarget the smoke test.
-const BP_LINE = (() => {
-  const lines = fs.readFileSync(path.join(suiteDir, 'single/master.lpc'), 'utf8').split('\n');
-  const i = lines.findIndex((l) => l.includes('err = catch(login_ob = new(LOGIN_OB))'));
-  if (i < 0) throw new Error('dap-smoke: cannot find the connect() catch line in master.lpc');
-  return i + 1;
-})();
+const repoRoot = path.resolve(__dirname, "..");
+const driverPath = path.resolve(process.argv.at(2) || path.join(repoRoot, "build/src/driver"));
+const suiteDir = path.resolve(process.argv.at(3) || path.join(repoRoot, "testsuite"));
+const baseConfigRel = "etc/config.test";
+const dapConfigRel = "etc/config.dap-smoke.test";
+
 const DEBUGGER_PORT = 47110;
-const DEBUGGER_PASSWORD = 'dap-smoke-secret';
-const DEBUGGER_TCP_PORT = 47112;  // 'debugger tcp port': Content-Length framing
-const DEBUGGER_TLS_PORT = 47113;  // second boot: 'debugger tls'
+const DEBUGGER_PASSWORD = "dap-smoke-secret";
 
-// ---- tiny websocket client (RFC6455 client side, no deps) ---------------
+// ---- basic utilities ------------------------------------------------------
 
-class WSClient {
-  constructor(socket, host, port, subprotocol) {
-    this.sock = socket;
-    this.buf = Buffer.alloc(0);
-    this._onFrame = null;
-    this._pending = [];
-    this.onClose = () => {};
-    this.established = false;
-    this.negotiated = null;
-    const key = crypto.randomBytes(16).toString('base64');
-    this.acceptWant = crypto.createHash('sha1')
-      .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
-    socket.write(
-      `GET / HTTP/1.1\r\nHost: ${host}:${port}\r\nUpgrade: websocket\r\n` +
-      `Connection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\n` +
-      `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: ${subprotocol}\r\n\r\n`);
-    socket.on('data', (d) => this.feed(d));
-    socket.on('close', () => this.onClose());
-    socket.on('error', () => this.onClose());
-  }
-
-  feed(d) {
-    this.buf = Buffer.concat([this.buf, d]);
-    if (!this.established) {
-      const end = this.buf.indexOf('\r\n\r\n');
-      if (end === -1) return;
-      const head = this.buf.slice(0, end).toString('latin1');
-      this.buf = this.buf.slice(end + 4);
-      if (!/HTTP\/1\.1 101/.test(head)) throw new Error('upgrade refused:\n' + head);
-      const accept = /sec-websocket-accept:\s*(\S+)/i.exec(head);
-      if (!accept || accept[1] !== this.acceptWant) throw new Error('bad Sec-WebSocket-Accept');
-      const proto = /sec-websocket-protocol:\s*(\S+)/i.exec(head);
-      this.negotiated = proto ? proto[1] : null;
-      this.established = true;
-    }
-    for (;;) {
-      if (this.buf.length < 2) return;
-      const b0 = this.buf[0], b1 = this.buf[1];
-      const opcode = b0 & 0x0f;
-      let len = b1 & 0x7f, off = 2;
-      if (len === 126) {
-        if (this.buf.length < 4) return;
-        len = this.buf.readUInt16BE(2); off = 4;
-      } else if (len === 127) {
-        if (this.buf.length < 10) return;
-        len = Number(this.buf.readBigUInt64BE(2)); off = 10;
-      }
-      if (b1 & 0x80) off += 4;  // masked server frame (never, but be safe)
-      if (this.buf.length < off + len) return;
-      const payload = this.buf.slice(off, off + len);
-      this.buf = this.buf.slice(off + len);
-      if (opcode === 0x9) { this.sendFrame(0xA, payload); continue; }  // ping -> pong
-      if (opcode === 0x8) { this.sock.destroy(); this.onClose(); return; }
-      if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
-        if (this._onFrame) this._onFrame(payload);
-        else this._pending.push(payload);
-      }
-    }
-  }
-
-  get onFrame() { return this._onFrame; }
-  set onFrame(fn) {
-    this._onFrame = fn;
-    if (fn && this._pending.length) {
-      const q = this._pending;
-      this._pending = [];
-      for (const payload of q) fn(payload);
-    }
-  }
-
-  sendFrame(opcode, payload) {
-    const mask = crypto.randomBytes(4);
-    let head;
-    if (payload.length < 126) {
-      head = Buffer.from([0x80 | opcode, 0x80 | payload.length]);
-    } else if (payload.length < 65536) {
-      head = Buffer.alloc(4);
-      head[0] = 0x80 | opcode; head[1] = 0x80 | 126;
-      head.writeUInt16BE(payload.length, 2);
-    } else {
-      throw new Error('frame too large for this test client');
-    }
-    const masked = Buffer.from(payload);
-    for (let i = 0; i < masked.length; i++) masked[i] ^= mask[i & 3];
-    this.sock.write(Buffer.concat([head, mask, masked]));
-  }
-
-  sendText(str) { this.sendFrame(0x1, Buffer.from(str, 'utf8')); }
-  close() { try { this.sock.destroy(); } catch (_) {} }
+function logLine(msg) {
+  process.stdout.write(msg + "\n");
 }
 
-function connectWS(port, subprotocol) {
-  return new Promise((resolve, reject) => {
-    const to = setTimeout(() => reject(new Error('ws connect timeout')), 15000);
-    const sock = net.connect(port, '127.0.0.1', () => {
-      clearTimeout(to);
-      resolve(new WSClient(sock, '127.0.0.1', port, subprotocol));
-    });
-    sock.on('error', (e) => { clearTimeout(to); reject(e); });
-  });
+function errLine(msg) {
+  process.stderr.write(msg + "\n");
 }
 
-// A raw websocket upgrade with extra headers; resolves to the response head
-// ('' if the server closed without answering). Used for handshakes the
-// driver must refuse, where WSClient would throw.
-function rawUpgrade(port, subprotocol, extraHeaders) {
+function runSilent(fn) {
+  try {
+    fn();
+  } catch (e) {
+    return e;
+  }
+  return null;
+}
+
+function destroyQuiet(sock) {
+  if (sock && !sock.destroyed) {
+    sock.destroy();
+  }
+}
+
+function killProc(proc) {
+  runSilent(() => proc.kill("SIGKILL"));
+}
+
+function unlinkQuiet(filePath) {
+  if (fs.existsSync(filePath)) {
+    runSilent(() => fs.unlinkSync(filePath));
+  }
+}
+
+function escapeConfigValue(s) {
+  if (/[\r\n]/.test(s)) {
+    throw new Error("DEBUGGER_PASSWORD must not contain newlines");
+  }
+  return s;
+}
+
+function findMarkerLine(lines, marker, label) {
+  const i = lines.findIndex((l) => l.includes(marker));
+  if (i < 0) {
+    throw new Error("dap-smoke: cannot find " + label + " (" + marker + ")");
+  }
+  return i + 1;
+}
+
+function resolveMasterBpLine() {
+  const lines = fs.readFileSync(path.join(suiteDir, "single/master.lpc"), "utf8").split("\n");
+  return findMarkerLine(lines, "err = catch(login_ob = new(LOGIN_OB))", "master.lpc connect()");
+}
+
+function telnetPort(configText) {
+  const m = /^port number\s*:\s*(\d+)/m.exec(configText);
+  if (!m) {
+    throw new Error("no \"port number\" line in config");
+  }
+  return parseInt(m.at(1), 10);
+}
+
+function parseHexSortable(addr) {
+  const clean = String(addr || "").replace(/^0x/i, "").toLowerCase();
+  return clean.padStart(16, "0");
+}
+
+function compareHex(a, b) {
+  const sa = parseHexSortable(a);
+  const sb = parseHexSortable(b);
+  if (sa === sb) {
+    return 0;
+  }
+  return sa < sb ? -1 : 1;
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function waitForStep(fn, iv, startedAt, timeout, resolve) {
+  if (fn()) {
+    clearInterval(iv);
+    resolve(true);
+    return;
+  }
+  if (Date.now() - startedAt > timeout) {
+    clearInterval(iv);
+    resolve(false);
+  }
+}
+
+function waitFor(fn, timeout) {
   return new Promise((resolve) => {
-    const sock = net.connect(port, '127.0.0.1', () => {
-      const key = crypto.randomBytes(16).toString('base64');
-      sock.write(
-        `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\n` +
-        `Connection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\n` +
-        `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: ${subprotocol}\r\n` +
-        `${extraHeaders}\r\n`);
-    });
-    let head = '';
-    const done = () => { try { sock.destroy(); } catch (_) {} resolve(head); };
-    sock.on('data', (d) => {
-      head += d.toString('latin1');
-      if (head.includes('\r\n\r\n')) done();
-    });
-    sock.on('close', done);
-    sock.on('error', done);
-    setTimeout(done, 5000);
+    const t0 = Date.now();
+    const iv = setInterval(() => waitForStep(fn, iv, t0, timeout, resolve), 50);
   });
 }
 
-// DAP base-protocol framing over a plain socket ('debugger tcp port'); the
-// same onFrame/sendText/close surface as WSClient so DapClient runs over
-// either transport.
+const results = [];
+
+function formatCheckDetail(detail) {
+  return detail ? "  -- " + detail : "";
+}
+
+function check(name, ok, detail) {
+  results.push({ name: name, ok: Boolean(ok) });
+  const label = ok ? "PASS" : "FAIL";
+  logLine(`${label}  ${name}${formatCheckDetail(detail)}`);
+}
+
+// ---- TCP Content-Length transport -----------------------------------------
+
 class TcpClient {
   constructor(socket) {
     this.sock = socket;
     this.buf = Buffer.alloc(0);
     this._onFrame = null;
     this._pending = [];
-    this.onClose = () => {};
-    socket.on('data', (d) => this.feed(d));
-    socket.on('close', () => this.onClose());
-    socket.on('error', () => this.onClose());
+    this.onClose = null;
+    socket.on("data", (d) => this.feed(d));
+    socket.on("close", () => this._emitClose());
+    socket.on("error", () => this._emitClose());
   }
-  feed(d) {
-    this.buf = Buffer.concat([this.buf, d]);
-    for (;;) {
-      const end = this.buf.indexOf('\r\n\r\n');
-      if (end === -1) return;
-      const m = /content-length:\s*(\d+)/i.exec(this.buf.slice(0, end).toString('latin1'));
-      if (!m) throw new Error('bad DAP header from driver');
-      const len = parseInt(m[1], 10);
-      if (this.buf.length < end + 4 + len) return;
-      const payload = this.buf.slice(end + 4, end + 4 + len);
-      this.buf = this.buf.slice(end + 4 + len);
-      if (this._onFrame) this._onFrame(payload);
-      else this._pending.push(payload);
+
+  _emitClose() {
+    if (this.onClose) {
+      this.onClose();
     }
   }
-  get onFrame() { return this._onFrame; }
+
+  _deliver(payload) {
+    if (this._onFrame) {
+      this._onFrame(payload);
+    } else {
+      this._pending.push(payload);
+    }
+  }
+
+  _readOne() {
+    const end = this.buf.indexOf("\r\n\r\n");
+    if (end === -1) {
+      return false;
+    }
+    const m = /content-length:\s*(\d+)/i.exec(this.buf.slice(0, end).toString("latin1"));
+    if (!m) {
+      throw new Error("bad DAP header from driver");
+    }
+    const len = parseInt(m.at(1), 10);
+    if (this.buf.length < end + 4 + len) {
+      return false;
+    }
+    const payload = this.buf.slice(end + 4, end + 4 + len);
+    this.buf = this.buf.slice(end + 4 + len);
+    this._deliver(payload);
+    return true;
+  }
+
+  feed(d) {
+    this.buf = Buffer.concat([this.buf, d]);
+    let ok = this._readOne();
+    while (ok) {
+      ok = this._readOne();
+    }
+  }
+
+  get onFrame() {
+    return this._onFrame;
+  }
+
   set onFrame(fn) {
     this._onFrame = fn;
     const q = this._pending;
     this._pending = [];
-    for (const payload of q) fn(payload);
+    for (const payload of q) {
+      fn(payload);
+    }
   }
+
   sendText(str) {
-    const body = Buffer.from(str, 'utf8');
+    const body = Buffer.from(str, "utf8");
     this.sock.write(Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]));
   }
-  close() { try { this.sock.destroy(); } catch (_) {} }
+
+  close() {
+    destroyQuiet(this.sock);
+  }
 }
 
 function connectTCP(port) {
   return new Promise((resolve, reject) => {
-    const sock = net.connect(port, '127.0.0.1', () => resolve(new TcpClient(sock)));
-    sock.on('error', reject);
+    const to = setTimeout(() => reject(new Error("tcp connect timeout")), 15000);
+    const sock = net.connect(port, "127.0.0.1", () => {
+      clearTimeout(to);
+      resolve(new TcpClient(sock));
+    });
+    sock.on("error", (e) => {
+      clearTimeout(to);
+      reject(e);
+    });
   });
 }
 
-// Sends raw bytes and resolves to whatever came back before the server
-// closed ('' if nothing) -- for inputs the TCP transport must refuse.
 function rawExchange(port, bytes) {
   return new Promise((resolve) => {
-    let got = '';
-    let closed = false;
-    const sock = net.connect(port, '127.0.0.1', () => sock.write(bytes));
-    sock.on('data', (d) => { got += d.toString('latin1'); });
-    const done = (c) => { closed = c; try { sock.destroy(); } catch (_) {} resolve({ got, closed }); };
-    sock.on('close', () => done(true));
-    sock.on('error', () => done(true));
+    let got = "";
+    const sock = net.connect(port, "127.0.0.1", () => sock.write(bytes));
+    sock.on("data", (d) => {
+      got += d.toString("latin1");
+    });
+    const done = (closed) => {
+      destroyQuiet(sock);
+      resolve({ got: got, closed: closed });
+    };
+    sock.on("close", () => done(true));
+    sock.on("error", () => done(true));
     setTimeout(() => done(false), 3000);
   });
 }
 
-function connectWSS(port, subprotocol) {
-  return new Promise((resolve, reject) => {
-    const to = setTimeout(() => reject(new Error('wss connect timeout')), 15000);
-    // testsuite/etc/cert.pem is self-signed.
-    const sock = tls.connect({ port, host: '127.0.0.1', rejectUnauthorized: false }, () => {
-      clearTimeout(to);
-      resolve(new WSClient(sock, '127.0.0.1', port, subprotocol));
-    });
-    sock.on('error', (e) => { clearTimeout(to); reject(e); });
-  });
+// ---- minimal DAP client ---------------------------------------------------
+
+function tryResolveWaiter(w, msg) {
+  if (w.pred(msg)) {
+    w.resolve(msg);
+    return true;
+  }
+  return false;
 }
 
-// ---- minimal DAP request/response/event client --------------------------
-
 class DapClient {
-  constructor(ws) {
-    this.ws = ws;
+  constructor(transport) {
+    this.ws = transport;
     this.seq = 1;
     this.waiters = [];
     this.msgs = [];
-    ws.onFrame = (payload) => {
-      let msg;
-      try { msg = JSON.parse(payload.toString('utf8')); } catch (_) { return; }
-      this.msgs.push(msg);
-      this.waiters = this.waiters.filter((w) => {
-        if (w.pred(msg)) { w.resolve(msg); return false; }
-        return true;
-      });
-    };
+    transport.onFrame = (payload) => this._onPayload(payload);
   }
+
+  _onPayload(payload) {
+    let msg = null;
+    try {
+      msg = JSON.parse(payload.toString("utf8"));
+    } catch (e) {
+      return;
+    }
+    this.msgs.push(msg);
+    this.waiters = this.waiters.filter((w) => !tryResolveWaiter(w, msg));
+  }
+
   send(command, args) {
-    const msg = { seq: this.seq++, type: 'request', command, arguments: args || {} };
+    const msg = { seq: this.seq++, type: "request", command: command, arguments: args || {} };
     this.ws.sendText(JSON.stringify(msg));
     return msg.seq;
   }
+
   wait(pred, what, ms) {
+    const existing = this.msgs.find(pred);
+    if (existing) {
+      return Promise.resolve(existing);
+    }
     return new Promise((resolve, reject) => {
-      for (const m of this.msgs) if (pred(m)) return resolve(m);
-      const to = setTimeout(() => reject(new Error('dap timeout waiting for ' + what)), ms || 10000);
-      this.waiters.push({ pred, resolve: (m) => { clearTimeout(to); resolve(m); } });
+      const to = setTimeout(() => reject(new Error("dap timeout waiting for " + what)), ms || 10000);
+      this.waiters.push({
+        pred: pred,
+        resolve: (m) => {
+          clearTimeout(to);
+          resolve(m);
+        },
+      });
     });
   }
+
   async request(command, args, ms) {
     const seq = this.send(command, args);
-    return this.wait((m) => m.type === 'response' && m.request_seq === seq, command, ms);
+    return this.wait((m) => m.type === "response" && m.request_seq === seq, command, ms);
   }
+
   event(name, ms) {
-    return this.wait((m) => m.type === 'event' && m.event === name, 'event:' + name, ms);
+    return this.wait((m) => m.type === "event" && m.event === name, "event:" + name, ms);
   }
-  clearMsgs() { this.msgs.length = 0; }
+
+  clearMsgs() {
+    this.msgs.length = 0;
+  }
 }
 
-// ---- helpers --------------------------------------------------------------
+// ---- test helpers ---------------------------------------------------------
 
-const results = [];
-function check(name, ok, detail) {
-  results.push({ name, ok });
-  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  -- ' + detail : ''}`);
+function waitEvent(c, name, ms) {
+  return c.event(name, ms).catch(() => null);
 }
 
-function waitFor(fn, timeout, what) {
+function waitClosed(transport, ms) {
   return new Promise((resolve) => {
-    const t0 = Date.now();
-    const iv = setInterval(() => {
-      if (fn()) { clearInterval(iv); resolve(true); }
-      else if (Date.now() - t0 > timeout) { clearInterval(iv); resolve(false); }
-    }, 50);
+    transport.onClose = () => resolve(true);
+    setTimeout(() => resolve(false), ms);
   });
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function telnetPort(configText) {
-  const m = /^port number\s*:\s*(\d+)/m.exec(configText);
-  if (!m) throw new Error('no "port number" line in config');
-  return parseInt(m[1], 10);
+function isSuccessBody(resp) {
+  return Boolean(resp && resp.success && resp.body);
 }
 
-// ---- the test ---------------------------------------------------------
+function hasEvalResult(resp, expected) {
+  return isSuccessBody(resp) && resp.body.result === expected;
+}
+
+function hasSetVarValue(resp, expected) {
+  return isSuccessBody(resp) && resp.body.value === expected;
+}
+
+function stoppedWithReason(evt, reason) {
+  return Boolean(evt && evt.body && evt.body.reason === reason);
+}
+
+function frameStartsWith(frame, prefix) {
+  return Boolean(frame && String(frame.name).startsWith(prefix));
+}
+
+function firstBp(resp) {
+  if (!isSuccessBody(resp) || !Array.isArray(resp.body.breakpoints)) {
+    return null;
+  }
+  return resp.body.breakpoints.at(0);
+}
+
+function extractTopFrameSync(t) {
+  if (!isSuccessBody(t) || !Array.isArray(t.body.stackFrames)) {
+    return {};
+  }
+  return t.body.stackFrames.at(0) || {};
+}
+
+async function fetchTopFrame(c) {
+  return extractTopFrameSync(await c.request("stackTrace", {}));
+}
+
+function spawnDriverProcess(configRel) {
+  const proc = childProcess.spawn(driverPath, [configRel], { cwd: suiteDir, stdio: ["ignore", "pipe", "pipe"] });
+  const state = { proc: proc, log: "" };
+  proc.stdout.on("data", (d) => {
+    state.log += d;
+  });
+  proc.stderr.on("data", (d) => {
+    state.log += d;
+  });
+  process.on("exit", () => killProc(proc));
+  return state;
+}
+
+// ---- driver smoke test sections -------------------------------------------
+
+async function testTcpSecurity(port) {
+  const post = await rawExchange(
+    port,
+    "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}"
+  );
+  check("an HTTP request to the DAP port is closed unanswered", post.closed && post.got === "", JSON.stringify(post));
+
+  const flood = new DapClient(await connectTCP(port));
+  const floodClosed = waitClosed(flood.ws, 5000);
+  for (let i = 0; i < 40; i++) {
+    flood.send("initialize", {});
+  }
+  check("a client flooding requests without attaching is closed", await floodClosed);
+
+  const bad = new DapClient(await connectTCP(port));
+  await bad.request("initialize", {});
+  const badClosed = waitClosed(bad.ws, 5000);
+  const resp = await bad.request("attach", { token: "wrong-token" });
+  check("bad attach token is rejected", resp.success === false);
+  check("rejected client connection is closed", await badClosed);
+
+  const retry = await rawExchange(port, "Content-Length: 2\r\n\r\n{}");
+  check("a retry right after a bad token is refused", retry.closed && retry.got === "", JSON.stringify(retry));
+  await sleep(1200);
+}
+
+function isMasterTopFrame(top, bpLine) {
+  return top.line === bpLine && Boolean(top.source) && top.source.path === "/single/master.lpc";
+}
+
+function hasExpectedScopeNames(scopeList) {
+  const scopeNames = scopeList.map((s) => s.name);
+  return ["Arguments", "Locals", "Object variables"].every((n) => scopeNames.includes(n));
+}
+
+function hasMasterGlobals(varsResp) {
+  const vars = varsResp.body.variables || [];
+  const hasErrorVar = vars.find((v) => v.name === "has_error");
+  return Boolean(hasErrorVar && hasErrorVar.type === "int");
+}
+
+function hasMasterLocals(varsResp) {
+  const names = (varsResp.body.variables || []).map((v) => v.name);
+  return names.includes("login_ob") && names.includes("err");
+}
+
+async function verifyMasterBreakVars(c, bpLine) {
+  const st = await c.request("stackTrace", {});
+  const top = extractTopFrameSync(st);
+  check("stackTrace shows the stopped frame at the breakpoint line", isMasterTopFrame(top, bpLine), JSON.stringify(top));
+
+  const scopes = await c.request("scopes", { frameId: 0 });
+  const scopeList = scopes.body.scopes || [];
+  check("scopes include Arguments, Locals, and Object variables", hasExpectedScopeNames(scopeList), JSON.stringify(scopeList));
+
+  const globalsScope = scopeList.find((s) => s.name === "Object variables");
+  const globals = await c.request("variables", { variablesReference: globalsScope.variablesReference });
+  check("object variables include a known master.lpc global", hasMasterGlobals(globals), JSON.stringify(globals.body));
+
+  const localsScope = scopeList.find((s) => s.name === "Locals");
+  const localsBefore = await c.request("variables", { variablesReference: localsScope.variablesReference });
+  check("Locals scope shows the compiler-captured real names", hasMasterLocals(localsBefore), JSON.stringify(localsBefore.body));
+  return localsScope;
+}
+
+async function verifyMasterStepAndContinue(c, telnet, bpLine) {
+  c.clearMsgs();
+  await c.request("next", { threadId: 1 });
+  const stepStopped = await waitEvent(c, "stopped", 15000);
+  const top2 = stepStopped ? await fetchTopFrame(c) : null;
+  const stepOk = stoppedWithReason(stepStopped, "step") && Boolean(top2) && top2.line > bpLine;
+  check("step (next) advances to a later line in the same frame", stepOk, JSON.stringify(top2));
+
+  let telnetData = "";
+  telnet.on("data", (d) => {
+    telnetData += d.toString("latin1");
+  });
+  await c.request("continue", { threadId: 1 });
+  check("continue resumes the world (telnet banner arrives)", await waitFor(() => telnetData.length > 0, 10000));
+}
+
+async function verifyMasterSetVariable(c, localsScope, telnet, bpLine) {
+  const ref = localsScope.variablesReference;
+  const setVar = await c.request("setVariable", { variablesReference: ref, name: "err", value: "\"probed-by-dap-smoke\"" });
+  check("setVariable writes a real local by its captured name", hasSetVarValue(setVar, "\"probed-by-dap-smoke\""), JSON.stringify(setVar));
+
+  const localsAfter = await c.request("variables", { variablesReference: ref });
+  const errAfter = (localsAfter.body.variables || []).find((v) => v.name === "err");
+  const visible = Boolean(errAfter && errAfter.value === "\"probed-by-dap-smoke\"");
+  check("the write is visible in a subsequent variables fetch", visible, JSON.stringify(errAfter));
+
+  const restoreVar = await c.request("setVariable", { variablesReference: ref, name: "err", value: "0" });
+  check("setVariable restores err to falsy 0 (also exercises a string->int type change)", hasSetVarValue(restoreVar, "0"), JSON.stringify(restoreVar));
+
+  await verifyMasterStepAndContinue(c, telnet, bpLine);
+}
+
+function hasInitFilters(init) {
+  return isSuccessBody(init) && Array.isArray(init.body.exceptionBreakpointFilters);
+}
+
+function isBpVerifiedAt(bp0, bpLine) {
+  return Boolean(bp0 && bp0.verified && bp0.line === bpLine);
+}
+
+function isSingleThreadOne(threads) {
+  if (!isSuccessBody(threads) || threads.body.threads.length !== 1) {
+    return false;
+  }
+  return threads.body.threads.at(0).id === 1;
+}
+
+function hitExpectedBp(stopped, bpId) {
+  return stoppedWithReason(stopped, "breakpoint") && stopped.body.hitBreakpointIds.at(0) === bpId;
+}
+
+async function testInitialSession(port, tPort, bpLine) {
+  const c = new DapClient(await connectTCP(port));
+  const init = await c.request("initialize", {});
+  check("initialize succeeds with exception filter capabilities", hasInitFilters(init));
+
+  const attach = await c.request("attach", { token: DEBUGGER_PASSWORD });
+  check("attach with correct token succeeds", attach.success === true);
+  await c.event("initialized");
+
+  const bps = await c.request("setBreakpoints", { source: { path: "/single/master.c" }, breakpoints: [{ line: bpLine }] });
+  const bp0 = firstBp(bps);
+  check("setBreakpoints verifies a real code line", isBpVerifiedAt(bp0, bpLine), JSON.stringify(bps.body));
+
+  await c.request("configurationDone", {});
+  const threads = await c.request("threads", {});
+  check("threads reports the single LPC thread", isSingleThreadOne(threads));
+
+  const telnet = net.connect(tPort, "127.0.0.1");
+  telnet.on("error", () => null);
+  const stopped = await waitEvent(c, "stopped", 15000);
+  check("breakpoint hit stops the VM", hitExpectedBp(stopped, bp0.id));
+
+  const localsScope = await verifyMasterBreakVars(c, bpLine);
+  await verifyMasterSetVariable(c, localsScope, telnet, bpLine);
+
+  const sources = await c.request("loadedSources", {});
+  check("loadedSources lists at least one program", sources.body.sources.length > 0);
+  return { c: c, telnet: telnet, masterBpId: bp0.id };
+}
+
+function hasMasterObjectInfo(info) {
+  if (!isSuccessBody(info) || !info.body.found) {
+    return false;
+  }
+  return info.body.program === "/single/master.lpc" && Array.isArray(info.body.variables);
+}
+
+function listsMasterObject(objList) {
+  return isSuccessBody(objList) && objList.body.objects.some((o) => o.name === "/single/master");
+}
+
+function hasSourceText(src, needle) {
+  return Boolean(src && src.success && src.body.content.includes(needle));
+}
+
+function wasClosedEmpty(res) {
+  return Boolean(res && res.closed && res.got === "");
+}
+
+async function testRunningIntrospection(c, port) {
+  const objList = await c.request("fluffos_objects", { filter: "single/master", start: 0, count: 10 });
+  check("fluffos_objects lists /single/master while running", listsMasterObject(objList));
+
+  const info = await c.request("fluffos_object", { name: "/single/master" });
+  check("fluffos_object returns program and variables for /single/master", hasMasterObjectInfo(info));
+
+  const files = await c.request("fluffos_files", { path: "/single" });
+  check("fluffos_files lists testsuite/single", files.body.files.length > 0);
+
+  const slashObj = await c.request("fluffos/objects", { filter: "single/master", start: 0, count: 10 });
+  check("fluffos/objects slash alias returns matching objects", listsMasterObject(slashObj));
+
+  const runEval = await c.request("fluffos/eval", { expression: "6 * 7" });
+  check("fluffos/eval evaluates while running", hasEvalResult(runEval, "42"), JSON.stringify(runEval));
+
+  const src = await c.request("source", { path: "/single/master.lpc" });
+  check("source returns real file content", hasSourceText(src, "object connect()"));
+
+  const busy = await rawExchange(port, "Content-Length: 2\r\n\r\n{}");
+  check("a second TCP client is refused while a session is attached", wasClosedEmpty(busy));
+}
+
+async function testHitCondition(c, tPort, bpLine) {
+  c.clearMsgs();
+  const hcBps = await c.request("setBreakpoints", { source: { path: "/single/master.c" }, breakpoints: [{ line: bpLine, hitCondition: ">= 2" }] });
+  const bp0 = firstBp(hcBps);
+  check("setBreakpoints accepts a hitCondition and still verifies", bp0 && bp0.verified === true, JSON.stringify(hcBps.body));
+
+  const t2 = net.connect(tPort, "127.0.0.1");
+  t2.on("error", () => null);
+  const notStopped = await waitEvent(c, "stopped", 3000);
+  check("hitCondition \">= 2\" does not stop on the first hit", notStopped === null);
+
+  const t3 = net.connect(tPort, "127.0.0.1");
+  t3.on("error", () => null);
+  const onSecond = await waitEvent(c, "stopped", 15000);
+  check("hitCondition \">= 2\" stops on the second hit", hitExpectedBp(onSecond, bp0.id), JSON.stringify(onSecond));
+  await c.request("continue", { threadId: 1 });
+  t2.end("quit\r\n");
+  t3.end("quit\r\n");
+}
+
+function makeFixtureContext(c, telnet) {
+  const fixLines = fs.readFileSync(path.join(suiteDir, "clone/dap_fixture.lpc"), "utf8").split("\n");
+  const ctx = {
+    c: c,
+    telnet: telnet,
+    fixturePath: "/clone/dap_fixture.lpc",
+    out: "",
+    fixLine: (marker) => findMarkerLine(fixLines, marker, "dap_fixture.lpc"),
+    runCaller: () => {
+      ctx.out = "";
+      c.clearMsgs();
+      telnet.write("eval return \"/clone/dap_fixture\"->caller()\r\n");
+    },
+    setBp: (bp) => c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [bp] }),
+  };
+  telnet.on("data", (d) => {
+    ctx.out += d.toString("latin1");
+  });
+  return ctx;
+}
+
+function hasBoundBpEvent(c, bpId) {
+  return c.msgs.some(
+    (m) => m.type === "event" && m.event === "breakpoint" && m.body.breakpoint.id === bpId && m.body.breakpoint.verified === true
+  );
+}
+
+async function testFixtureStepping(ctx) {
+  const c = ctx.c;
+  c.clearMsgs();
+  const pend = await ctx.setBp({ line: ctx.fixLine("DAP_CALLER_LINE") });
+  const pendBp = firstBp(pend);
+  check("a breakpoint in a not-yet-loaded file is pending (unverified)", pendBp && pendBp.verified === false, JSON.stringify(pend.body));
+
+  ctx.runCaller();
+  const atCaller = await waitEvent(c, "stopped", 15000);
+  check("the pending breakpoint binds when its program loads", hasBoundBpEvent(c, pendBp.id));
+
+  const f1 = await fetchTopFrame(c);
+  const atLine = Boolean(atCaller) && f1.line === ctx.fixLine("DAP_CALLER_LINE") && frameStartsWith(f1, "caller (");
+  check("it stops at the caller line", atLine, JSON.stringify(f1));
+
+  c.clearMsgs();
+  await c.request("stepIn", { threadId: 1 });
+  await waitEvent(c, "stopped", 10000);
+  const f2 = await fetchTopFrame(c);
+  check("stepIn enters the callee", frameStartsWith(f2, "add ("), JSON.stringify(f2));
+
+  c.clearMsgs();
+  await c.request("stepOut", { threadId: 1 });
+  await waitEvent(c, "stopped", 10000);
+  const f3 = await fetchTopFrame(c);
+  check("stepOut returns to the caller", frameStartsWith(f3, "caller ("), JSON.stringify(f3));
+
+  await c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [] });
+  await c.request("continue", { threadId: 1 });
+  check("the stepped call completes with the right result", await waitFor(() => ctx.out.includes("Result = 50"), 10000), ctx.out.slice(-200));
+}
+
+async function checkHoverValues(ev) {
+  const h1 = await ev("b", "hover");
+  check("hover shows a plain variable", hasEvalResult(h1, "3"), JSON.stringify(h1));
+
+  const ha = await ev("dbg_arr[1]", "hover");
+  check("hover resolves array index path without code execution", hasEvalResult(ha, "20"), JSON.stringify(ha));
+
+  const hm = await ev("dbg_map[\"k\"]", "hover");
+  check("hover resolves mapping bracket key path without code execution", hasEvalResult(hm, "77"), JSON.stringify(hm));
+
+  const hd = await ev("dbg_map.k", "hover");
+  check("hover resolves mapping dot key path without code execution", hasEvalResult(hd, "77"), JSON.stringify(hd));
+
+  const h2 = await ev("b + 1", "hover");
+  check("hover never evaluates an expression", !h2.success, JSON.stringify(h2));
+}
+
+async function checkEvalExpressions(ev) {
+  const e1 = await ev("a + b");
+  check("evaluate an expression over the arguments", hasEvalResult(e1, "5"), JSON.stringify(e1));
+
+  const e2 = await ev("secret + stop + 1");
+  check("evaluate reads object globals, private ones included", hasEvalResult(e2, "8"), JSON.stringify(e2));
+
+  const e3 = await ev("query_parked_result() + 1");
+  check("evaluate calls the object's own functions", hasEvalResult(e3, "1"), JSON.stringify(e3));
+
+  const e4 = await ev("no_such_variable + 1");
+  check("a compile error comes back as the message", !e4.success && /no_such_variable|[Uu]ndefined/.test(e4.message || ""), JSON.stringify(e4));
+
+  const e5 = await ev("error(\"dap-smoke eval boom\")");
+  check("a runtime error comes back as the message", !e5.success && String(e5.message).includes("dap-smoke eval boom"), JSON.stringify(e5));
+}
+
+async function checkMemoryCleanAfterEval(ctx) {
+  ctx.out = "";
+  ctx.telnet.write("eval return \"/clone/dap_fixture\"->check_mem_clean()\r\n");
+  const got = await waitFor(() => ctx.out.includes("Result = "), 10000);
+  const clean = got && ctx.out.includes("Result = \"\"");
+  check("check_memory reports clean refs after evaluate cache activity", clean, ctx.out.slice(-200));
+}
+
+async function testFixtureEvaluateAndHover(ctx) {
+  const c = ctx.c;
+  await ctx.setBp({ line: ctx.fixLine("DAP_STEP_INTO_TARGET") });
+  ctx.runCaller();
+  const inAdd = await waitEvent(c, "stopped", 15000);
+  const fe = await fetchTopFrame(c);
+  check("stops in add() for evaluation", inAdd && frameStartsWith(fe, "add ("), JSON.stringify(fe));
+
+  const ev = (expr, mode) => c.request("evaluate", { expression: expr, frameId: fe.id, context: mode || "watch" });
+  await checkEvalExpressions(ev);
+  await checkHoverValues(ev);
+
+  const e6 = await ev("a = 40", "repl");
+  check("an assignment in the console writes the argument", hasEvalResult(e6, "40"), JSON.stringify(e6));
+
+  await c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [] });
+  await c.request("continue", { threadId: 1 });
+  check("the resumed code uses the written value", await waitFor(() => ctx.out.includes("Result = 430"), 10000), ctx.out.slice(-200));
+
+  await checkMemoryCleanAfterEval(ctx);
+}
+
+function strictlyIncreasingAddrs(ins) {
+  for (let i = 1; i < ins.length; i++) {
+    if (compareHex(ins.at(i).address, ins.at(i - 1).address) <= 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasPcAtOffset(ins, at) {
+  return ins.length === 12 && at === 4 && ins.at(at).instruction.length > 0;
+}
+
+function isValidDisassembleWindow(dis, ins, ip, at) {
+  return Boolean(ip) && dis.success && hasPcAtOffset(ins, at);
+}
+
+function isInvalidPadding(before) {
+  const ins = isSuccessBody(before) ? before.body.instructions : [];
+  return ins.length === 3 && ins.every((i) => i.presentationHint === "invalid");
+}
+
+function hasInstructionAtLine(ins, filePath, target) {
+  return ins.some((i) => i.location && i.location.path === filePath && i.line === target);
+}
+
+function isInstructionStepped(istop, fi, ip, target) {
+  return stoppedWithReason(istop, "step") && fi.line === target && compareHex(fi.instructionPointerReference, ip) > 0;
+}
+
+async function verifyDisassembleEdges(c, ip, target) {
+  const before = await c.request("disassemble", { memoryReference: ip, instructionOffset: -100000, instructionCount: 3 });
+  check("a window before the program is padded with invalid entries", isInvalidPadding(before));
+
+  const bogus = await c.request("disassemble", { memoryReference: "0x7fff00000000", instructionCount: 1 });
+  check("an unknown memory reference is refused", bogus.success === false);
+
+  c.clearMsgs();
+  await c.request("next", { threadId: 1, granularity: "instruction" });
+  const istop = await waitEvent(c, "stopped", 10000);
+  const fi = await fetchTopFrame(c);
+  check("an instruction step moves one opcode, not one line", isInstructionStepped(istop, fi, ip, target), `${ip} -> ${fi.instructionPointerReference} line ${fi.line}`);
+}
+
+async function testDisassemblyWindow(ctx, fc, target) {
+  const c = ctx.c;
+  const ip = fc.instructionPointerReference || "0x0";
+  const dis = await c.request("disassemble", { memoryReference: ip, instructionOffset: -4, instructionCount: 12 });
+  const ins = isSuccessBody(dis) && Array.isArray(dis.body.instructions) ? dis.body.instructions : [];
+  const at = ins.findIndex((i) => i.address === ip);
+  check("disassemble returns the requested window around the frame's pc", isValidDisassembleWindow(dis, ins, fc.instructionPointerReference, at), JSON.stringify(ins.slice(Math.max(0, at - 1), at + 2)));
+  check("instruction addresses are strictly increasing", strictlyIncreasingAddrs(ins));
+  check("instructions carry their source line", hasInstructionAtLine(ins, ctx.fixturePath, target));
+
+  await verifyDisassembleEdges(c, ip, target);
+}
+
+function hasOutputText(c, expected) {
+  return c.msgs.some((m) => m.type === "event" && m.event === "output" && m.body.output === expected);
+}
+
+async function checkSingleLogpoint(ctx, target, logMessage, expectedOut, label) {
+  const c = ctx.c;
+  await ctx.setBp({ line: target, logMessage: logMessage });
+  ctx.runCaller();
+  const logged = await waitFor(() => hasOutputText(c, expectedOut), 10000);
+  const logStop = c.msgs.find((m) => m.type === "event" && m.event === "stopped");
+  check(label, logged && !logStop, JSON.stringify(c.msgs.filter((m) => m.type === "event").map((m) => [m.event, m.body && m.body.output])));
+  await waitFor(() => ctx.out.includes("Result = 50"), 10000);
+}
+
+async function testFalseAndTrueConditions(ctx, target) {
+  const c = ctx.c;
+  await ctx.setBp({ line: target, condition: "a == 99" });
+  ctx.runCaller();
+  const noStop = await waitEvent(c, "stopped", 3000);
+  const completed = await waitFor(() => ctx.out.includes("Result = 50"), 10000);
+  check("a false condition does not stop", noStop === null && completed, JSON.stringify(noStop));
+
+  await ctx.setBp({ line: target, condition: "a == 2 && b == 3" });
+  ctx.runCaller();
+  const condStop = await waitEvent(c, "stopped", 15000);
+  const fc = await fetchTopFrame(c);
+  check("a true condition stops", stoppedWithReason(condStop, "breakpoint") && frameStartsWith(fc, "add ("), JSON.stringify(condStop));
+
+  await testDisassemblyWindow(ctx, fc, target);
+  await c.request("continue", { threadId: 1 });
+  await waitFor(() => ctx.out.includes("Result = 50"), 10000);
+}
+
+async function testBrokenCondition(ctx, target) {
+  const c = ctx.c;
+  await ctx.setBp({ line: target, condition: "no_such_thing > 1" });
+  ctx.runCaller();
+  const badStop = await waitEvent(c, "stopped", 15000);
+  const badOk = stoppedWithReason(badStop, "exception") && String(badStop.body.text).includes("no_such_thing");
+  check("a broken condition stops and says why", badOk, JSON.stringify(badStop));
+  await c.request("continue", { threadId: 1 });
+  await waitFor(() => ctx.out.includes("Result = 50"), 10000);
+}
+
+async function testConditionAndLogpoints(ctx) {
+  const target = ctx.fixLine("DAP_STEP_INTO_TARGET");
+  await testFalseAndTrueConditions(ctx, target);
+  await testBrokenCondition(ctx, target);
+  await checkSingleLogpoint(ctx, target, "add({a}, {b})", "add(2, 3)\n", "a logpoint logs its interpolated message and does not stop");
+  await checkSingleLogpoint(ctx, target, "x={{ok}} {sprintf(\"{%d}\", a)}", "x={ok} {2}\n", "logpoint handles escaped braces and quoted braces in expressions");
+  await ctx.c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [] });
+}
+
+async function writeStopAtPause(c, spinFrame) {
+  if (!spinFrame) {
+    return;
+  }
+  const sc = await c.request("scopes", { frameId: spinFrame.id });
+  const g = (sc.body.scopes || []).find((x) => x.name === "Object variables");
+  const w = await c.request("setVariable", { variablesReference: g.variablesReference, name: "stop", value: "1" });
+  check("setVariable on a global at a pause point", w.success, JSON.stringify(w));
+}
+
+async function checkPauseRunawayLoop(ctx) {
+  const c = ctx.c;
+  ctx.out = "";
+  c.clearMsgs();
+  ctx.telnet.write("eval return \"/clone/dap_fixture\"->spin()\r\n");
+  await sleep(500);
+  await c.request("pause", { threadId: 1 });
+  const paused = await waitEvent(c, "stopped", 10000);
+  const t = await c.request("stackTrace", {});
+  const frames = isSuccessBody(t) ? t.body.stackFrames : [];
+  const spinFrame = frames.find((f) => frameStartsWith(f, "spin ("));
+  check("pause stops a runaway loop inside it", stoppedWithReason(paused, "pause") && spinFrame, JSON.stringify(frames.map((f) => f.name)));
+
+  await writeStopAtPause(c, spinFrame);
+  await c.request("continue", { threadId: 1 });
+  check("the loop ends once the global is set", await waitFor(() => /Result = [0-9]+/.test(ctx.out), 10000), ctx.out.slice(-200));
+}
+
+async function testUncaughtExceptionStop(ctx) {
+  const c = ctx.c;
+  c.clearMsgs();
+  await c.request("setExceptionBreakpoints", { filters: ["uncaught"] });
+  ctx.telnet.write("eval \"/clone/dap_fixture\"->boom()\r\n");
+  const exc = await waitEvent(c, "stopped", 15000);
+  check("an uncaught error stops with reason \"exception\"", stoppedWithReason(exc, "exception"), JSON.stringify(exc));
+
+  const info = await c.request("exceptionInfo", { threadId: 1 });
+  check("exceptionInfo carries the error text", info.success && String(info.body.description).includes("dap-smoke boom"), JSON.stringify(info.body));
+  await c.request("setExceptionBreakpoints", { filters: [] });
+  await c.request("continue", { threadId: 1 });
+}
+
+async function testFunctionBreakpointStop(ctx) {
+  const c = ctx.c;
+  c.clearMsgs();
+  const fbp = await c.request("setFunctionBreakpoints", { breakpoints: [{ name: "add" }] });
+  const fbp0 = firstBp(fbp);
+  check("setFunctionBreakpoints binds a loaded function", fbp0 && fbp0.verified === true, JSON.stringify(fbp.body));
+
+  ctx.runCaller();
+  const atFn = await waitEvent(c, "stopped", 15000);
+  const ff = await fetchTopFrame(c);
+  check("a function breakpoint stops on entry, reason \"function breakpoint\"", stoppedWithReason(atFn, "function breakpoint") && frameStartsWith(ff, "add ("), JSON.stringify(ff));
+
+  await c.request("setFunctionBreakpoints", { breakpoints: [] });
+  await c.request("continue", { threadId: 1 });
+  check("the call completes after it", await waitFor(() => ctx.out.includes("Result = 50"), 10000), ctx.out.slice(-200));
+}
+
+async function testExceptionAndPauseAndFnBp(ctx) {
+  await testUncaughtExceptionStop(ctx);
+  await checkPauseRunawayLoop(ctx);
+  await testFunctionBreakpointStop(ctx);
+}
+
+async function addScopeVariables(c, scope, byName) {
+  const v = await c.request("variables", { variablesReference: scope.variablesReference });
+  for (const x of v.body.variables || []) {
+    byName.set(x.name, x.value);
+  }
+}
+
+async function collectFrameScopeVars(c, frameId) {
+  const sc = await c.request("scopes", { frameId: frameId });
+  const scopeList = sc.body.scopes || [];
+  const byName = new Map();
+  for (const scope of scopeList) {
+    await addScopeVariables(c, scope, byName);
+  }
+  return { scopes: scopeList, byName: byName };
+}
+
+async function inspectParkedThread(ctx, ct) {
+  const c = ctx.c;
+  const cs = await c.request("stackTrace", { threadId: ct.id });
+  const cf = extractTopFrameSync(cs);
+  check("its stack is the parked frame, at the await", cf.line === ctx.fixLine("DAP_PARKED_LINE"), JSON.stringify(cs.body));
+
+  const col = await collectFrameScopeVars(c, cf.id);
+  const savedOk = col.byName.get("seed") === "21" && col.byName.get("doubled") === "42";
+  check("its saved argument and local are shown by name", savedOk, JSON.stringify(Object.fromEntries(col.byName)));
+
+  const lsc = col.scopes.find((x) => x.name === "Locals");
+  const w = await c.request("setVariable", { variablesReference: lsc.variablesReference, name: "doubled", value: "99" });
+  check("setVariable writes the parked frame", w.success, JSON.stringify(w));
+}
+
+function isResumedWaiterFrame(afterAwait, fb, expectedLine) {
+  return stoppedWithReason(afterAwait, "step") && frameStartsWith(fb, "waiter (") && fb.line === expectedLine;
+}
+
+async function testNextOverAwait(ctx) {
+  const c = ctx.c;
+  c.clearMsgs();
+  await ctx.setBp({ line: ctx.fixLine("DAP_AWAIT_LINE") });
+  ctx.telnet.write("eval return \"/clone/dap_fixture\"->waiter()\r\n");
+  const atAwait = await waitEvent(c, "stopped", 15000);
+  const fa = await fetchTopFrame(c);
+  const stopOk = Boolean(atAwait) && fa.line === ctx.fixLine("DAP_AWAIT_LINE") && frameStartsWith(fa, "waiter (");
+  check("stops on the await line", stopOk, JSON.stringify(fa));
+
+  await c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [] });
+  c.clearMsgs();
+  await c.request("next", { threadId: 1 });
+  const afterAwait = await waitEvent(c, "stopped", 15000);
+  const fb = await fetchTopFrame(c);
+  check("next over an await stops after it, in the same async body", isResumedWaiterFrame(afterAwait, fb, ctx.fixLine("DAP_AFTER_AWAIT_LINE")), JSON.stringify(fb));
+  await c.request("continue", { threadId: 1 });
+}
+
+async function testAsyncAndCoroutines(ctx) {
+  await testNextOverAwait(ctx);
+
+  const c = ctx.c;
+  ctx.out = "";
+  ctx.telnet.write("eval \"/clone/dap_fixture\"->make_gate()\r\n");
+  await waitFor(() => ctx.out.includes("Result"), 10000);
+  ctx.telnet.write("eval \"/clone/dap_fixture\"->parked_waiter(21)\r\n");
+  await sleep(500);
+  c.clearMsgs();
+  await c.request("pause", { threadId: 1 });
+  ctx.telnet.write("eval return 1\r\n");
+  await waitEvent(c, "stopped", 10000);
+
+  const thr = await c.request("threads", {});
+  const ct = (thr.body.threads || []).find((t) => String(t.name).startsWith("async parked_waiter()"));
+  check("a parked async function is listed as a thread", Boolean(ct), JSON.stringify(thr.body));
+  if (ct) {
+    await inspectParkedThread(ctx, ct);
+  }
+  await c.request("continue", { threadId: 1 });
+  ctx.out = "";
+  ctx.telnet.write("eval \"/clone/dap_fixture\"->open_gate()\r\n");
+  await sleep(500);
+  ctx.telnet.write("eval return \"/clone/dap_fixture\"->query_parked_result()\r\n");
+  check("the write took effect when it resumed", await waitFor(() => ctx.out.includes("Result = 99"), 10000), ctx.out.slice(-200));
+}
+
+async function testDisconnectSafety(ctx, drvState, port) {
+  const c = ctx.c;
+  c.clearMsgs();
+  await c.request("pause", { threadId: 1 });
+  ctx.telnet.write("look\r\n");
+  const pausedEvt = await waitEvent(c, "stopped", 10000);
+  check("pause stops the VM", Boolean(pausedEvt));
+
+  c.ws.close();
+  await sleep(1000);
+  check("driver notices the killed client", drvState.log.includes("Debugger: client connection closed."));
+
+  const c2 = new DapClient(await connectTCP(port));
+  const init2 = await c2.request("initialize", {});
+  const attach2 = await c2.request("attach", { token: DEBUGGER_PASSWORD });
+  await c2.request("setBreakpoints", { source: { path: "/single/master.c" }, breakpoints: [] });
+  check("mud is not frozen after client death", init2.success && attach2.success && drvState.log.includes("Initializations complete"));
+
+  await c2.request("disconnect", {});
+  c2.ws.close();
+}
+
+async function bootAndWaitDriver(tPort) {
+  logLine(`booting ${driverPath} ${dapConfigRel} (debugger port ${DEBUGGER_PORT}, telnet ${tPort})`);
+  const drvState = spawnDriverProcess(dapConfigRel);
+  const up = await waitFor(() => drvState.log.includes("Initializations complete"), 60000);
+  if (!up) {
+    errLine("driver did not boot; log tail:\n" + drvState.log.slice(-2000));
+    process.exit(2);
+  }
+  const expectedBanner = `Debugger: listening on 127.0.0.1:${DEBUGGER_PORT} (DAP over TCP, Content-Length framing).`;
+  check("debugger listener came up", drvState.log.includes(expectedBanner));
+  return drvState;
+}
+
+function hasExited(proc) {
+  return proc.exitCode !== null || proc.signalCode !== null;
+}
+
+async function runFixtureSuite(ctx) {
+  await testFixtureStepping(ctx);
+  await testFixtureEvaluateAndHover(ctx);
+  await testConditionAndLogpoints(ctx);
+  await testExceptionAndPauseAndFnBp(ctx);
+  await testAsyncAndCoroutines(ctx);
+}
 
 async function main() {
   if (!fs.existsSync(driverPath)) {
-    console.error('driver not found: ' + driverPath);
+    errLine("driver not found: " + driverPath);
     process.exit(2);
   }
 
-  // A dedicated config so this test never races other suites/instances for
-  // the debugger port; derived from config.test, not hand-duplicated, so it
-  // never drifts from the real port layout.
-  const baseConfig = fs.readFileSync(path.join(suiteDir, baseConfigRel), 'utf8');
-  const dapConfig = baseConfig +
-    `\ndebugger port : ${DEBUGGER_PORT}\ndebugger password : ${DAP_ESCAPE(DEBUGGER_PASSWORD)}\n` +
-    `debugger tcp port : ${DEBUGGER_TCP_PORT}\n`;
+  const bpLine = resolveMasterBpLine();
+  const baseConfig = fs.readFileSync(path.join(suiteDir, baseConfigRel), "utf8");
+  const dapConfig = baseConfig + `\ndebugger port : ${DEBUGGER_PORT}\ndebugger password : ${escapeConfigValue(DEBUGGER_PASSWORD)}\n`;
   fs.writeFileSync(path.join(suiteDir, dapConfigRel), dapConfig);
-  const telnet_port = telnetPort(dapConfig);
+  const tPort = telnetPort(dapConfig);
+  process.on("exit", () => unlinkQuiet(path.join(suiteDir, dapConfigRel)));
 
-  console.log(`booting ${driverPath} ${dapConfigRel} (debugger port ${DEBUGGER_PORT}, telnet ${telnet_port})`);
-  const driver = spawn(driverPath, [dapConfigRel], { cwd: suiteDir, stdio: ['ignore', 'pipe', 'pipe'] });
-  let driverLog = '';
-  driver.stdout.on('data', (d) => { driverLog += d; });
-  driver.stderr.on('data', (d) => { driverLog += d; });
-  const kill = () => { try { driver.kill('SIGKILL'); } catch (_) {} };
-  const cleanupConfig = () => { try { fs.unlinkSync(path.join(suiteDir, dapConfigRel)); } catch (_) {} };
-  process.on('exit', () => { kill(); cleanupConfig(); });
+  const drvState = await bootAndWaitDriver(tPort);
+  await testTcpSecurity(DEBUGGER_PORT);
+  const sess = await testInitialSession(DEBUGGER_PORT, tPort, bpLine);
+  await testRunningIntrospection(sess.c, DEBUGGER_PORT);
+  await testHitCondition(sess.c, tPort, bpLine);
 
-  const up = await waitFor(() => driverLog.includes('Initializations complete'), 60000);
-  if (!up) {
-    console.error('driver did not boot; log tail:\n' + driverLog.slice(-2000));
-    process.exit(2);
-  }
-  check('debugger listener came up', driverLog.includes(`Debugger: listening on 127.0.0.1:${DEBUGGER_PORT}`));
+  const ctx = makeFixtureContext(sess.c, sess.telnet);
+  await runFixtureSuite(ctx);
+  await testDisconnectSafety(ctx, drvState, DEBUGGER_PORT);
 
-  // 0. a browser-originated handshake (any Origin header) is refused before
-  // the upgrade: otherwise any web page could attach under the default
-  // loopback/no-password config.
-  {
-    const head = await rawUpgrade(DEBUGGER_PORT, 'dap', 'Origin: http://evil.example\r\n');
-    check('a handshake from a web page (Origin header) is refused', !/HTTP\/1\.1 101/.test(head));
-    check('the refusal is logged', await waitFor(() => driverLog.includes('Debugger: refused a connection from a web page'), 5000));
-  }
+  killProc(drvState.proc);
+  await waitFor(() => hasExited(drvState.proc), 10000);
+  unlinkQuiet(path.join(suiteDir, dapConfigRel));
 
-  // 0b. an unauthenticated connection cannot keep the driver busy: past a
-  // small number of messages without a successful attach it is closed.
-  {
-    const flood = new DapClient(await connectWS(DEBUGGER_PORT, 'dap'));
-    const closed = new Promise((resolve) => {
-      flood.ws.onClose = () => resolve(true);
-      setTimeout(() => resolve(false), 5000);
-    });
-    for (let i = 0; i < 40; i++) flood.send('initialize', {});
-    check('a client flooding requests without attaching is closed', await closed);
-  }
-
-  // 1. bad token is rejected, and the connection is actually closed (not
-  // just told "no") -- this is the exact race tools/dap-smoke.js's driver
-  // counterpart (src/debugger/transport_lws.cc) must get right: the reject
-  // response must be flushed to the wire before the socket is torn down.
-  {
-    const bad = new DapClient(await connectWS(DEBUGGER_PORT, 'dap'));
-    await bad.request('initialize', {});
-    const resp = await bad.request('attach', { token: 'wrong-token' });
-    check('bad attach token is rejected', resp.success === false);
-    const closed = await new Promise((resolve) => {
-      bad.ws.onClose = () => resolve(true);
-      setTimeout(() => resolve(false), 5000);
-    });
-    check('rejected client connection is closed', closed);
-    // A password can't be guessed at connection rate: a retry within a
-    // second of a bad token is refused before the upgrade.
-    const retry = await rawUpgrade(DEBUGGER_PORT, 'dap', '');
-    check('a retry right after a bad token is refused', !/HTTP\/1\.1 101/.test(retry));
-    await new Promise((r) => setTimeout(r, 1200));
-  }
-
-  // 2. real session
-  const c = new DapClient(await connectWS(DEBUGGER_PORT, 'dap'));
-  const init = await c.request('initialize', {});
-  check('initialize succeeds with exception filter capabilities',
-        init.success && Array.isArray(init.body && init.body.exceptionBreakpointFilters));
-  const attach = await c.request('attach', { token: DEBUGGER_PASSWORD });
-  check('attach with correct token succeeds', attach.success === true);
-  await c.event('initialized');
-
-  const bps = await c.request('setBreakpoints', {
-    // Deliberately a ".c" path against a real ".lpc" file: pins the
-    // extension-blind path matching documented in AGENTS.md.
-    source: { path: '/single/master.c' },
-    breakpoints: [{ line: BP_LINE }],
-  });
-  check('setBreakpoints verifies a real code line',
-        bps.success && bps.body.breakpoints.length === 1 &&
-        bps.body.breakpoints[0].verified === true && bps.body.breakpoints[0].line === BP_LINE,
-        JSON.stringify(bps.body));
-
-  await c.request('configurationDone', {});
-  const threads = await c.request('threads', {});
-  check('threads reports the single LPC thread',
-        threads.success && threads.body.threads.length === 1 && threads.body.threads[0].id === 1);
-
-  // 3. hit the breakpoint via a real player connection (master::connect()).
-  const telnet = net.connect(telnet_port, '127.0.0.1');
-  telnet.on('error', () => {});
-  const stopped = await c.event('stopped', 15000).catch(() => null);
-  check('breakpoint hit stops the VM',
-        !!stopped && stopped.body.reason === 'breakpoint' &&
-        JSON.stringify(stopped.body.hitBreakpointIds) === JSON.stringify([bps.body.breakpoints[0].id]));
-
-  const st = await c.request('stackTrace', {});
-  const top = st.body && st.body.stackFrames && st.body.stackFrames[0];
-  check('stackTrace shows the stopped frame at the breakpoint line',
-        !!top && top.line === BP_LINE && top.source.path === '/single/master.lpc',
-        JSON.stringify(top));
-
-  const scopes = await c.request('scopes', { frameId: 0 });
-  const scopeNames = (scopes.body.scopes || []).map((s) => s.name);
-  check('scopes include Arguments, Locals, and Object variables',
-        ['Arguments', 'Locals', 'Object variables'].every((n) => scopeNames.includes(n)),
-        JSON.stringify(scopeNames));
-
-  const globalsScope = scopes.body.scopes.find((s) => s.name === 'Object variables');
-  const globals = await c.request('variables', { variablesReference: globalsScope.variablesReference });
-  const hasErrorVar = (globals.body.variables || []).find((v) => v.name === 'has_error');
-  check('object variables include a known master.lpc global',
-        !!hasErrorVar && hasErrorVar.type === 'int', JSON.stringify(hasErrorVar));
-
-  // 3b. Locals scope: connect() declares `object login_ob; mixed err;` --
-  // with "debugger port" set (as this config always has it), the compiler
-  // captures real local names (DESIGN.md §9), so these must show as
-  // "login_ob"/"err", never "local0"/"local1".
-  const localsScope = scopes.body.scopes.find((s) => s.name === 'Locals');
-  const localsBefore = await c.request('variables', { variablesReference: localsScope.variablesReference });
-  const localNames = (localsBefore.body.variables || []).map((v) => v.name);
-  check('Locals scope shows the compiler-captured real names',
-        localNames.includes('login_ob') && localNames.includes('err'),
-        JSON.stringify(localNames));
-
-  // setVariable against a real stopped frame (the GTest suite can only
-  // reach the object-global/array/mapping paths, not this one -- there's no
-  // live csp/fp outside a real stopped VM). Restore `err` to falsy 0
-  // afterward so connect()'s `if (err) destruct(this_object())` below --
-  // this_object() being the MASTER object here -- never fires; the rest of
-  // this script's telnet/continue checks depend on the master staying alive.
-  const setVar = await c.request('setVariable', {
-    variablesReference: localsScope.variablesReference, name: 'err', value: '"probed-by-dap-smoke"',
-  });
-  check('setVariable writes a real local by its captured name',
-        setVar.success && setVar.body.value === '"probed-by-dap-smoke"', JSON.stringify(setVar));
-  const localsAfterWrite = await c.request('variables', { variablesReference: localsScope.variablesReference });
-  const errAfterWrite = (localsAfterWrite.body.variables || []).find((v) => v.name === 'err');
-  check('the write is visible in a subsequent variables fetch',
-        !!errAfterWrite && errAfterWrite.value === '"probed-by-dap-smoke"', JSON.stringify(errAfterWrite));
-
-  const restoreVar = await c.request('setVariable', {
-    variablesReference: localsScope.variablesReference, name: 'err', value: '0',
-  });
-  check('setVariable restores err to falsy 0 (also exercises a string->int type change)',
-        restoreVar.success && restoreVar.body.value === '0', JSON.stringify(restoreVar));
-
-  // 4. step, then continue -- the world must resume (telnet data flows).
-  c.clearMsgs();
-  await c.request('next', { threadId: 1 });
-  const stepStopped = await c.event('stopped', 15000).catch(() => null);
-  const st2 = stepStopped ? await c.request('stackTrace', {}) : null;
-  check('step (next) advances to a later line in the same frame',
-        !!stepStopped && stepStopped.body.reason === 'step' &&
-        st2 && st2.body.stackFrames[0].line > BP_LINE,
-        st2 && JSON.stringify(st2.body.stackFrames[0]));
-
-  let telnetData = '';
-  telnet.on('data', (d) => { telnetData += d.toString('latin1'); });
-  await c.request('continue', { threadId: 1 });
-  const resumed = await waitFor(() => telnetData.length > 0, 10000);
-  check('continue resumes the world (telnet banner arrives)', resumed);
-
-  // 5. introspection while RUNNING (no pause required).
-  const sources = await c.request('loadedSources', {});
-  check('loadedSources lists at least one program', sources.body.sources.length > 0);
-
-  const objs = await c.request('fluffos_objects', { filter: 'master', count: 5 });
-  check('fluffos_objects finds the loaded master object',
-        objs.body.objects.some((o) => o.name === '/single/master'), JSON.stringify(objs.body));
-
-  // The VS Code "LPC Objects" view (tools/vscode-lpc-debug/objects_view.js),
-  // driven against this driver through a stub of the vscode classes it uses.
-  {
-    const { createObjectsView } = require('./vscode-lpc-debug/objects_view');
-    class TreeItem { constructor(label, collapsibleState) { this.label = label; this.collapsibleState = collapsibleState; } }
-    const fakeVscode = {
-      EventEmitter: class { constructor() { this.event = () => {}; } fire() {} },
-      TreeItem,
-      TreeItemCollapsibleState: { None: 0, Collapsed: 1 },
-      ThemeIcon: class { constructor(id) { this.id = id; } },
-      Uri: { file: (f) => ({ fsPath: f }) },
-    };
-    const session = { customRequest: async (cmd, a) => (await c.request(cmd, a)).body };
-    const view = createObjectsView(fakeVscode, { session: () => session, toLocal: (p) => '/local' + p });
-    view.setFilter('single/master');
-    const roots = await view.provider.getChildren();
-    const master = roots.find((n) => n.name === '/single/master');
-    check('the objects view lists filtered objects', !!master && master.item.collapsibleState === 1,
-          JSON.stringify(roots.map((n) => n.item.label)));
-    const kids = master ? await view.provider.getChildren(master) : [];
-    const vars = kids.find((n) => String(n.item.label).startsWith('variables'));
-    const varKids = vars ? await view.provider.getChildren(vars) : [];
-    check('expanding an object shows its program (openable) and variables',
-          kids.length >= 2 && kids[0].item.label === 'program /single/master.lpc' &&
-          kids[0].item.command && kids[0].item.command.arguments[0].fsPath === '/local/single/master.lpc' &&
-          varKids.some((v) => v.item.label === 'has_error'),
-          JSON.stringify(kids.map((k) => k.item.label)));
-    view.setFilter('');
-    const all = await view.provider.getChildren();
-    check('an unfiltered object list pages with a "more" node',
-          all.length > 1 && (all[all.length - 1].kind === 'more' || all.length < 200),
-          `${all.length} nodes`);
-    view.dispose();
-  }
-
-  const files = await c.request('fluffos_files', { path: '/single' });
-  check('fluffos_files lists testsuite/single', files.body.files.length > 0);
-
-  const src = await c.request('source', { path: '/single/master.lpc' });
-  check('source returns real file content',
-        src.success && src.body.content.includes('object connect()'));
-
-  // 5b. hitCondition: re-setBreakpoints on the same line (REPLACING the
-  // unconditional breakpoint from step 3) with ">= 2" -- a fresh connection
-  // is a fresh hit of the same bytecode address, so the first of two new
-  // connections must NOT stop, only the second.
-  c.clearMsgs();
-  const hcBps = await c.request('setBreakpoints', {
-    source: { path: '/single/master.c' },
-    breakpoints: [{ line: BP_LINE, hitCondition: '>= 2' }],
-  });
-  check('setBreakpoints accepts a hitCondition and still verifies',
-        hcBps.success && hcBps.body.breakpoints.length === 1 &&
-        hcBps.body.breakpoints[0].verified === true, JSON.stringify(hcBps.body));
-
-  const telnet2 = net.connect(telnet_port, '127.0.0.1');
-  telnet2.on('error', () => {});
-  const notStoppedYet = await c.event('stopped', 3000).catch(() => null);
-  check('hitCondition ">= 2" does not stop on the first hit', notStoppedYet === null);
-
-  const telnet3 = net.connect(telnet_port, '127.0.0.1');
-  telnet3.on('error', () => {});
-  const stoppedOnSecond = await c.event('stopped', 15000).catch(() => null);
-  check('hitCondition ">= 2" stops on the second hit',
-        !!stoppedOnSecond && stoppedOnSecond.body.reason === 'breakpoint' &&
-        JSON.stringify(stoppedOnSecond.body.hitBreakpointIds) ===
-          JSON.stringify([hcBps.body.breakpoints[0].id]),
-        JSON.stringify(stoppedOnSecond));
-
-  await c.request('continue', { threadId: 1 });
-
-  // 5c. Stepping, exception stops and pausing a runaway loop, driven through
-  // the first telnet session's `eval` command against
-  // testsuite/clone/dap_fixture.lpc (lines found by their marker comments).
-  const fixLines = fs.readFileSync(path.join(suiteDir, 'clone/dap_fixture.lpc'), 'utf8').split('\n');
-  const fixLine = (marker) => {
-    const i = fixLines.findIndex((l) => l.includes(marker));
-    if (i < 0) throw new Error('dap-smoke: marker ' + marker + ' not in dap_fixture.lpc');
-    return i + 1;
-  };
-  const fixturePath = '/clone/dap_fixture.lpc';
-  {
-    const topFrame = async () => {
-      const t = await c.request('stackTrace', {});
-      return (t.body && t.body.stackFrames && t.body.stackFrames[0]) || {};
-    };
-
-    // A breakpoint in a file nothing has loaded yet stays pending, then binds
-    // (with a `breakpoint` changed event) when the program compiles.
-    c.clearMsgs();
-    const pend = await c.request('setBreakpoints', {
-      source: { path: fixturePath }, breakpoints: [{ line: fixLine('DAP_CALLER_LINE') }],
-    });
-    check('a breakpoint in a not-yet-loaded file is pending (unverified)',
-          pend.success && pend.body.breakpoints[0].verified === false, JSON.stringify(pend.body));
-    telnet.write('eval return "/clone/dap_fixture"->caller()\r\n');
-    const atCaller = await c.event('stopped', 15000).catch(() => null);
-    const bound = c.msgs.find((m) => m.type === 'event' && m.event === 'breakpoint' &&
-                                     m.body.breakpoint.id === pend.body.breakpoints[0].id &&
-                                     m.body.breakpoint.verified === true);
-    check('the pending breakpoint binds when its program loads', !!bound);
-    const f1 = await topFrame();
-    check('it stops at the caller line', !!atCaller && f1.line === fixLine('DAP_CALLER_LINE') &&
-          String(f1.name).startsWith('caller ('), JSON.stringify(f1));
-
-    c.clearMsgs();
-    await c.request('stepIn', { threadId: 1 });
-    await c.event('stopped', 10000).catch(() => null);
-    const f2 = await topFrame();
-    check('stepIn enters the callee', String(f2.name).startsWith('add ('), JSON.stringify(f2));
-
-    c.clearMsgs();
-    await c.request('stepOut', { threadId: 1 });
-    await c.event('stopped', 10000).catch(() => null);
-    const f3 = await topFrame();
-    check('stepOut returns to the caller', String(f3.name).startsWith('caller ('), JSON.stringify(f3));
-
-    let out = '';
-    const onData = (d) => { out += d.toString('latin1'); };
-    telnet.on('data', onData);
-    await c.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [] });
-    await c.request('continue', { threadId: 1 });
-    check('the stepped call completes with the right result', await waitFor(() => out.includes('Result = 50'), 10000), out.slice(-200));
-
-    // Expression evaluation in a stopped frame (DESIGN.md 18.5): arguments,
-    // globals (private ones too), calls into the object, errors, hover, and
-    // a write to an argument that the resumed code then uses.
-    c.clearMsgs();
-    await c.request('setBreakpoints', {
-      source: { path: fixturePath }, breakpoints: [{ line: fixLine('DAP_STEP_INTO_TARGET') }],
-    });
-    out = '';
-    telnet.write('eval return "/clone/dap_fixture"->caller()\r\n');
-    const inAdd = await c.event('stopped', 15000).catch(() => null);
-    const fe = await topFrame();
-    check('stops in add() for evaluation', !!inAdd && String(fe.name).startsWith('add ('), JSON.stringify(fe));
-    const ev = async (expression, context) =>
-      c.request('evaluate', { expression, frameId: fe.id, context: context || 'watch' });
-    const e1 = await ev('a + b');
-    check('evaluate an expression over the arguments', e1.success && e1.body.result === '5', JSON.stringify(e1));
-    const e2 = await ev('secret + stop + 1');
-    check('evaluate reads object globals, private ones included',
-          e2.success && e2.body.result === '8', JSON.stringify(e2));
-    const e3 = await ev('query_parked_result() + 1');
-    check("evaluate calls the object's own functions", e3.success && e3.body.result === '1', JSON.stringify(e3));
-    const e4 = await ev('no_such_variable + 1');
-    check('a compile error comes back as the message',
-          !e4.success && /no_such_variable|[Uu]ndefined/.test(e4.message || ''), JSON.stringify(e4));
-    const e5 = await ev('error("dap-smoke eval boom")');
-    check('a runtime error comes back as the message',
-          !e5.success && String(e5.message).includes('dap-smoke eval boom'), JSON.stringify(e5));
-    const h1 = await ev('b', 'hover');
-    check('hover shows a plain variable', h1.success && h1.body.result === '3', JSON.stringify(h1));
-    const h2 = await ev('b + 1', 'hover');
-    check('hover never evaluates an expression', !h2.success, JSON.stringify(h2));
-    const e6 = await ev('a = 40', 'repl');
-    check('an assignment in the console writes the argument', e6.success && e6.body.result === '40', JSON.stringify(e6));
-    await c.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [] });
-    await c.request('continue', { threadId: 1 });
-    check('the resumed code uses the written value', await waitFor(() => out.includes('Result = 430'), 10000),
-          out.slice(-200));
-
-    // Conditional breakpoints and logpoints (DESIGN.md 18.5), evaluated in
-    // the hitting frame.
-    const target = fixLine('DAP_STEP_INTO_TARGET');
-    const setBp = (bp) => c.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [bp] });
-    const runCaller = async () => {
-      out = '';
-      c.clearMsgs();
-      telnet.write('eval return "/clone/dap_fixture"->caller()\r\n');
-    };
-    await setBp({ line: target, condition: 'a == 99' });
-    await runCaller();
-    const noStop = await c.event('stopped', 3000).catch(() => null);
-    check('a false condition does not stop', noStop === null && (await waitFor(() => out.includes('Result = 50'), 10000)),
-          JSON.stringify(noStop && noStop.body));
-    await setBp({ line: target, condition: 'a == 2 && b == 3' });
-    await runCaller();
-    const condStop = await c.event('stopped', 15000).catch(() => null);
-    const fc = await topFrame();
-    check('a true condition stops', !!condStop && condStop.body.reason === 'breakpoint' &&
-          String(fc.name).startsWith('add ('), JSON.stringify(condStop && condStop.body));
-    // Disassembly (DESIGN.md 18.6): the frame's instruction pointer, a window
-    // around it, and an instruction-granularity step.
-    {
-      const ip = fc.instructionPointerReference;
-      const dis = await c.request('disassemble', { memoryReference: ip || '0x0', instructionOffset: -4, instructionCount: 12 });
-      const ins = (dis.body && dis.body.instructions) || [];
-      const at = ins.findIndex((i) => i.address === ip);
-      check('disassemble returns the requested window around the frame\'s pc',
-            !!ip && dis.success && ins.length === 12 && at === 4 && ins[at].instruction.length > 0,
-            JSON.stringify(ins.slice(Math.max(0, at - 1), at + 2)));
-      const addrs = ins.map((i) => BigInt(i.address));
-      check('instruction addresses are strictly increasing', addrs.every((a, i) => i === 0 || a > addrs[i - 1]));
-      check('instructions carry their source line',
-            ins.some((i) => i.location && i.location.path === fixturePath && i.line === target),
-            JSON.stringify(ins.filter((i) => i.location)));
-      const before = await c.request('disassemble', { memoryReference: ip || '0x0', instructionOffset: -100000, instructionCount: 3 });
-      check('a window before the program is padded with invalid entries',
-            before.success && before.body.instructions.length === 3 &&
-            before.body.instructions.every((i) => i.presentationHint === 'invalid'));
-      const bogus = await c.request('disassemble', { memoryReference: '0x7fff00000000', instructionCount: 1 });
-      check('an unknown memory reference is refused', bogus.success === false);
-      c.clearMsgs();
-      await c.request('next', { threadId: 1, granularity: 'instruction' });
-      const istop = await c.event('stopped', 10000).catch(() => null);
-      const fi = await topFrame();
-      check('an instruction step moves one opcode, not one line',
-            !!istop && istop.body.reason === 'step' && fi.line === target &&
-            BigInt(fi.instructionPointerReference) > BigInt(ip),
-            `${ip} -> ${fi.instructionPointerReference} line ${fi.line}`);
-    }
-    await c.request('continue', { threadId: 1 });
-    await waitFor(() => out.includes('Result = 50'), 10000);
-    await setBp({ line: target, condition: 'no_such_thing > 1' });
-    await runCaller();
-    const badStop = await c.event('stopped', 15000).catch(() => null);
-    check('a broken condition stops and says why',
-          !!badStop && badStop.body.reason === 'exception' && String(badStop.body.text).includes('no_such_thing'),
-          JSON.stringify(badStop && badStop.body));
-    await c.request('continue', { threadId: 1 });
-    await waitFor(() => out.includes('Result = 50'), 10000);
-    await setBp({ line: target, logMessage: 'add({a}, {b})' });
-    await runCaller();
-    const logged = await waitFor(() => c.msgs.some((m) => m.type === 'event' && m.event === 'output' &&
-                                                          m.body.output === 'add(2, 3)\n'), 10000);
-    const logStop = c.msgs.find((m) => m.type === 'event' && m.event === 'stopped');
-    check('a logpoint logs its interpolated message and does not stop', logged && !logStop,
-          JSON.stringify(c.msgs.filter((m) => m.type === 'event').map((m) => [m.event, m.body && m.body.output])));
-    await waitFor(() => out.includes('Result = 50'), 10000);
-    await c.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [] });
-
-    // Break on an uncaught LPC error.
-    c.clearMsgs();
-    await c.request('setExceptionBreakpoints', { filters: ['uncaught'] });
-    telnet.write('eval "/clone/dap_fixture"->boom()\r\n');
-    const exc = await c.event('stopped', 15000).catch(() => null);
-    check('an uncaught error stops with reason "exception"', !!exc && exc.body.reason === 'exception',
-          JSON.stringify(exc && exc.body));
-    const info = await c.request('exceptionInfo', { threadId: 1 });
-    check('exceptionInfo carries the error text',
-          info.success && String(info.body.description).includes('dap-smoke boom'), JSON.stringify(info.body));
-    await c.request('setExceptionBreakpoints', { filters: [] });
-    await c.request('continue', { threadId: 1 });
-
-    // Pause interrupts a runaway loop -- the case the main-loop pump alone can
-    // never reach -- and a global written at that pause ends the loop.
-    out = '';
-    c.clearMsgs();
-    telnet.write('eval return "/clone/dap_fixture"->spin()\r\n');
-    await sleep(500);
-    await c.request('pause', { threadId: 1 });
-    const paused = await c.event('stopped', 10000).catch(() => null);
-    const t = await c.request('stackTrace', {});
-    const frames = (t.body && t.body.stackFrames) || [];
-    const spinFrame = frames.find((f) => String(f.name).startsWith('spin ('));
-    check('pause stops a runaway loop inside it', !!paused && paused.body.reason === 'pause' && !!spinFrame,
-          JSON.stringify(frames.map((f) => f.name)));
-    if (spinFrame) {
-      const sc = await c.request('scopes', { frameId: spinFrame.id });
-      const g = (sc.body.scopes || []).find((x) => x.name === 'Object variables');
-      const w = await c.request('setVariable', { variablesReference: g.variablesReference, name: 'stop', value: '1' });
-      check('setVariable on a global at a pause point', w.success, JSON.stringify(w));
-    }
-    await c.request('continue', { threadId: 1 });
-    check('the loop ends once the global is set', await waitFor(() => /Result = [0-9]+/.test(out), 10000), out.slice(-200));
-
-    // A function breakpoint stops on entry to the named function, wherever
-    // it is called from (DESIGN.md 18.3).
-    c.clearMsgs();
-    const fbp = await c.request('setFunctionBreakpoints', { breakpoints: [{ name: 'add' }] });
-    check('setFunctionBreakpoints binds a loaded function',
-          fbp.success && fbp.body.breakpoints[0].verified === true, JSON.stringify(fbp.body));
-    out = '';
-    telnet.write('eval return "/clone/dap_fixture"->caller()\r\n');
-    const atFn = await c.event('stopped', 15000).catch(() => null);
-    const ff = await topFrame();
-    check('a function breakpoint stops on entry, reason "function breakpoint"',
-          !!atFn && atFn.body.reason === 'function breakpoint' && String(ff.name).startsWith('add ('),
-          JSON.stringify(atFn && atFn.body) + ' ' + JSON.stringify(ff));
-    await c.request('setFunctionBreakpoints', { breakpoints: [] });
-    await c.request('continue', { threadId: 1 });
-    check('the call completes after it', await waitFor(() => out.includes('Result = 50'), 10000), out.slice(-200));
-
-    // `next` over an `await` stops where THIS async body resumes (the line
-    // after the await), not in the caller that got the promise meanwhile.
-    c.clearMsgs();
-    await c.request('setBreakpoints', {
-      source: { path: fixturePath }, breakpoints: [{ line: fixLine('DAP_AWAIT_LINE') }],
-    });
-    telnet.write('eval return "/clone/dap_fixture"->waiter()\r\n');
-    const atAwait = await c.event('stopped', 15000).catch(() => null);
-    const fa = await topFrame();
-    check('stops on the await line', !!atAwait && fa.line === fixLine('DAP_AWAIT_LINE') &&
-          String(fa.name).startsWith('waiter ('), JSON.stringify(fa));
-    await c.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [] });
-    c.clearMsgs();
-    await c.request('next', { threadId: 1 });
-    const afterAwait = await c.event('stopped', 15000).catch(() => null);
-    const fb = await topFrame();
-    check('next over an await stops after it, in the same async body',
-          !!afterAwait && afterAwait.body.reason === 'step' &&
-          String(fb.name).startsWith('waiter (') && fb.line === fixLine('DAP_AFTER_AWAIT_LINE'),
-          JSON.stringify(fb));
-    await c.request('continue', { threadId: 1 });
-
-    // A parked async function is a thread of its own (DESIGN.md 18.4): its
-    // saved frame is its stack, its saved arguments and locals its scopes,
-    // and a write to one takes effect when it resumes.
-    out = '';
-    telnet.write('eval "/clone/dap_fixture"->make_gate()\r\n');
-    await waitFor(() => out.includes('Result'), 10000);
-    telnet.write('eval "/clone/dap_fixture"->parked_waiter(21)\r\n');
-    await sleep(500);
-    c.clearMsgs();
-    await c.request('pause', { threadId: 1 });
-    telnet.write('eval return 1\r\n');
-    await c.event('stopped', 10000).catch(() => null);
-    const thr = await c.request('threads', {});
-    const ct = (thr.body.threads || []).find((t) => String(t.name).startsWith('async parked_waiter()'));
-    check('a parked async function is listed as a thread', !!ct, JSON.stringify(thr.body));
-    if (ct) {
-      const cs = await c.request('stackTrace', { threadId: ct.id });
-      const cf = (cs.body.stackFrames || [])[0] || {};
-      check("its stack is the parked frame, at the await", cf.line === fixLine('DAP_PARKED_LINE'),
-            JSON.stringify(cs.body));
-      const sc = await c.request('scopes', { frameId: cf.id });
-      const byName = {};
-      for (const scope of sc.body.scopes || []) {
-        const v = await c.request('variables', { variablesReference: scope.variablesReference });
-        for (const x of v.body.variables || []) byName[x.name] = x.value;
-      }
-      check('its saved argument and local are shown by name',
-            byName.seed === '21' && byName.doubled === '42', JSON.stringify(byName));
-      const lsc = (sc.body.scopes || []).find((x) => x.name === 'Locals');
-      const w = await c.request('setVariable', { variablesReference: lsc.variablesReference, name: 'doubled', value: '99' });
-      check('setVariable writes the parked frame', w.success, JSON.stringify(w));
-    }
-    await c.request('continue', { threadId: 1 });
-    out = '';
-    telnet.write('eval "/clone/dap_fixture"->open_gate()\r\n');
-    await sleep(500);
-    telnet.write('eval return "/clone/dap_fixture"->query_parked_result()\r\n');
-    check('the write took effect when it resumed', await waitFor(() => out.includes('Result = 99'), 10000),
-          out.slice(-200));
-    telnet.removeListener('data', onData);
-  }
-
-  // 6. disconnect-while-stopped safety net: arm a pause, let it stop, then
-  // kill the client's raw socket (no `disconnect` request) -- the driver
-  // must notice via LWS_CALLBACK_CLOSED and resume on its own.
-  c.clearMsgs();
-  await c.request('pause', { threadId: 1 });
-  telnet.write('look\r\n');
-  const pausedEvt = await c.event('stopped', 10000).catch(() => null);
-  check('pause stops the VM', !!pausedEvt);
-  c.ws.close();
-  await sleep(1000);
-  const afterKillLog = driverLog.includes('Debugger: client connection closed.');
-  check('driver notices the killed client', afterKillLog);
-  // A fresh session must be able to attach and run a command -- proof the
-  // world actually un-froze rather than staying stopped forever.
-  const c2 = new DapClient(await connectWS(DEBUGGER_PORT, 'dap'));
-  await c2.request('initialize', {});
-  await c2.request('attach', { token: DEBUGGER_PASSWORD });
-  await c2.request('setBreakpoints', { source: { path: '/single/master.c' }, breakpoints: [] });
-  const stillAlive = await waitFor(() => driverLog.includes('Initializations complete'), 2000);
-  check('mud is not frozen after client death', stillAlive);
-  // 7. the raw-TCP transport ('debugger tcp port'), and the single-client
-  // rule spanning both transports (c2 is still attached over websocket).
-  {
-    const busy = await rawExchange(DEBUGGER_TCP_PORT, 'Content-Length: 2\r\n\r\n{}');
-    check('a TCP client is refused while a websocket client is attached', busy.closed && busy.got === '');
-  }
-  await c2.request('disconnect', {});
-  c2.ws.close();
-  await sleep(500);
-  {
-    // What a web page's cross-origin fetch() to the port looks like: refused
-    // on the request line, before any body is read.
-    const post = await rawExchange(DEBUGGER_TCP_PORT,
-      'POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}');
-    check('an HTTP request to the TCP port is closed unanswered', post.closed && post.got === '', JSON.stringify(post));
-    const t = new DapClient(await connectTCP(DEBUGGER_TCP_PORT));
-    const tinit = await t.request('initialize', {});
-    check('initialize over TCP', tinit.success === true);
-    const tattach = await t.request('attach', { token: DEBUGGER_PASSWORD });
-    check('attach over TCP', tattach.success === true);
-    await t.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [{ line: fixLine('DAP_STEP_INTO_TARGET') }] });
-    t.clearMsgs();
-    telnet.write('eval return "/clone/dap_fixture"->caller()\r\n');
-    const tstop = await t.event('stopped', 15000).catch(() => null);
-    check('a breakpoint stops over TCP', !!tstop && tstop.body.reason === 'breakpoint');
-    const tst = await t.request('stackTrace', { threadId: 1 });
-    check('stackTrace over TCP', tst.success && String(tst.body.stackFrames[0].name).startsWith('add ('));
-    await t.request('setBreakpoints', { source: { path: fixturePath }, breakpoints: [] });
-    await t.request('continue', { threadId: 1 });
-    await t.request('disconnect', {});
-    t.ws.close();
-  }
-
-  kill();
-  await waitFor(() => driver.exitCode !== null || driver.signalCode !== null, 10000);
-
-  // 8. 'debugger tls': a second boot serving the websocket port as wss://.
-  {
-    const tlsConfig = baseConfig + `\ndebugger port : ${DEBUGGER_TLS_PORT}\n` +
-      `debugger password : ${DAP_ESCAPE(DEBUGGER_PASSWORD)}\n` +
-      'debugger tls : cert=etc/cert.pem key=etc/key.pem\n';
-    fs.writeFileSync(path.join(suiteDir, dapConfigRel), tlsConfig);
-    const d2 = spawn(driverPath, [dapConfigRel], { cwd: suiteDir, stdio: ['ignore', 'pipe', 'pipe'] });
-    let log2 = '';
-    d2.stdout.on('data', (d) => { log2 += d; });
-    d2.stderr.on('data', (d) => { log2 += d; });
-    process.on('exit', () => { try { d2.kill('SIGKILL'); } catch (_) {} });
-    const up2 = await waitFor(() => log2.includes('Initializations complete'), 60000);
-    check('the TLS listener came up',
-          up2 && log2.includes(`Debugger: listening on 127.0.0.1:${DEBUGGER_TLS_PORT} (DAP over TLS websocket`),
-          log2.split('\n').filter((l) => l.includes('Debugger')).join(' | '));
-    const w = new DapClient(await connectWSS(DEBUGGER_TLS_PORT, 'dap'));
-    const winit = await w.request('initialize', {});
-    const wattach = await w.request('attach', { token: DEBUGGER_PASSWORD });
-    check('initialize and attach over wss://', winit.success === true && wattach.success === true);
-    await w.request('disconnect', {});
-    w.ws.close();
-    try { d2.kill('SIGKILL'); } catch (_) {}
-  }
-
-  cleanupConfig();
   const failed = results.filter((r) => !r.ok);
-  console.log(`\n${results.length - failed.length}/${results.length} debugger smoke checks passed`);
+  logLine(`\n${results.length - failed.length}/${results.length} debugger smoke checks passed`);
   process.exit(failed.length ? 1 : 0);
 }
 
-function DAP_ESCAPE(s) {
-  // rc.cc config lines are simple "key : value" pairs read to end-of-line;
-  // the test password never contains a newline, so no escaping is needed --
-  // named defensively so a future password value change fails loudly here
-  // instead of silently corrupting the config file.
-  if (/[\r\n]/.test(s)) throw new Error('DEBUGGER_PASSWORD must not contain newlines');
-  return s;
-}
-
 const watchdog = setTimeout(() => {
-  console.error('dap-smoke: global timeout');
+  errLine("dap-smoke: global timeout");
   process.exit(2);
 }, 240000);
 watchdog.unref();
 
 main().catch((e) => {
-  console.error('dap-smoke error:', e);
+  errLine("dap-smoke error: " + String(e));
   process.exit(2);
 });

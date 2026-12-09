@@ -4,15 +4,11 @@
 #include "base/std.h"
 
 #include <event2/event.h>
-#include <libwebsockets.h>
 
 #include <cstring>
 #include <ctime>
-#include <cstdio>
 #include <exception>
 #include <string_view>
-
-#include "ghc/filesystem.hpp"
 
 #include "applies_table.autogen.h"
 #include "vm/internal/base/efun_args.h"
@@ -62,9 +58,8 @@ bool is_loopback(const char* addr) {
 // handle_request()'s try/catch boundary -- dispatch_message()'s "type" probe,
 // send_response()'s "seq"/"command" echo (which the catch handler itself
 // re-invokes), and the catch handler's own diagnostic. A throw from any of
-// those crosses the libwebsockets C callback frame and aborts the whole driver
-// (round-2's function-try-block does not, and cannot, cover them). Read every
-// such field defensively instead.
+// such field defensively instead -- this runs inside the libevent C callback
+// where an unhandled exception unwinding across the C frame would abort.
 std::string json_str(const djson& j, const char* key, const char* dflt) {
   if (j.is_object()) {
     auto it = j.find(key);
@@ -417,7 +412,7 @@ void handle_request(const djson& msg) try {
     send_response(msg, false, nullptr, "unsupported request");
   }
 } catch (const std::exception& e) {
-  // Last-resort boundary: dispatch runs inside the libwebsockets C callback,
+  // Last-resort boundary: dispatch runs inside the libevent C callback,
   // so ANY C++ exception unwinding out of here (a JSON type coercion on a
   // malformed argument, a numeric parse, etc.) would cross a C frame and
   // abort the whole driver. A hostile-or-buggy client must never be able to
@@ -480,27 +475,23 @@ void dispatch_message(const std::string& text) {
   }
 }
 
-void on_client_established(struct lws* wsi, bool raw) {
+void on_client_established(struct bufferevent* bev, const std::string& peer_addr) {
   auto& s = g_session;
-  s.client = wsi;
-  s.client_raw = raw;
+  s.client = bev;
   s.authed = false;
   s.connect_time = time(nullptr);
   s.inbuf.clear();
   s.outq.clear();
-  s.outq_bytes = 0;
   s.pre_auth_msgs = 0;
   s.bad_msgs_logged = 0;
   s.pending_close = false;
-  char addr[64] = {0};
-  lws_get_peer_simple(wsi, addr, sizeof(addr));
-  s.client_addr = addr;
+  s.client_addr = peer_addr;
   debug_message("Debugger: client connected from %s, waiting for attach.\n", s.client_addr.c_str());
 }
 
-void on_client_closed(struct lws* wsi) {
+void on_client_closed(struct bufferevent* bev) {
   auto& s = g_session;
-  if (wsi != s.client) {
+  if (bev != s.client) {
     return;
   }
   s.client = nullptr;
@@ -620,9 +611,8 @@ void enter_stopped(const char* reason, int hit_bp_id, const char* desc, const ch
 
 void lpc_debugger_init() {
   dbg::TransportConfig cfg;
-  cfg.ws_port = CONFIG_INT(__RC_DEBUGGER_PORT__);
-  cfg.tcp_port = CONFIG_INT(__RC_DEBUGGER_TCP_PORT__);
-  if (cfg.ws_port <= 0 && cfg.tcp_port <= 0) {
+  cfg.port = CONFIG_INT(__RC_DEBUGGER_PORT__);
+  if (cfg.port <= 0) {
     return;
   }
   const char* addr = CONFIG_STR(__RC_DEBUGGER_ADDRESS__);
@@ -638,34 +628,8 @@ void lpc_debugger_init() {
     return;
   }
   cfg.address = addr;
-  const char* tls = CONFIG_STR(__RC_DEBUGGER_TLS__);
-  if (tls && *tls) {
-    if (cfg.ws_port <= 0) {
-      debug_message(
-          "Debugger: 'debugger tls' only applies to 'debugger port' (not 'debugger tcp port').\n");
-    } else {
-      // Same syntax and path rules as external_port_N_tls.
-      char cert[256] = {0}, key[256] = {0};
-      if (sscanf(tls, "cert=%255s key=%255s", cert, key) != 2) {
-        debug_message(
-            "Debugger: 'debugger tls' must be 'cert=<file> key=<file>'; debugger disabled.\n");
-        return;
-      }
-      std::error_code ec;
-      auto const root = ghc::filesystem::u8path(CONFIG_STR(__MUD_LIB_DIR__));
-      auto const cert_path = ghc::filesystem::absolute(root / cert, ec);
-      auto const key_path = ghc::filesystem::absolute(root / key, ec);
-      if (ec || !ghc::filesystem::exists(cert_path, ec) || !ghc::filesystem::exists(key_path, ec)) {
-        debug_message("Debugger: 'debugger tls' cert or key file missing; debugger disabled.\n");
-        return;
-      }
-      cfg.tls_cert = cert_path.string();
-      cfg.tls_key = key_path.string();
-    }
-  }
   if (!dbg::transport_init(cfg)) {
-    debug_message("Debugger: failed to listen on %s (port %d, tcp port %d); debugger disabled.\n",
-                  addr, cfg.ws_port, cfg.tcp_port);
+    debug_message("Debugger: failed to listen on %s:%d; debugger disabled.\n", addr, cfg.port);
     return;
   }
   auto& s = dbg::g_session;
@@ -682,14 +646,8 @@ void lpc_debugger_init() {
       nullptr);
   struct timeval tv = {0, 50 * 1000};
   event_add(s.pump_ev, &tv);
-  if (cfg.ws_port > 0) {
-    debug_message("Debugger: listening on %s:%d (DAP over %s, subprotocol \"dap\").\n", addr,
-                  cfg.ws_port, cfg.tls_cert.empty() ? "websocket" : "TLS websocket");
-  }
-  if (cfg.tcp_port > 0) {
-    debug_message("Debugger: listening on %s:%d (DAP over TCP, Content-Length framing).\n", addr,
-                  cfg.tcp_port);
-  }
+  debug_message("Debugger: listening on %s:%d (DAP over TCP, Content-Length framing).\n", addr,
+                cfg.port);
 }
 
 void lpc_debugger_shutdown() {
@@ -918,7 +876,7 @@ int lpc_debugger_wants_local_names() {
   // port' is set", independent of whether the listener actually managed to
   // bind. Keeping this a pure config predicate also makes it exercisable
   // from a unit test without standing up a real socket.
-  return CONFIG_INT(__RC_DEBUGGER_PORT__) > 0 || CONFIG_INT(__RC_DEBUGGER_TCP_PORT__) > 0 ? 1 : 0;
+  return CONFIG_INT(__RC_DEBUGGER_PORT__) > 0 ? 1 : 0;
 }
 
 void lpc_debugger_break() {

@@ -690,8 +690,8 @@ else ()
     "net/ws_ascii.cc"
     "net/ws_telnet.cc"
     "base/internal/crash_handler.cc"
-    "debugger/debug_server.cc"    # DAP-over-websocket LPC debugger
-    "debugger/transport_lws.cc"
+    "debugger/debug_server.cc"    # DAP debug server for LPC
+    "debugger/transport_tcp.cc"
     "debugger/breakpoints.cc"
     "debugger/inspect.cc"
     )

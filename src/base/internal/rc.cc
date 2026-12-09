@@ -220,17 +220,9 @@ const FlagEntry INT_FLAGS[] = {
     {"hook max deferred", __RC_HOOK_MAX_DEFERRED__, 1024, 0, INT_MAX, "Hooks",
      "Reserved for HOOK_DEFERRED (not yet implemented). Queued events per attachment."},
     {"debugger port", __RC_DEBUGGER_PORT__, 0, 0, 65535, "Debugger",
-     "WebSocket (DAP) source-level debugger listen port; 0 (the default) disables the debugger "
-     "entirely, including compiler local/argument name capture (see src/debugger/DESIGN.md)."},
+     "Plain-TCP DAP debug server listen port (standard Content-Length framing); 0 (the default) disables the debugger entirely, including compiler local/argument name capture (see src/debugger/DESIGN.md)."},
     {"debugger eval", __RC_DEBUGGER_EVAL__, 1, 0, 1, "Debugger",
-     "1 (the default) lets an attached debugger evaluate LPC expressions in a stopped frame "
-     "(watch, debug console), break on conditions and log from logpoints. 0 disables all three, "
-     "for inspection without code execution; hover still shows plain variables."},
-    {"debugger tcp port", __RC_DEBUGGER_TCP_PORT__, 0, 0, 65535, "Debugger",
-     "Plain-TCP DAP listen port (standard Content-Length framing), for clients that attach "
-     "without a websocket bridge (VS Code 'debugServer', nvim-dap). Shares 'debugger address', "
-     "'debugger password' and the single-client rule with 'debugger port'; 0 (the default) "
-     "disables it. Either port being set enables the debugger."},
+     "1 (the default) lets an attached debugger evaluate LPC expressions in a stopped frame (watch, debug console), break on conditions and log from logpoints; 0 disables all three, for inspection without code execution (hover still resolves plain variables and member/index paths)."},
 };
 
 /*
@@ -299,15 +291,9 @@ const StrFlagEntry STR_FLAGS[] = {
      "Colon-separated allow-list of environment variable names that set_os_env() may modify "
      "(package_contrib); these are implicitly readable. Empty (the default) denies all writes."},
     {"debugger address", __RC_DEBUGGER_ADDRESS__, kOptional, "config file: dba", "Debugger",
-     "Bind address for 'debugger port'; defaults to 127.0.0.1 (loopback only). A non-loopback "
-     "address additionally requires 'debugger password'."},
+     "Bind address for 'debugger port'; defaults to 127.0.0.1 (loopback only). A non-loopback address additionally requires 'debugger password'."},
     {"debugger password", __RC_DEBUGGER_PASSWORD__, kOptional, "config file: dbp", "Debugger",
-     "Shared secret a debugger client must present in its attach request; required when "
-     "'debugger address' is not loopback."},
-    {"debugger tls", __RC_DEBUGGER_TLS__, kOptional, "config file: dbt", "Debugger",
-     "'cert=<file> key=<file>' (relative to the mudlib directory, like external_port_N_tls): "
-     "serve 'debugger port' as wss://. The raw 'debugger tcp port' is never encrypted; keep it "
-     "on loopback or behind an SSH tunnel."},
+     "Shared secret a debugger client must present in its attach request; required when 'debugger address' is not loopback."},
 };
 
 bool scan_config_line(const char* fmt, void* dest, int required) {

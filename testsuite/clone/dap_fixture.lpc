@@ -5,6 +5,8 @@
 
 int stop;  // spin() runs until a debugger sets this (dap-smoke: setVariable)
 private int secret = 7;  // a debugger expression may read privates
+int *dbg_arr = ({ 10, 20, 30 });
+mapping dbg_map = ([ "k": 77 ]);
 
 int add(int a, int b) {
   int sum = a + b;  // DAP_STEP_INTO_TARGET
@@ -55,3 +57,14 @@ async void parked_waiter(int seed) {
 }
 
 int query_parked_result() { return parked_result; }
+
+string check_mem_clean() {
+#if efun_defined(check_memory)
+  return implode(
+    filter(explode(check_memory(0), "\n"),
+      (: strsrch($1, "Bad ref count") != -1 || strsrch($1, "WARNING:") != -1 :)),
+    " | ");
+#else
+  return "";
+#endif
+}

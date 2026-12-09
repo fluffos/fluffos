@@ -408,7 +408,7 @@ bool parse_index_name(const std::string& name, bool is_class, int& out) {
   }
   // Bounds-checked on purpose: std::stoi throws std::out_of_range for a
   // digit run that overflows an int (e.g. "[99999999999]" or even
-  // "[3000000000]"). This runs inside the libwebsockets C callback, where an
+  // "[3000000000]"). This runs inside the libevent C callback, where an
   // exception unwinding through the C frame would abort the whole driver.
   // An out-of-range subscript simply isn't a valid element, so reject it
   // cleanly and let the caller return "no such element".

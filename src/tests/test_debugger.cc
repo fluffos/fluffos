@@ -1158,13 +1158,13 @@ TEST_F(DebuggerTest, ReadMudlibFileReturnsRealContentAndRejectsTraversal) {
 // Optional mudlib-side veto at attach (docs/apply/master/valid_debugger.md,
 // DESIGN.md's security model, item D8). No live transport is needed to
 // exercise this: dispatch_message() is the exact entry point the real
-// WebSocket layer calls into (transport_lws.cc's LWS_CALLBACK_RECEIVE
-// handler), and transport_send()/transport_kill_client() both already
-// guard on `if (s.client)` -- with no live lws* they reduce to queuing
-// into g_session.outq / a no-op, so the response can be read straight back
-// out of outq. single/master.lpc's valid_debugger() approves everything
-// except a "DENY_ME_DEBUGGER" sentinel, which a real client can never
-// present (lws_get_peer_simple() always returns an actual peer address).
+// TCP transport calls into (transport_tcp.cc's on_read() handler), and
+// transport_send()/transport_kill_client() both already guard on `if (s.client)`
+// -- with no live bufferevent* they reduce to queuing into g_session.outq / a
+// no-op, so the response can be read straight back out of outq.
+// single/master.lpc's valid_debugger() approves everything except a
+// "DENY_ME_DEBUGGER" sentinel, which a real client can never present
+// (format_peer_ip() always formats an actual peer IP address).
 TEST_F(DebuggerTest, AttachSucceedsWhenValidDebuggerApproves) {
   auto& s = dbg::g_session;
   s.attached = false;

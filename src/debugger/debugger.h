@@ -21,8 +21,8 @@
 struct program_t;
 struct object_t;
 struct lpc_local_names_t;
-struct lws;
-struct lws_context;
+struct evconnlistener;
+struct bufferevent;
 struct event_base;
 struct event;
 
@@ -153,23 +153,21 @@ constexpr int kMaxBadMsgLogs = 3;  // per connection
 
 struct Session {
   // ---- transport ----
-  struct event_base* base = nullptr;  // private event base (never the main one)
-  struct lws_context* ctx = nullptr;
-  struct event* pump_ev = nullptr;  // recurring pump on the MAIN base
-  struct event* tick_ev = nullptr;  // recurring wakeup on the private base
-  struct lws* client = nullptr;     // the single attached client, if any
-  bool client_raw = false;          // client came in on 'debugger tcp port' (Content-Length framing)
-  std::string client_addr;          // peer IP (lws_get_peer_simple), for valid_debugger()
+  struct event_base* base = nullptr;      // private event base (never the main one)
+  struct evconnlistener* listener = nullptr;
+  struct event* pump_ev = nullptr;        // recurring pump on the MAIN base
+  struct event* tick_ev = nullptr;        // recurring wakeup on the private base
+  struct bufferevent* client = nullptr;   // the single connected client, if any
+  std::string client_addr;                // peer IP string, for valid_debugger()
   bool authed = false;
   int64_t connect_time = 0;
-  std::string inbuf;                // ws fragment reassembly / raw-TCP framing buffer
-  std::deque<std::string> outq;     // complete outbound DAP messages
-  size_t outq_bytes = 0;            // bytes queued in outq (capped: kMaxOutqBytes)
-  int pre_auth_msgs = 0;            // messages received before a successful attach
-  int bad_msgs_logged = 0;          // unparseable-message log lines this connection
-  int64_t last_bad_token = 0;       // time of the last failed token: throttles retries
-  bool pending_close = false;       // close once outq drains (see transport_kill_client)
-  bool in_lws_callback = false;     // true while inside an lws protocol callback
+  std::string inbuf;                      // TCP Content-Length framing buffer
+  std::deque<std::string> outq;           // unit-test capture when client == nullptr
+  int pre_auth_msgs = 0;                  // messages received before a successful attach
+  int bad_msgs_logged = 0;                // unparseable-message log lines this connection
+  int64_t last_bad_token = 0;             // time of the last failed token: throttles retries
+  bool pending_close = false;             // close once buffered output drains
+  bool in_transport_callback = false;     // true while inside a bufferevent callback
 
   // ---- session ----
   bool enabled = false;  // "debugger port" configured and listener up
@@ -260,21 +258,17 @@ extern Session g_session;
 // program -> local-name table (lpc_debugger_adopt_local_names(), debug_hook.h)
 extern std::unordered_map<const program_t*, lpc_local_names_t**>& g_local_names;
 
-// ---- transport_lws.cc ----
-// ws_port / tcp_port: 0 = that listener is off (at least one is > 0).
-// tls_cert/tls_key: absolute paths, both empty for a plain-ws listener.
+// ---- transport_tcp.cc ----
+// port: TCP listen port (> 0).
 struct TransportConfig {
-  int ws_port = 0;
-  int tcp_port = 0;
+  int port = 0;
   const char* address = "127.0.0.1";
-  std::string tls_cert;
-  std::string tls_key;
 };
 bool transport_init(const TransportConfig& cfg);
-// Content-Length framing for the raw-TCP transport. Appends `data` to `buf`
+// Content-Length framing for the TCP transport. Appends `data` to `buf`
 // and hands every complete message to `deliver`; returns false (close the
 // connection) on anything that is not well-formed DAP framing -- including
-// an HTTP request a web page might send to the port (see transport_lws.cc).
+// an HTTP request a web page might send to the port (see transport_tcp.cc).
 bool raw_frame_feed(std::string& buf, const char* data, size_t len,
                     const std::function<bool(std::string&&)>& deliver);
 void transport_shutdown();
@@ -285,8 +279,8 @@ void transport_kill_client(bool flush);
 
 // ---- debug_server.cc ----
 void dispatch_message(const std::string& text);
-void on_client_established(struct lws* wsi, bool raw);
-void on_client_closed(struct lws* wsi);
+void on_client_established(struct bufferevent* bev, const std::string& peer_addr);
+void on_client_closed(struct bufferevent* bev);
 void debugger_tick();  // housekeeping: auth timeout
 void update_flags();
 void send_event(const char* event, djson body);
