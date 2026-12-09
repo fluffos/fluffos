@@ -74,7 +74,8 @@ bool is_ident_char(unsigned char c) {
 }
 
 bool is_operator_char(unsigned char c) {
-  return !is_ident_char(c) && c != ' ' && c != '\t' && c != '"' && c != '\'' && c != '/';
+  return !is_ident_char(c) && c != ' ' && c != '\t' && c != '"' && c != '\'' && c != '/' &&
+         c != '.';
 }
 
 TokenKind lookup_word(std::string_view word, bool& matched) {
@@ -106,7 +107,9 @@ std::vector<StyledSpan> highlight_lpc_line(std::string_view line, bool& in_block
   std::vector<StyledSpan> spans;
   size_t i = 0;
   size_t n = line.size();
-  spans.reserve(std::min<size_t>(n / 4 + 4, 64));
+  if (n == 0) {
+    return spans;
+  }
 
   if (!in_block_comment) {
     size_t ws = 0;
@@ -117,6 +120,8 @@ std::vector<StyledSpan> highlight_lpc_line(std::string_view line, bool& in_block
       return spans;
     }
   }
+
+  spans.reserve(std::min<size_t>(n / 4 + 4, 64));
 
   while (i < n) {
     if (in_block_comment) {

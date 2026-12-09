@@ -32,6 +32,11 @@ int j_int(const nlohmann::json& obj, const char* key, int def = 0) {
   if (!obj.is_object()) return def;
   auto it = obj.find(key);
   if (it == obj.end() || !it->is_number_integer()) return def;
+  if (it->is_number_unsigned()) {
+    uint64_t u = it->get<uint64_t>();
+    if (u > static_cast<uint64_t>(std::numeric_limits<int>::max())) return def;
+    return static_cast<int>(u);
+  }
   int64_t v = it->get<int64_t>();
   if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) return def;
   return static_cast<int>(v);
@@ -41,6 +46,11 @@ int64_t j_int64(const nlohmann::json& obj, const char* key, int64_t def = 0) {
   if (!obj.is_object()) return def;
   auto it = obj.find(key);
   if (it == obj.end() || !it->is_number_integer()) return def;
+  if (it->is_number_unsigned()) {
+    uint64_t u = it->get<uint64_t>();
+    if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return def;
+    return static_cast<int64_t>(u);
+  }
   return it->get<int64_t>();
 }
 
@@ -96,6 +106,9 @@ bool parse_int_strict(std::string_view sv, int& out) {
 
 std::vector<std::string> split_lines_normalized(std::string_view text) {
   std::vector<std::string> lines;
+  if (text.empty()) {
+    return lines;
+  }
   size_t start = 0;
   while (start <= text.size()) {
     size_t nl = text.find('\n', start);
@@ -146,7 +159,13 @@ bool is_rejected_bp_msg(std::string_view msg) {
   for (char c : msg) {
     lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
   }
-  return lower.find("pending") == std::string::npos;
+  if (lower.compare(0, 7, "pending") == 0 || lower == "unverified" ||
+      lower.find("not loaded") != std::string::npos ||
+      lower.find("not yet loaded") != std::string::npos ||
+      lower.find("pending until") != std::string::npos) {
+    return false;
+  }
+  return true;
 }
 
 constexpr std::array<std::string_view, 48> kCommands = {{
@@ -160,7 +179,7 @@ constexpr std::array<std::string_view, 48> kCommands = {{
 
 }  // namespace
 
-std::string normalize_mudlib_path(std::string path) {
+std::string normalize_mudlib_path(std::string_view path) {
   std::string out;
   out.reserve(path.size() + 1);
   bool prev_slash = false;
@@ -183,7 +202,7 @@ std::string normalize_mudlib_path(std::string path) {
 }
 
 std::string DebugSession::canonical_bp_key(std::string_view mudlib_path) {
-  std::string norm = normalize_mudlib_path(std::string(mudlib_path));
+  std::string norm = normalize_mudlib_path(mudlib_path);
   while (!norm.empty() && norm.front() == '/') norm.erase(norm.begin());
   while (!norm.empty() && norm.back() == '/') norm.pop_back();
   if (norm.size() > 4 && norm.compare(norm.size() - 4, 4, ".lpc") == 0) {
@@ -195,7 +214,7 @@ std::string DebugSession::canonical_bp_key(std::string_view mudlib_path) {
 }
 
 std::string DebugSession::to_mudlib_path(std::string path) const {
-  std::string norm = normalize_mudlib_path(std::move(path));
+  std::string norm = normalize_mudlib_path(path);
   if (!normalized_local_root_.empty()) {
     if (norm == normalized_local_root_) {
       return "/";
@@ -388,12 +407,13 @@ void DebugSession::handle_stopped_event(const nlohmann::json& body) {
   active_thread_id_ = j_int(body, "threadId", 1);
   bool want_pc = show_pc_on_stop_;
   show_pc_on_stop_ = false;
-  disasm_.clear();
   refresh_threads();
   refresh_frames(active_thread_id_);
   if (layout_ == LayoutMode::Split || layout_ == LayoutMode::Asm) {
     std::string derr;
-    (void)refresh_disasm(16, false, derr);
+    (void)refresh_disasm(16, true, derr);
+  } else {
+    disasm_.clear();
   }
 
   std::string reason = j_str(body, "reason", "paused");
@@ -471,26 +491,34 @@ void DebugSession::handle_event(const nlohmann::json& ev) {
       bool ver = j_bool(bp, "verified", false);
       int line = j_int(bp, "line", 0);
       std::string msg = j_str(bp, "message");
-      for (auto& lbp : line_bps_) {
-        if (lbp.dap_id == dap_id) {
-          lbp.verified = ver;
-          if (line > 0) lbp.line = line;
-          lbp.message = msg;
-          if (!current_file_.empty() && lbp.bp_key == canonical_bp_key(current_file_)) {
-            if (eager_source_fetch_) {
+      if (dap_id > 0) {
+        for (auto& lbp : line_bps_) {
+          if (lbp.dap_id == dap_id) {
+            lbp.verified = ver;
+            if (line > 0) lbp.line = line;
+            lbp.message = msg;
+            if (eager_source_fetch_ && !current_file_.empty() &&
+                lbp.bp_key == canonical_bp_key(current_file_)) {
+              std::vector<std::string> stale;
+              for (const auto& [k, src] : source_cache_) {
+                if (src.bp_key == lbp.bp_key && k != current_file_) {
+                  stale.push_back(k);
+                }
+              }
+              for (const auto& k : stale) {
+                erase_cached_source(k);
+              }
               (void)ensure_source(current_file_, 0, true);
             } else {
-              source_cache_.erase(current_file_);
+              invalidate_sources_by_bp_key(lbp.bp_key);
             }
-          } else {
-            source_cache_.erase(lbp.path);
           }
         }
-      }
-      for (auto& fbp : func_bps_) {
-        if (fbp.dap_id == dap_id) {
-          fbp.verified = ver;
-          fbp.message = msg;
+        for (auto& fbp : func_bps_) {
+          if (fbp.dap_id == dap_id) {
+            fbp.verified = ver;
+            fbp.message = msg;
+          }
         }
       }
     }
@@ -508,6 +536,9 @@ void DebugSession::handle_event(const nlohmann::json& ev) {
       log(text, cat == "stderr" ? MsgLevel::Warn : MsgLevel::Info);
     }
   } else if (name == "terminated" || name == "_closed") {
+    if (name == "terminated") {
+      client_.close();
+    }
     if (!detached_) {
       detached_ = true;
       clean_detach_ = false;
@@ -531,12 +562,13 @@ bool DebugSession::process_events() {
   return any;
 }
 
-bool DebugSession::wait_for_stop(int timeout_ms) {
+bool DebugSession::wait_for_stop(int timeout_ms, std::string* out_err) {
   auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   while (true) {
     auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
         deadline - std::chrono::steady_clock::now());
     if (rem.count() <= 0) {
+      if (out_err) *out_err = "Timed out";
       return false;
     }
 
@@ -551,6 +583,7 @@ bool DebugSession::wait_for_stop(int timeout_ms) {
 
     std::string err;
     if (!client_.wait_any_event(static_cast<int>(rem.count()), ev, err)) {
+      if (out_err) *out_err = err;
       process_events();
       return false;
     }
@@ -599,6 +632,32 @@ void DebugSession::evict_sources_if_needed() {
       source_cache_bytes_ -= it->second.raw_bytes;
       source_cache_.erase(it);
     }
+  }
+}
+
+void DebugSession::erase_cached_source(const std::string& key) {
+  auto pos_it = source_lru_pos_.find(key);
+  if (pos_it != source_lru_pos_.end()) {
+    source_lru_.erase(pos_it->second);
+    source_lru_pos_.erase(pos_it);
+  }
+  auto it = source_cache_.find(key);
+  if (it != source_cache_.end()) {
+    source_cache_bytes_ -= it->second.raw_bytes;
+    source_cache_.erase(it);
+  }
+}
+
+void DebugSession::invalidate_sources_by_bp_key(const std::string& bp_key) {
+  if (bp_key.empty()) return;
+  std::vector<std::string> doomed;
+  for (const auto& [k, src] : source_cache_) {
+    if (src.bp_key == bp_key) {
+      doomed.push_back(k);
+    }
+  }
+  for (const auto& k : doomed) {
+    erase_cached_source(k);
   }
 }
 
@@ -740,7 +799,7 @@ bool DebugSession::refresh_disasm(int count, bool allow_cache, std::string& err)
     for (size_t i = 0; i < disasm_.size(); ++i) {
       if (disasm_[i].address == fr->ip_ref) {
         size_t after = disasm_.size() - 1 - i;
-        if ((i >= 2 || i == 0) && (after >= 2 || after == 0)) {
+        if ((i >= 2 && after >= 2) || disasm_.size() < static_cast<size_t>(count)) {
           return true;
         }
         break;
@@ -932,7 +991,9 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
       return false;
     }
     ++next_bp_num_;
-    if (current_file_.empty() || !paused_) {
+    bool keep_cur = !current_file_.empty() && canonical_bp_key(current_file_) == bp.bp_key &&
+                    current_source() != nullptr;
+    if (!keep_cur && (current_file_.empty() || !paused_)) {
       current_file_ = path;
       if (eager_source_fetch_) {
         ensure_source(path, 0);
@@ -978,27 +1039,29 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
 bool DebugSession::cmd_delete(const std::string& raw_arg) {
   std::string arg = trim_copy(raw_arg);
   if (arg.empty()) {
-    auto backup_line = line_bps_;
-    auto backup_func = func_bps_;
     std::vector<std::string> keys;
     for (const auto& bp : line_bps_) {
       if (std::find(keys.begin(), keys.end(), bp.bp_key) == keys.end()) {
         keys.push_back(bp.bp_key);
       }
     }
-    line_bps_.clear();
-    bool ok = true;
     for (const auto& k : keys) {
-      ok = sync_line_breakpoints(k) && ok;
+      auto prev_lines = line_bps_;
+      line_bps_.erase(std::remove_if(line_bps_.begin(), line_bps_.end(),
+                                     [&k](const LineBp& bp) { return bp.bp_key == k; }),
+                      line_bps_.end());
+      if (!sync_line_breakpoints(k)) {
+        line_bps_ = std::move(prev_lines);
+        return false;
+      }
     }
     if (!func_bps_.empty()) {
+      auto prev_func = func_bps_;
       func_bps_.clear();
-      ok = sync_func_breakpoints() && ok;
-    }
-    if (!ok) {
-      line_bps_ = std::move(backup_line);
-      func_bps_ = std::move(backup_func);
-      return false;
+      if (!sync_func_breakpoints()) {
+        func_bps_ = std::move(prev_func);
+        return false;
+      }
     }
     log("All breakpoints deleted.", MsgLevel::Info);
     return true;
@@ -1162,8 +1225,15 @@ bool DebugSession::print_scopes_filtered(const std::string& filter_scope) {
     if (vref <= 0 || named == 0) continue;
 
     nlohmann::json vresp;
-    if (!send_req("variables", {{"variablesReference", vref}}, vresp, err) ||
-        !j_bool(vresp, "success", false)) {
+    err.clear();
+    if (!send_req("variables", {{"variablesReference", vref}}, vresp, err)) {
+      if (!is_connected() || !err.empty()) {
+        log("variables failed: " + err, MsgLevel::Error);
+        return false;
+      }
+      continue;
+    }
+    if (!j_bool(vresp, "success", false)) {
       continue;
     }
     const auto& vars = j_arr(j_obj(vresp, "body"), "variables");
@@ -1181,9 +1251,16 @@ bool DebugSession::print_scopes_filtered(const std::string& filter_scope) {
       if (child_ref > 0 && expanded_count < kMaxExpandedVars) {
         ++expanded_count;
         nlohmann::json ch_resp;
-        if (send_req("variables", {{"variablesReference", child_ref}, {"start", 0}, {"count", 16}},
-                     ch_resp, err) &&
-            j_bool(ch_resp, "success", false)) {
+        err.clear();
+        if (!send_req("variables", {{"variablesReference", child_ref}, {"start", 0}, {"count", 16}},
+                      ch_resp, err)) {
+          if (!is_connected() || !err.empty()) {
+            log("variables failed: " + err, MsgLevel::Error);
+            return false;
+          }
+          continue;
+        }
+        if (j_bool(ch_resp, "success", false)) {
           const auto& children = j_arr(j_obj(ch_resp, "body"), "variables");
           if (!children.empty()) {
             bool is_arr_like = (vtype == "array" || vtype == "class" || vtype == "buffer");
@@ -1361,7 +1438,7 @@ bool DebugSession::cmd_set_var(const std::string& raw_arg) {
       }
       std::string msg = j_str(resp, "message");
       if (msg.find("no such variable") == std::string::npos &&
-          msg.find("unknown") == std::string::npos &&
+          msg.find("unknown variable") == std::string::npos &&
           msg.find("not found") == std::string::npos) {
         log("set failed: " + (msg.empty() ? "rejected" : msg), MsgLevel::Error);
         return false;
@@ -1640,13 +1717,15 @@ bool DebugSession::cmd_files(const std::string& raw_path) {
     log("files error: " + ferr, MsgLevel::Error);
     return false;
   }
-  for (const auto& f : j_arr(b, "files")) {
+  const auto& files_arr = j_arr(b, "files");
+  for (const auto& f : files_arr) {
     if (!f.is_object()) continue;
     bool is_dir = j_bool(f, "directory", false);
     std::string suffix = is_dir ? "/" : ("  (" + std::to_string(j_int64(f, "size", 0)) + " B)");
     log("  " + j_str(f, "name") + suffix, is_dir ? MsgLevel::Info : MsgLevel::Normal);
   }
-  if (j_bool(b, "truncated", false)) {
+  if (j_bool(b, "truncated", false) ||
+      j_int64(b, "total", 0) > static_cast<int64_t>(files_arr.size())) {
     log("  ... (more entries truncated)", MsgLevel::Info);
   }
   return true;
@@ -1693,8 +1772,11 @@ bool DebugSession::cmd_wait(const std::string& raw_arg) {
     ms = std::max(100, static_cast<int>(secs * 1000.0));
   }
   if (paused_) return true;
-  if (!wait_for_stop(ms)) {
-    if (is_connected()) {
+  std::string stop_err;
+  if (!wait_for_stop(ms, &stop_err)) {
+    if (stop_err == "Interrupted") {
+      log("Interrupted.", MsgLevel::Info);
+    } else if (is_connected()) {
       log("Timed out waiting for target to stop.", MsgLevel::Warn);
     }
     return false;

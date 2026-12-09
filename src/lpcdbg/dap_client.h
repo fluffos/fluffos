@@ -17,6 +17,7 @@ namespace lpcdbg {
 
 inline constexpr size_t kMaxDapHeaderBytes = 4096;
 inline constexpr size_t kMaxDapBodyBytes = 16 * 1024 * 1024;
+inline constexpr size_t kMaxDapOutputBytes = 4 * 1024 * 1024;
 inline constexpr size_t kMaxDapJsonDepth = 64;
 inline constexpr size_t kMaxQueuedEvents = 4096;
 

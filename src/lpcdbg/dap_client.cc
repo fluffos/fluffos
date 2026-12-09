@@ -74,6 +74,11 @@ int json_int_or(const nlohmann::json& obj, const char* key, int def = 0) {
   if (!obj.is_object()) return def;
   auto it = obj.find(key);
   if (it == obj.end() || !it->is_number_integer()) return def;
+  if (it->is_number_unsigned()) {
+    uint64_t u = it->get<uint64_t>();
+    if (u > static_cast<uint64_t>(std::numeric_limits<int>::max())) return def;
+    return static_cast<int>(u);
+  }
   int64_t v = it->get<int64_t>();
   if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) return def;
   return static_cast<int>(v);
@@ -105,46 +110,53 @@ bool parse_content_length_header(std::string_view hdr, size_t& content_len, std:
     size_t nl = hdr.find("\r\n", pos);
     std::string_view line =
         (nl == std::string_view::npos) ? hdr.substr(pos) : hdr.substr(pos, nl - pos);
-    if (line.find('\n') != std::string_view::npos) {
+    if (line.find('\n') != std::string_view::npos || line.find('\r') != std::string_view::npos) {
       err = "Malformed DAP header line ending";
       return false;
     }
-    if (!line.empty()) {
-      size_t colon = line.find(':');
-      if (colon == std::string_view::npos) {
-        err = "Malformed DAP header line";
+    if (line.empty()) {
+      err = "Malformed empty DAP header line";
+      return false;
+    }
+    size_t colon = line.find(':');
+    if (colon == std::string_view::npos) {
+      err = "Malformed DAP header line";
+      return false;
+    }
+    std::string_view key = line.substr(0, colon);
+    while (!key.empty() && (key.front() == ' ' || key.front() == '\t')) key.remove_prefix(1);
+    while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.remove_suffix(1);
+    if (key.empty()) {
+      err = "Malformed empty DAP header key";
+      return false;
+    }
+    std::string_view val = line.substr(colon + 1);
+    while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+    while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
+
+    if (ascii_iequals(key, "content-length")) {
+      if (found) {
+        err = "Duplicate Content-Length header";
         return false;
       }
-      std::string_view key = line.substr(0, colon);
-      while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.remove_suffix(1);
-      std::string_view val = line.substr(colon + 1);
-      while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
-      while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
-
-      if (ascii_iequals(key, "content-length")) {
-        if (found) {
-          err = "Duplicate Content-Length header";
-          return false;
-        }
-        if (val.empty()) {
-          err = "Empty Content-Length header";
-          return false;
-        }
-        uint64_t parsed = 0;
-        for (char c : val) {
-          if (c < '0' || c > '9') {
-            err = "Invalid Content-Length value";
-            return false;
-          }
-          parsed = parsed * 10 + static_cast<uint64_t>(c - '0');
-          if (parsed > kMaxDapBodyBytes) {
-            err = "DAP frame exceeds maximum payload size";
-            return false;
-          }
-        }
-        content_len = static_cast<size_t>(parsed);
-        found = true;
+      if (val.empty()) {
+        err = "Empty Content-Length header";
+        return false;
       }
+      uint64_t parsed = 0;
+      for (char c : val) {
+        if (c < '0' || c > '9') {
+          err = "Invalid Content-Length value";
+          return false;
+        }
+        parsed = parsed * 10 + static_cast<uint64_t>(c - '0');
+        if (parsed > kMaxDapBodyBytes) {
+          err = "DAP frame exceeds maximum payload size";
+          return false;
+        }
+      }
+      content_len = static_cast<size_t>(parsed);
+      found = true;
     }
     if (nl == std::string_view::npos) break;
     pos = nl + 2;
@@ -220,13 +232,14 @@ class ScopedTimer {
   ScopedTimer(struct event_base* base, int64_t ms, TimeoutFlag& flag) {
     flag.base = base;
     flag.fired = false;
-    ev_ = evtimer_new(base, on_wait_timeout, &flag);
-    if (ev_) {
-      int64_t clamped = std::max<int64_t>(0, ms);
-      struct timeval tv{};
-      tv.tv_sec = static_cast<decltype(tv.tv_sec)>(clamped / 1000);
-      tv.tv_usec = static_cast<decltype(tv.tv_usec)>((clamped % 1000) * 1000);
-      evtimer_add(ev_, &tv);
+    if (ms >= 0) {
+      ev_ = evtimer_new(base, on_wait_timeout, &flag);
+      if (ev_) {
+        struct timeval tv{};
+        tv.tv_sec = static_cast<decltype(tv.tv_sec)>(ms / 1000);
+        tv.tv_usec = static_cast<decltype(tv.tv_usec)>((ms % 1000) * 1000);
+        evtimer_add(ev_, &tv);
+      }
     }
   }
   ~ScopedTimer() {
@@ -287,8 +300,9 @@ bool DapFrameParser::feed(std::string_view chunk, std::vector<nlohmann::json>& o
       size_t avail = buf_.size() - pos_;
       size_t hdr_abs = buf_.find("\r\n\r\n", pos_);
       if (hdr_abs == std::string::npos) {
-        if (avail > kMaxDapHeaderBytes) {
+        if (avail > kMaxDapHeaderBytes + 4) {
           err = "DAP header exceeds maximum size";
+          reset();
           return false;
         }
         break;
@@ -296,18 +310,21 @@ bool DapFrameParser::feed(std::string_view chunk, std::vector<nlohmann::json>& o
       size_t rel_hdr_end = hdr_abs - pos_;
       if (rel_hdr_end > kMaxDapHeaderBytes) {
         err = "DAP header exceeds maximum size";
+        reset();
         return false;
       }
       size_t content_len = 0;
       if (!parse_content_length_header(std::string_view(buf_.data() + pos_, rel_hdr_end),
                                        content_len, err)) {
+        reset();
         return false;
       }
       body_off_ = rel_hdr_end + 4;
       body_len_ = content_len;
       has_header_ = true;
-      if (pos_ + body_off_ + body_len_ > buf_.capacity()) {
-        buf_.reserve(pos_ + body_off_ + body_len_);
+      size_t bounded_res = pos_ + body_off_ + std::min<size_t>(body_len_, 65536);
+      if (bounded_res > buf_.capacity()) {
+        buf_.reserve(bounded_res);
       }
     }
 
@@ -318,11 +335,13 @@ bool DapFrameParser::feed(std::string_view chunk, std::vector<nlohmann::json>& o
     std::string_view body(buf_.data() + pos_ + body_off_, body_len_);
     if (!check_json_depth(body, kMaxDapJsonDepth)) {
       err = "DAP JSON exceeds maximum nesting depth";
+      reset();
       return false;
     }
     nlohmann::json parsed = nlohmann::json::parse(body.begin(), body.end(), nullptr, false);
     if (parsed.is_discarded() || !parsed.is_object()) {
       err = "Malformed JSON object in DAP frame";
+      reset();
       return false;
     }
     out.push_back(std::move(parsed));
@@ -341,6 +360,9 @@ bool DapFrameParser::feed(std::string_view chunk, std::vector<nlohmann::json>& o
   } else if (pos_ > 0) {
     buf_.erase(0, pos_);
     pos_ = 0;
+    if (buf_.size() <= 4096 && buf_.capacity() > 65536) {
+      std::string(buf_).swap(buf_);
+    }
   }
   return true;
 }
@@ -452,18 +474,31 @@ void DapClient::handle_read() {
 }
 
 void DapClient::handle_bev_event(short what) {
-  if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR)) {
-    if ((what & BEV_EVENT_ERROR) && read_err_.empty()) {
-      int sock_err = EVUTIL_SOCKET_ERROR();
-      if (sock_err != 0) {
-        read_err_ = std::string("Read error: ") + evutil_socket_error_to_string(sock_err);
+  try {
+    if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR)) {
+      if ((what & BEV_EVENT_ERROR) && read_err_.empty()) {
+        int sock_err = EVUTIL_SOCKET_ERROR();
+        if (sock_err != 0) {
+          read_err_ = std::string("Read error: ") + evutil_socket_error_to_string(sock_err);
+        }
+      }
+      close_bev_only();
+      if (!closing_) {
+        enqueue_event(
+            nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}});
+      }
+      if (base_) {
+        event_base_loopbreak(base_);
       }
     }
+  } catch (const std::exception& e) {
+    read_err_ = std::string("Event error: ") + e.what();
     close_bev_only();
-    if (!closing_) {
-      enqueue_event(
-          nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}});
+    if (base_) {
+      event_base_loopbreak(base_);
     }
+  } catch (...) {
+    close_bev_only();
     if (base_) {
       event_base_loopbreak(base_);
     }
@@ -590,6 +625,12 @@ bool DapClient::write_frame(const nlohmann::json& msg, std::string& err) {
     return false;
   }
   std::string frame = encode_dap_frame(msg);
+  size_t queued = evbuffer_get_length(bufferevent_get_output(bev_));
+  if (queued > kMaxDapOutputBytes || frame.size() > kMaxDapOutputBytes - queued) {
+    err = "Outbound DAP write buffer limit exceeded";
+    close_bev_only();
+    return false;
+  }
   if (bufferevent_write(bev_, frame.data(), frame.size()) != 0) {
     err = "Failed to queue DAP frame for send";
     close_bev_only();
@@ -639,9 +680,8 @@ bool DapClient::request(const std::string& command, const nlohmann::json& argume
     return false;
   }
 
-  bool has_deadline = timeout_ms >= 0;
-  auto deadline = std::chrono::steady_clock::now() +
-                  std::chrono::milliseconds(has_deadline ? timeout_ms : 0);
+  TimeoutFlag tf;
+  ScopedTimer timer(base_, timeout_ms, tf);
 
   while (true) {
     auto it = responses_.find(req_seq);
@@ -658,22 +698,19 @@ bool DapClient::request(const std::string& command, const nlohmann::json& argume
       err = "Interrupted";
       return false;
     }
-
-    int64_t wait_ms = 60000;
-    if (has_deadline) {
-      wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - std::chrono::steady_clock::now())
-                    .count();
-      if (wait_ms <= 0) {
-        err = "Timed out waiting for DAP response to '" + command + "'";
-        return false;
-      }
+    if (tf.fired) {
+      err = "Timed out waiting for DAP response to '" + command + "'";
+      return false;
     }
 
-    TimeoutFlag tf;
-    ScopedTimer timer(base_, wait_ms, tf);
     int rc = event_base_loop(base_, EVLOOP_ONCE);
-    if (rc < 0) {
+    if (rc != 0) {
+      auto late = responses_.find(req_seq);
+      if (late != responses_.end()) {
+        out_resp = std::move(late->second);
+        responses_.erase(late);
+        return true;
+      }
       err = "Event loop failed waiting for '" + command + "'";
       return false;
     }
@@ -699,9 +736,8 @@ bool DapClient::wait_any_event(int timeout_ms, nlohmann::json& out_evt, std::str
     return false;
   }
 
-  bool has_deadline = timeout_ms >= 0;
-  auto deadline = std::chrono::steady_clock::now() +
-                  std::chrono::milliseconds(has_deadline ? timeout_ms : 0);
+  TimeoutFlag tf;
+  ScopedTimer timer(base_, timeout_ms, tf);
 
   while (true) {
     if (!events_.empty()) {
@@ -717,22 +753,18 @@ bool DapClient::wait_any_event(int timeout_ms, nlohmann::json& out_evt, std::str
       err = "Interrupted";
       return false;
     }
-
-    int64_t wait_ms = 60000;
-    if (has_deadline) {
-      wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - std::chrono::steady_clock::now())
-                    .count();
-      if (wait_ms <= 0) {
-        err = "Timed out waiting for event";
-        return false;
-      }
+    if (tf.fired) {
+      err = "Timed out waiting for event";
+      return false;
     }
 
-    TimeoutFlag tf;
-    ScopedTimer timer(base_, wait_ms, tf);
     int rc = event_base_loop(base_, EVLOOP_ONCE);
-    if (rc < 0) {
+    if (rc != 0) {
+      if (!events_.empty()) {
+        out_evt = std::move(events_.front());
+        events_.pop_front();
+        return true;
+      }
       err = "Event loop failed waiting for event";
       return false;
     }
@@ -759,9 +791,8 @@ bool DapClient::wait_event(const std::string& event_name, int timeout_ms, nlohma
     return false;
   }
 
-  bool has_deadline = timeout_ms >= 0;
-  auto deadline = std::chrono::steady_clock::now() +
-                  std::chrono::milliseconds(has_deadline ? timeout_ms : 0);
+  TimeoutFlag tf;
+  ScopedTimer timer(base_, timeout_ms, tf);
 
   while (true) {
     if (find_in_queue()) {
@@ -776,22 +807,16 @@ bool DapClient::wait_event(const std::string& event_name, int timeout_ms, nlohma
       err = "Interrupted";
       return false;
     }
-
-    int64_t wait_ms = 60000;
-    if (has_deadline) {
-      wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - std::chrono::steady_clock::now())
-                    .count();
-      if (wait_ms <= 0) {
-        err = "Timed out waiting for event '" + event_name + "'";
-        return false;
-      }
+    if (tf.fired) {
+      err = "Timed out waiting for event '" + event_name + "'";
+      return false;
     }
 
-    TimeoutFlag tf;
-    ScopedTimer timer(base_, wait_ms, tf);
     int rc = event_base_loop(base_, EVLOOP_ONCE);
-    if (rc < 0) {
+    if (rc != 0) {
+      if (find_in_queue()) {
+        return true;
+      }
       err = "Event loop failed waiting for event '" + event_name + "'";
       return false;
     }

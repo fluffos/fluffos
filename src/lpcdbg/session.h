@@ -157,7 +157,7 @@ class DebugSession {
 
   void handle_event(const nlohmann::json& ev);
   void handle_stopped_event(const nlohmann::json& body);
-  bool wait_for_stop(int timeout_ms);
+  bool wait_for_stop(int timeout_ms, std::string* out_err = nullptr);
   bool dispatch_exec_cmd(const std::string& verb, const std::string& arg, bool& handled,
                          bool& clear_repeat);
   bool dispatch_inspect_cmd(const std::string& verb, const std::string& arg, bool& handled);
@@ -170,6 +170,8 @@ class DebugSession {
   bool fetch_source_via_dap(const std::string& path, int source_ref, std::string& out_content);
   void touch_source(const std::string& key);
   void evict_sources_if_needed();
+  void erase_cached_source(const std::string& key);
+  void invalidate_sources_by_bp_key(const std::string& bp_key);
   void clear_source_cache();
 
   bool sync_line_breakpoints(const std::string& bp_key);
@@ -231,6 +233,6 @@ class DebugSession {
   std::deque<OutputLine> output_;
 };
 
-std::string normalize_mudlib_path(std::string path);
+std::string normalize_mudlib_path(std::string_view path);
 
 }  // namespace lpcdbg

@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
   try {
     program.parse_args(argc, argv);
   } catch (const std::exception& err) {
-    std::cerr << err.what() << "\n" << program;
+    std::cerr << lpcdbg::sanitize_cli_text(err.what()) << "\n" << program;
     return 1;
   }
 
@@ -176,7 +176,13 @@ int main(int argc, char** argv) {
   auto eval_cmds = program.get<std::vector<std::string>>("--eval-command");
   std::string script_file = program.get<std::string>("--command");
   bool is_tty = stream_is_tty(stdin) && stream_is_tty(stdout);
+#ifdef _WIN32
+  bool start_in_tui = false;
+  (void)force_tui;
+  (void)no_tui;
+#else
   bool start_in_tui = is_tty && !batch && (force_tui || !no_tui);
+#endif
 
   try {
     lpcdbg::DebugSession session(opts);
