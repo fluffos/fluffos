@@ -287,9 +287,7 @@ void unbind_ids(const std::unordered_set<int>& remove_ids) {
         s.bp_addr_pos.erase(pit);
       }
       if (ids.empty()) {
-        size_t const n = ait->second.size();
-    s.total_bp_bindings = (s.total_bp_bindings > n) ? (s.total_bp_bindings - n) : 0;
-    s.bp_addrs.erase(ait);
+        s.bp_addrs.erase(ait);
         s.bp_addr_pos.erase(addr);
         auto mit = s.bp_addr_meta.find(addr);
         if (mit != s.bp_addr_meta.end()) {

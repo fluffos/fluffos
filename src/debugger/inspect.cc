@@ -1979,9 +1979,12 @@ program_t* compile_eval_program(object_t* ob, program_t* expected_prog, const pr
   bool const prev_eval = g_compile.debugger_eval;
   compiler_diags_quiet = true;
   g_compile.debugger_eval = true;
+  bool entered_compile = false;
   DEFER {
-    compiler_drop_arena_state();
-    scratch_default_arena().reset();
+    if (entered_compile) {
+      compiler_drop_arena_state();
+      scratch_default_arena().reset();
+    }
     compiler_diags_quiet = prev_quiet;
     g_compile.debugger_eval = prev_eval;
     if (inherit_file) {
@@ -1992,12 +1995,19 @@ program_t* compile_eval_program(object_t* ob, program_t* expected_prog, const pr
   };
   program_t* prog = nullptr;
   std::string thrown;
-  bool const ran = run_caught([&] { prog = compile_file(src, "__debugger_eval"); }, thrown);
+  bool const ran = run_caught(
+      [&] {
+        entered_compile = true;
+        prog = compile_file(src, "__debugger_eval");
+      },
+      thrown);
   if (!prog) {
-    for (const auto& d : compiler_diags) {
-      if (!d.is_warning) {
-        err = std::string(d.message.data(), d.message.size());
-        break;
+    if (entered_compile) {
+      for (const auto& d : compiler_diags) {
+        if (!d.is_warning) {
+          err = std::string(d.message.data(), d.message.size());
+          break;
+        }
       }
     }
     if (err.empty()) {
@@ -2075,6 +2085,10 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
   }
   if (sp + static_cast<ptrdiff_t>(slots.size()) + 16 >= end_of_stack) {
     err = "evaluation stack full";
+    return false;
+  }
+  if (csp >= control_stack_last - 3) {
+    err = "call stack too deep to evaluate";
     return false;
   }
   if (has_inflight_lvalue()) {
