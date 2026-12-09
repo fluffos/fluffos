@@ -15,8 +15,11 @@
 #include <unistd.h>
 #endif
 
+#include "packages/core/heartbeat.h"
 #include "compiler/internal/compiler.h"
 #include "compiler/internal/disassembler.h"
+#include "compiler/internal/lexer.h"
+#include "compiler/internal/lexer_utils.h"
 #include "mainlib.h"
 #include "vm/vm.h"
 #include "vm/internal/apply.h"
@@ -3552,4 +3555,401 @@ TEST_F(DebuggerTest, FunctionBreakpointTargetedRebindAndO1Lookup) {
   ASSERT_EQ(fres2["breakpoints"].size(), 1u);
   EXPECT_FALSE(dbg::g_session.bp_by_id.count(f1));
   EXPECT_EQ(dbg::g_session.bp_by_prog.count(other->prog), 1u);
+}
+
+TEST_F(DebuggerTest, DebuggerEvalSkipsGetIncludePathAndPinsContextProg) {
+  // 1. init_include_path() skips APPLY_GET_INCLUDE_PATH when g_compile.debugger_eval is true,
+  // preserving apply_ret_value instead of executing master::get_include_path().
+  free_svalue(&apply_ret_value, "DebuggerTest");
+  apply_ret_value.type = T_NUMBER;
+  apply_ret_value.subtype = 0;
+  apply_ret_value.u.number = 987654;
+  bool const prev_eval = g_compile.debugger_eval;
+  g_compile.vm_context = &g_driver_vm_context;
+  g_compile.debugger_eval = true;
+  current_file = make_shared_string("/clone/mgip1");
+  init_include_path();
+  EXPECT_EQ(apply_ret_value.type, T_NUMBER);
+  EXPECT_EQ(apply_ret_value.u.number, 987654);
+
+  // Sanity: without debugger_eval, master::get_include_path("/clone/mgip1") runs.
+  g_compile.debugger_eval = false;
+  init_include_path();
+  EXPECT_EQ(apply_ret_value.type, T_ARRAY);
+
+  deinit_include_path();
+  free_string(current_file);
+  current_file = nullptr;
+  g_compile.debugger_eval = prev_eval;
+  free_svalue(&apply_ret_value, "DebuggerTest");
+  apply_ret_value = const0;
+
+  // 2. Parked coroutine whose owner was recompiled (ctx_prog != ob->prog) safely evaluates
+  // and does not retain a freed ctx_prog in eval_cache after coroutine teardown.
+  const char* file = "data/dbgtest_coro_ctx_pin.lpc";
+  DEFER { std::remove(file); };
+  {
+    std::ofstream out(file);
+    ASSERT_TRUE(out.good());
+    out << "promise p;\n"
+           "void create() { p = promise_create(); }\n"
+           "int tag() { return 100; }\n"
+           "async int sleeper(int seed) {\n"
+           "  await p;\n"
+           "  return seed + tag();\n"
+           "}\n";
+  }
+  auto saved_port = CONFIG_INT(__RC_DEBUGGER_PORT__);
+  CONFIG_INT(__RC_DEBUGGER_PORT__) = 4711;
+  object_t* ob = nullptr;
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      ob = load_object("/data/dbgtest_coro_ctx_pin", 1);
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+  }
+  CONFIG_INT(__RC_DEBUGGER_PORT__) = saved_port;
+  ASSERT_NE(ob, nullptr);
+  program_t* old_prog = ob->prog;
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      vm::Call(5).apply("sleeper", ob, ORIGIN_DRIVER);
+    } catch (...) {
+      restore_context(&econ);
+      FAIL() << "sleeper threw";
+    }
+    pop_context(&econ);
+  }
+
+  // Recompile ob with v2 so ob->prog != old_prog, leaving the parked coroutine's old_prog at ref=1.
+  {
+    std::ofstream out(file);
+    ASSERT_TRUE(out.good());
+    out << "promise p;\n"
+           "void create() { p = promise_create(); }\n"
+           "int tag() { return 200; }\n"
+           "async int sleeper(int seed) {\n"
+           "  await p;\n"
+           "  return seed + tag();\n"
+           "}\n";
+  }
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      recompile_object(ob);
+    } catch (...) {
+      restore_context(&econ);
+      ADD_FAILURE() << "recompile_object threw";
+    }
+    pop_context(&econ);
+  }
+  ASSERT_NE(ob->prog, old_prog);
+
+  dbg::djson threads = dbg::build_threads();
+  int tid = -1;
+  for (const auto& t : threads["threads"]) {
+    if (t["name"].get<std::string>().find("sleeper") != std::string::npos) {
+      tid = t["id"].get<int>();
+      break;
+    }
+  }
+  ASSERT_GT(tid, 1);
+
+  std::string err;
+  dbg::djson res = dbg::evaluate_request(
+      {{"frameId", dbg::kCoroFrameBase + tid}, {"expression", "seed + tag()"}, {"context", "repl"}},
+      err);
+  ASSERT_FALSE(res.is_null()) << err;
+  EXPECT_EQ(res["result"].get<std::string>(), "205");
+  ASSERT_FALSE(dbg::g_session.eval_cache.empty());
+
+  // Destroying ob abandons the parked coroutine (freeing old_prog), which must evict its entry.
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      destruct_object(ob);
+      remove_destructed_objects();
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+  }
+  EXPECT_TRUE(dbg::g_session.eval_cache.empty());
+  std::remove(file);
+}
+
+TEST_F(DebuggerTest, RunCaughtPreservesMudlibErrorRestrictDestructAndHeartbeat) {
+  object_t* ob = LoadFixture("int val = 1;\n", "dbgtest_runcaught_globals");
+  ASSERT_NE(ob, nullptr);
+
+  object_t* const orig_restrict = hook_get_restrict_destruct();
+  int const orig_num_obs = hook_get_num_objects_this_thread();
+  int const orig_num_err = hook_get_num_error();
+  int const orig_mud_err = hook_get_num_mudlib_error();
+  object_t* const orig_hb = g_current_heartbeat_obj;
+
+  hook_set_restrict_destruct(ob);
+  hook_set_num_objects_this_thread(3);
+  hook_set_num_error(1);
+  hook_set_num_mudlib_error(1);
+  g_current_heartbeat_obj = ob;
+
+  std::string err;
+  dbg::djson res = dbg::evaluate_object_request(
+      {{"object", "/dbgtest_runcaught_globals"}, {"expression", "1 / 0"}}, err);
+  EXPECT_TRUE(res.is_null());
+
+  EXPECT_EQ(hook_get_restrict_destruct(), ob);
+  EXPECT_EQ(hook_get_num_objects_this_thread(), 3);
+  EXPECT_EQ(hook_get_num_error(), 1);
+  EXPECT_EQ(hook_get_num_mudlib_error(), 1);
+  EXPECT_EQ(g_current_heartbeat_obj, ob);
+
+  hook_set_restrict_destruct(orig_restrict);
+  hook_set_num_objects_this_thread(orig_num_obs);
+  hook_set_num_error(orig_num_err);
+  hook_set_num_mudlib_error(orig_mud_err);
+  g_current_heartbeat_obj = orig_hb;
+}
+
+TEST_F(DebuggerTest, BuildCoroutineStackRejectsNegativeAndOverflowThreadIds) {
+  object_t* ob = LoadFixture("int ping() { return 1; }\n", "dbgtest_coro_tid_bounds");
+  ASSERT_NE(ob, nullptr);
+  function_t* fn = find_function(ob->prog, "ping");
+  ASSERT_NE(fn, nullptr);
+
+  control_stack_t* saved_csp = csp;
+  svalue_t* saved_sp = sp;
+  svalue_t* saved_fp = fp;
+  program_t* saved_prog = current_prog;
+  object_t* saved_ob = current_object;
+  char* saved_pc = pc;
+
+  sp = start_of_stack;
+  fp = sp + 1;
+  csp = control_stack;
+  csp->framekind = FRAME_FUNCTION;
+  csp->fr.table_index = static_cast<long>(fn - ob->prog->function_table);
+  csp->ob = ob;
+  csp->prog = ob->prog;
+  csp->num_local_variables = 0;
+  current_prog = ob->prog;
+  current_object = ob;
+  pc = ob->prog->program + fn->address;
+
+  for (int bad_tid : {-dbg::kCoroFrameBase, 0, 1, INT_MIN, INT_MAX}) {
+    dbg::djson r = dbg::build_coroutine_stack(bad_tid, 0, 10);
+    EXPECT_TRUE(r["stackFrames"].empty()) << "tid=" << bad_tid;
+    EXPECT_EQ(r["totalFrames"].get<int>(), 0) << "tid=" << bad_tid;
+  }
+
+  csp = saved_csp;
+  sp = saved_sp;
+  fp = saved_fp;
+  current_prog = saved_prog;
+  current_object = saved_ob;
+  pc = saved_pc;
+}
+
+TEST_F(DebuggerTest, VariablesAndSetVariableRejectIntMinHandleWithoutUnderflow) {
+  dbg::djson vars = dbg::build_variables(INT_MIN, 0, 10);
+  EXPECT_TRUE(vars["variables"].empty());
+
+  std::string err;
+  dbg::djson sv = dbg::set_variable_request(
+      {{"variablesReference", INT_MIN}, {"name", "x"}, {"value", "1"}}, err);
+  EXPECT_TRUE(sv.is_null());
+  EXPECT_FALSE(err.empty());
+}
+
+TEST_F(DebuggerTest, LogpointReverseDpLinearOnEscapedQuotesAndExactOnEdgeCases) {
+  object_t* ob = LoadFixture("int bump() {\n  return 1;\n}\n", "dbgtest_logpoint_dp");
+  ASSERT_NE(ob, nullptr);
+
+  // Adversarial escaped-quote witnesses (~8100 chars): must complete in O(N) time.
+  std::string s_witness = "{'" ;
+  for (int i = 0; i < 2700; i++) {
+    s_witness += "\\'{";
+  }
+  s_witness += "a'";
+
+  std::string d_witness = "{\"";
+  for (int i = 0; i < 2700; i++) {
+    d_witness += "\\\"{";
+  }
+  d_witness += "a\"";
+
+  auto& s = dbg::g_session;
+  auto set_log = [&](const std::string& msg) {
+    dbg::djson r = dbg::set_breakpoints_request(
+        {{"source", {{"path", "/dbgtest_logpoint_dp"}}},
+         {"breakpoints", dbg::djson::array({{{"line", 2}, {"logMessage", msg}}})}});
+    EXPECT_TRUE(r["breakpoints"][0]["verified"].get<bool>()) << msg;
+    return s.bps["dbgtest_logpoint_dp"][0].compiled_log_expr;
+  };
+
+  EXPECT_EQ(set_log(s_witness)[0], '`');
+  EXPECT_EQ(set_log(d_witness)[0], '`');
+  EXPECT_EQ(set_log("{\"a\\\"}\"}"), "`${\"a\\\"}\"}`");
+  EXPECT_EQ(set_log("{\"a\\\\\"}"), "`${\"a\\\\\"}`");
+  EXPECT_EQ(set_log("{}"), "`${}`");
+  EXPECT_EQ(set_log("{{a}} {1+2}"), "`{a} ${1+2}`");
+  EXPECT_EQ(set_log("{\"unclosed {x}"), "`{\"unclosed ${x}`");
+}
+
+TEST_F(DebuggerTest, ScanProgGlobalsMemoizesDiamondInheritance) {
+  // 16-level diamond DAG (2^16 = 65536 paths if unmemoized) plus left holder defining `target`.
+  std::vector<std::string> files;
+  std::vector<object_t*> obs;
+  DEFER {
+    for (const std::string& f : files) {
+      std::remove(f.c_str());
+    }
+  };
+  auto load_path = [&](const std::string& vpath, const std::string& code) -> object_t* {
+    std::string const disk = vpath.substr(1) + ".lpc";
+    files.push_back(disk);
+    {
+      std::ofstream out(disk);
+      EXPECT_TRUE(out.good()) << disk;
+      out << code;
+    }
+    object_t* o = nullptr;
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      o = load_object(vpath.c_str(), 1);
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+    if (o) {
+      obs.push_back(o);
+    }
+    return o;
+  };
+
+  ASSERT_NE(load_path("/data/dbgtest_dia_d0", ""), nullptr);
+  for (int k = 1; k <= 16; k++) {
+    std::string const prev = "/data/dbgtest_dia_d" + std::to_string(k - 1);
+    std::string const left = "/data/dbgtest_dia_l" + std::to_string(k);
+    std::string const right = "/data/dbgtest_dia_r" + std::to_string(k);
+    std::string const cur = "/data/dbgtest_dia_d" + std::to_string(k);
+    ASSERT_NE(load_path(left, "inherit \"" + prev + "\";\n"), nullptr);
+    ASSERT_NE(load_path(right, "inherit \"" + prev + "\";\n"), nullptr);
+    ASSERT_NE(load_path(cur, "inherit \"" + left + "\";\ninherit \"" + right + "\";\n"), nullptr);
+  }
+  ASSERT_NE(load_path("/data/dbgtest_dia_holder", "int target = 42;\n"), nullptr);
+  object_t* top = load_path(
+      "/data/dbgtest_dia_top",
+      "inherit \"/data/dbgtest_dia_holder\";\ninherit \"/data/dbgtest_dia_d16\";\n");
+  ASSERT_NE(top, nullptr);
+
+  dbg::g_session.handles.push_back({dbg::VarHandle::kObject, 0, top});
+  int const href = dbg::kHandleBase + static_cast<int>(dbg::g_session.handles.size()) - 1;
+  std::string err;
+  dbg::djson sv = dbg::set_variable_request(
+      {{"variablesReference", href}, {"name", "target"}, {"value", "99"}}, err);
+  ASSERT_FALSE(sv.is_null()) << err;
+  EXPECT_EQ(sv["value"].get<std::string>(), "99");
+
+  dbg::djson miss = dbg::set_variable_request(
+      {{"variablesReference", href}, {"name", "no_such_sym"}, {"value", "1"}}, err);
+  EXPECT_TRUE(miss.is_null());
+
+  for (auto it = obs.rbegin(); it != obs.rend(); ++it) {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      destruct_object(*it);
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+  }
+  error_context_t econ{};
+  save_context(&econ);
+  try {
+    remove_destructed_objects();
+  } catch (...) {
+    restore_context(&econ);
+  }
+  pop_context(&econ);
+  for (const std::string& f : files) {
+    std::remove(f.c_str());
+  }
+}
+
+TEST_F(DebuggerTest, SetBreakpointsRejectsOversizedRequestArraysBeforeUnbinding) {
+  object_t* ob = LoadFixture("int alpha() {\n  return 1;\n}\n", "dbgtest_req_cap");
+  ASSERT_NE(ob, nullptr);
+
+  auto& s = dbg::g_session;
+  bool const was_attached = s.attached;
+  bool const was_authed = s.authed;
+  s.attached = true;
+  s.authed = true;
+
+  dbg::djson s_ok = dbg::set_breakpoints_request(
+      {{"source", {{"path", "/dbgtest_req_cap"}}},
+       {"breakpoints", dbg::djson::array({{{"line", 2}}})}});
+  ASSERT_TRUE(s_ok["breakpoints"][0]["verified"].get<bool>());
+  int const src_id = s_ok["breakpoints"][0]["id"].get<int>();
+
+  dbg::djson f_ok = dbg::set_function_breakpoints_request(
+      {{"breakpoints", dbg::djson::array({{{"name", "/dbgtest_req_cap::alpha"}}})}});
+  ASSERT_TRUE(f_ok["breakpoints"][0]["verified"].get<bool>());
+  int const fbp_id = f_ok["breakpoints"][0]["id"].get<int>();
+
+  dbg::djson many_lines = dbg::djson::array();
+  for (size_t i = 0; i <= dbg::kMaxBreakpointsPerRequest; i++) {
+    many_lines.push_back(2);
+  }
+  s.outq.clear();
+  dbg::djson req1 = {
+      {"type", "request"},
+      {"seq", 10},
+      {"command", "setBreakpoints"},
+      {"arguments", {{"source", {{"path", "/dbgtest_req_cap"}}}, {"lines", std::move(many_lines)}}},
+  };
+  dbg::dispatch_message(req1.dump());
+  ASSERT_FALSE(s.outq.empty());
+  dbg::djson resp1 = dbg::djson::parse(s.outq.back());
+  EXPECT_FALSE(resp1["success"].get<bool>());
+  EXPECT_FALSE(resp1.contains("body"));
+  EXPECT_NE(resp1["message"].get<std::string>().find("too many"), std::string::npos);
+  // Existing breakpoint was NOT cleared when oversized request was rejected.
+  EXPECT_EQ(s.bp_by_id.count(src_id), 1u);
+
+  dbg::djson many_fbps = dbg::djson::array();
+  for (size_t i = 0; i <= dbg::kMaxBreakpointsPerRequest; i++) {
+    many_fbps.push_back({{"name", "alpha"}});
+  }
+  s.outq.clear();
+  dbg::djson req2 = {
+      {"type", "request"},
+      {"seq", 11},
+      {"command", "setFunctionBreakpoints"},
+      {"arguments", {{"breakpoints", std::move(many_fbps)}}},
+  };
+  dbg::dispatch_message(req2.dump());
+  ASSERT_FALSE(s.outq.empty());
+  dbg::djson resp2 = dbg::djson::parse(s.outq.back());
+  EXPECT_FALSE(resp2["success"].get<bool>());
+  EXPECT_FALSE(resp2.contains("body"));
+  EXPECT_NE(resp2["message"].get<std::string>().find("too many"), std::string::npos);
+  EXPECT_EQ(s.bp_by_id.count(fbp_id), 1u);
+
+  s.outq.clear();
+  s.attached = was_attached;
+  s.authed = was_authed;
+  dbg::update_flags();
 }

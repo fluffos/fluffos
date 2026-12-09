@@ -21,12 +21,6 @@ void dump_prog(struct program_t* prog, FILE* f, int flags);
 // recursion order). flags as dump_prog: 1 = disassemble, 2 = line tables.
 nlohmann::json dump_prog_json(struct program_t* prog, int flags);
 
-// The instructions of ONE program (not its inherits), flat, in address order:
-// [{a, x, m, o, f?, l?, sym?}...] -- the rows dump_prog_json() puts under each
-// function, with `sym` (the function name) on a function's first row. Reads
-// the program only; safe on a live program (the debugger's disassemble).
-nlohmann::json disassemble_program_rows(struct program_t* prog);
-
 struct DisasmRow {
   size_t addr = 0;
   std::string bytes;
@@ -37,8 +31,8 @@ struct DisasmRow {
   const char* sym = nullptr;   // borrowed from prog->function_table[i].funcname
 };
 
-// Same instruction rows as disassemble_program_rows(), without building
-// intermediate nlohmann::json objects (used and cached by the debugger).
+// The instructions of ONE program (not its inherits), flat, in address order,
+// without building intermediate nlohmann::json objects (used by the debugger).
 std::vector<DisasmRow> disassemble_program_rows_vec(struct program_t* prog);
 
 #endif  // COMPILER_INTERNAL_DISASSEMBLER_H

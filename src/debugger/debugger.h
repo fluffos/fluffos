@@ -123,7 +123,7 @@ struct SrcBp {
   bool hit_condition_valid = true;
   HitOp hit_op = HitOp::kUnparsed;
   int64_t hit_n = 0;
-  int hit_count = 0;
+  int64_t hit_count = 0;
 
   // DAP `condition` (an LPC expression: stop only when it is true) and
   // `logMessage` (a logpoint: log, never stop; `{expr}` interpolates), both
@@ -212,6 +212,7 @@ constexpr size_t kMaxDisplaced = 16384;
 constexpr size_t kDisasmCacheMaxProgs = 16;
 constexpr size_t kMaxBreakpointsPerFile = 1024;
 constexpr size_t kMaxTotalBreakpoints = 4096;
+constexpr size_t kMaxBreakpointsPerRequest = 2 * kMaxTotalBreakpoints;
 constexpr size_t kMaxBpExprBytes = 8192;
 constexpr size_t kMaxHitConditionBytes = 64;
 constexpr size_t kMaxFuncBpNameBytes = 512;
@@ -403,13 +404,13 @@ void release_displaced(bool force = false);  // idle main loop / shutdown / deta
 
 // ---- breakpoints.cc ----
 std::string canonical_lpc_path(const char* path);
-djson set_breakpoints_request(const djson& args);
+djson set_breakpoints_request(const djson& args, std::string* err = nullptr);
 void breakpoints_on_program_loaded(program_t* prog);
 void breakpoints_on_program_freed(program_t* prog);
 void breakpoints_clear_all();
 bool breakpoint_hit_should_stop(int bp_id);
 BpAction breakpoint_hit(int bp_id, std::string& err);
-djson set_function_breakpoints_request(const djson& args);
+djson set_function_breakpoints_request(const djson& args, std::string* err = nullptr);
 bool is_function_breakpoint(int bp_id);
 
 // ---- inspect.cc ----

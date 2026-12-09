@@ -32,6 +32,7 @@
 #include "compiler/internal/compiler.h"
 #include "compiler/internal/disassembler.h"
 #include "compiler/internal/lexer.h"
+#include "packages/core/heartbeat.h"
 
 #include "debugger/debug_hook.h"
 #include "debugger/debugger.h"
@@ -552,9 +553,25 @@ void render_globals(object_t* ob, int start, int count, djson& out) {
   }
 }
 
-void scan_prog_globals(program_t* p, const std::string& name, int offset, int inh_type,
-                       bool direct, int& visible_idx, int& hidden_idx) {
-  if (!p || visible_idx >= 0) {
+struct GlobalScanKey {
+  const program_t* prog;
+  int access;
+  bool operator==(const GlobalScanKey& o) const { return prog == o.prog && access == o.access; }
+};
+
+struct GlobalScanKeyHash {
+  size_t operator()(const GlobalScanKey& k) const {
+    return std::hash<const program_t*>{}(k.prog) ^ (static_cast<size_t>(k.access) * 2654435761u);
+  }
+};
+
+void scan_prog_globals(program_t* p, const char* shared_name, int offset, int inh_type, bool direct,
+                       int& visible_idx, int& hidden_idx,
+                       std::unordered_set<GlobalScanKey, GlobalScanKeyHash>& visited) {
+  if (!p || p->num_variables_total == 0 || visible_idx >= 0) {
+    return;
+  }
+  if (!direct && !visited.insert({p, inh_type & DECL_ACCESS}).second) {
     return;
   }
   int const first =
@@ -563,7 +580,7 @@ void scan_prog_globals(program_t* p, const std::string& name, int offset, int in
              p->inherit[p->num_inherited - 1].prog->num_variables_total)
           : 0;
   for (int i = p->num_variables_defined - 1; i >= 0; i--) {
-    if (p->variable_table && p->variable_table[i] && name == p->variable_table[i]) {
+    if (p->variable_table && p->variable_table[i] == shared_name) {
       int t = p->variable_types ? DECL_MODIFY(p->variable_types[i], inh_type) : inh_type;
       if (!direct && p->variable_types && (p->variable_types[i] & DECL_PRIVATE)) {
         t = (t & ~DECL_PRIVATE) | DECL_HIDDEN;
@@ -582,8 +599,8 @@ void scan_prog_globals(program_t* p, const std::string& name, int offset, int in
     if (!direct && (p->inherit[i].type_mod & DECL_PRIVATE)) {
       t = (t & ~DECL_PRIVATE) | DECL_HIDDEN;
     }
-    scan_prog_globals(p->inherit[i].prog, name, offset + p->inherit[i].variable_index_offset, t,
-                      false, visible_idx, hidden_idx);
+    scan_prog_globals(p->inherit[i].prog, shared_name, offset + p->inherit[i].variable_index_offset,
+                      t, false, visible_idx, hidden_idx, visited);
     if (visible_idx >= 0) {
       return;
     }
@@ -596,12 +613,18 @@ svalue_t* resolve_global(object_t* ob, const std::string& name, std::string& err
     err = "object is gone";
     return nullptr;
   }
+  const char* shared = findstring(name.c_str());
+  if (!shared) {
+    err = "no such variable: " + name;
+    return nullptr;
+  }
   int const total = ob->prog->num_variables_total;
   if (scope_prog && scope_prog != ob->prog && var_offset >= 0 &&
       var_offset + scope_prog->num_variables_total <= total) {
     int vis = -1;
     int hid = -1;
-    scan_prog_globals(scope_prog, name, var_offset, 0, true, vis, hid);
+    std::unordered_set<GlobalScanKey, GlobalScanKeyHash> visited;
+    scan_prog_globals(scope_prog, shared, var_offset, 0, true, vis, hid, visited);
     int const idx = (vis >= 0) ? vis : hid;
     if (idx >= 0 && idx < total) {
       return &ob->variables[idx];
@@ -609,7 +632,8 @@ svalue_t* resolve_global(object_t* ob, const std::string& name, std::string& err
   }
   int vis = -1;
   int hid = -1;
-  scan_prog_globals(ob->prog, name, 0, 0, true, vis, hid);
+  std::unordered_set<GlobalScanKey, GlobalScanKeyHash> visited;
+  scan_prog_globals(ob->prog, shared, 0, 0, true, vis, hid, visited);
   int const idx = (vis >= 0) ? vis : hid;
   if (idx >= 0 && idx < total) {
     return &ob->variables[idx];
@@ -648,8 +672,12 @@ bool parse_index_name(const std::string& name, bool is_class, int& out) {
 
 svalue_t* resolve_lvalue(int ref, const std::string& name, std::string& err) {
   auto& s = g_session;
+  if (ref < kHandleBase) {
+    err = "unknown variablesReference";
+    return nullptr;
+  }
   int const idx = ref - kHandleBase;
-  if (idx < 0 || idx >= static_cast<int>(s.handles.size())) {
+  if (idx >= static_cast<int>(s.handles.size())) {
     err = "unknown variablesReference";
     return nullptr;
   }
@@ -978,6 +1006,9 @@ djson build_threads() {
 }
 
 djson build_coroutine_stack(int tid, int start, int levels) {
+  if (tid < 2 || tid > INT_MAX - kCoroFrameBase) {
+    return djson{{"stackFrames", djson::array()}, {"totalFrames", 0}};
+  }
   djson frames = djson::array();
   FrameRegs f;
   bool const has_frame = get_frame(kCoroFrameBase + tid, f);
@@ -1022,8 +1053,11 @@ djson build_scopes(int frame_id) {
 djson build_variables(int ref, int start, int count) {
   auto& s = g_session;
   djson vars = djson::array();
+  if (ref < kHandleBase) {
+    return djson{{"variables", std::move(vars)}};
+  }
   int const idx = ref - kHandleBase;
-  if (idx < 0 || idx >= static_cast<int>(s.handles.size())) {
+  if (idx >= static_cast<int>(s.handles.size())) {
     return djson{{"variables", std::move(vars)}};
   }
   if (count <= 0) {
@@ -1519,6 +1553,18 @@ bool run_caught(Fn&& fn, std::string& err) {
   int const saved_too_deep = too_deep_error;
   int const saved_max_eval = max_eval_error;
   int const saved_outoftime = outoftime;
+  object_t* const saved_restrict = hook_get_restrict_destruct();
+  vm::Value restrict_pin = saved_restrict ? vm::Value::addref(saved_restrict) : vm::Value();
+  int const saved_num_objects = hook_get_num_objects_this_thread();
+  int const saved_num_error = hook_get_num_error();
+  int const saved_num_mudlib_error = hook_get_num_mudlib_error();
+  DEFER {
+    hook_set_restrict_destruct(
+        (saved_restrict && !(saved_restrict->flags & O_DESTRUCTED)) ? saved_restrict : nullptr);
+    hook_set_num_objects_this_thread(saved_num_objects);
+    hook_set_num_error(saved_num_error);
+    hook_set_num_mudlib_error(saved_num_mudlib_error);
+  };
   too_deep_error = 0;
   max_eval_error = 0;
   svalue_t saved_catch = catch_value;
@@ -1811,8 +1857,9 @@ bool resolve_hover_path(const FrameRegs& f, const std::string& raw_expr, const s
   return true;
 }
 
-program_t* compile_eval_program(object_t* ob, const program_t* ctx_prog, int ctx_idx,
-                                const std::vector<std::string>& names, const std::string& expr,
+program_t* compile_eval_program(object_t* ob, program_t* expected_prog, const program_t* ctx_prog,
+                                int ctx_idx, const std::vector<std::string>& names, int frame_id,
+                                const FrameRegs* orig_frame, const std::string& expr,
                                 int* runtime_index, bool* cached, std::string& err) {
   *cached = false;
   if (current_file != nullptr) {
@@ -1824,11 +1871,11 @@ program_t* compile_eval_program(object_t* ob, const program_t* ctx_prog, int ctx
     return nullptr;
   }
   auto& s = g_session;
-  std::string const base = object_key_for(ob->prog);
+  std::string const base = object_key_for(expected_prog);
   object_t* holder = base.empty() ? nullptr : ObjectTable::instance().find(base);
-  bool const inherit = holder && !(holder->flags & O_DESTRUCTED) && holder->prog == ob->prog;
+  bool const inherit = holder && !(holder->flags & O_DESTRUCTED) && holder->prog == expected_prog;
 
-  EvalCacheKey key{ob->prog, ctx_prog, ctx_idx, inherit, names, expr};
+  EvalCacheKey key{expected_prog, ctx_prog, ctx_idx, inherit, names, expr};
   bool const cacheable = expr.size() <= kEvalCacheExprCap;
   if (cacheable) {
     auto hit = s.eval_cache.find(key);
@@ -1887,9 +1934,12 @@ program_t* compile_eval_program(object_t* ob, const program_t* ctx_prog, int ctx
 
   int found_idx = -1;
   int dbg_eval_count = 0;
-  int const expected_vars = inherit ? ob->prog->num_variables_total : 0;
+  int const expected_vars = inherit ? expected_prog->num_variables_total : 0;
+  bool const inherit_ok =
+      inherit ? (prog->num_inherited == 1 && prog->inherit[0].prog == expected_prog)
+              : (prog->num_inherited == 0);
   bool valid_eval_prog =
-      (prog->num_variables_defined == 0 && prog->num_variables_total == expected_vars);
+      (inherit_ok && prog->num_variables_defined == 0 && prog->num_variables_total == expected_vars);
   if (valid_eval_prog) {
     for (int i = 0; i < prog->num_functions_defined; i++) {
       const char* fname = prog->function_table[i].funcname;
@@ -1904,6 +1954,21 @@ program_t* compile_eval_program(object_t* ob, const program_t* ctx_prog, int ctx
     free_prog(&prog);
     err = "expression is not valid in debugger evaluation";
     return nullptr;
+  }
+
+  if ((ob->flags & O_DESTRUCTED) || ob->prog != expected_prog) {
+    free_prog(&prog);
+    err = "the target object is gone";
+    return nullptr;
+  }
+  if (orig_frame) {
+    FrameRegs fcheck;
+    if (!get_frame(frame_id, fcheck) || fcheck.fp_ != orig_frame->fp_ ||
+        fcheck.prog != orig_frame->prog || fcheck.nslots < orig_frame->nslots) {
+      free_prog(&prog);
+      err = "frame is gone";
+      return nullptr;
+    }
   }
 
   if (cacheable) {
@@ -1933,6 +1998,21 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
 
   vm::Value ob_pin = vm::Value::addref(ob);
   program_t* const expected_prog = ob->prog;
+  program_t* ctx_pin = const_cast<program_t*>(ctx_prog);
+  if (ctx_pin) {
+    reference_prog(ctx_pin, "debugger eval ctx");
+    g_session.active_eval_progs.push_back(ctx_pin);
+  }
+  DEFER {
+    if (ctx_pin) {
+      auto it = std::find(g_session.active_eval_progs.rbegin(), g_session.active_eval_progs.rend(),
+                          ctx_pin);
+      if (it != g_session.active_eval_progs.rend()) {
+        g_session.active_eval_progs.erase(std::next(it).base());
+      }
+      free_prog(&ctx_pin);
+    }
+  };
 
   bool const prev_in_eval = g_session.in_eval;
   g_session.in_eval = true;
@@ -1940,6 +2020,14 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
 
   save_command_giver(command_giver);
   DEFER { restore_command_giver(); };
+
+  object_t* const saved_hb = g_current_heartbeat_obj;
+  vm::Value hb_pin = saved_hb ? vm::Value::addref(saved_hb) : vm::Value();
+  g_current_heartbeat_obj = nullptr;
+  DEFER {
+    g_current_heartbeat_obj =
+        (saved_hb && !(saved_hb->flags & O_DESTRUCTED)) ? saved_hb : nullptr;
+  };
 
   DebugEvalVmState vm_state{};
   debug_eval_save_vm_state(&vm_state);
@@ -1969,8 +2057,8 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
 
   int runtime_index = -1;
   bool cached = false;
-  program_t* prog =
-      compile_eval_program(ob, ctx_prog, ctx_idx, names, expr, &runtime_index, &cached, err);
+  program_t* prog = compile_eval_program(ob, expected_prog, ctx_prog, ctx_idx, names, frame_id,
+                                         orig_frame, expr, &runtime_index, &cached, err);
   if (!prog) {
     return false;
   }

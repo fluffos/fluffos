@@ -790,7 +790,7 @@ which file implements it.
 ### 18.4 Async visibility (new) -- DONE
 
 Each parked async function becomes a DAP thread (`threads` returns thread 1 "LPC" plus one per
-parked coroutine, named `async fn() @ /obj#N`, ids stable for the coroutine's lifetime). For those
+parked coroutine, named `async fn() (/obj#N)`, ids stable for the coroutine's lifetime). For those
 threads, `stackTrace` returns the single parked frame (file:line from the saved resume point),
 `scopes`/`variables` show its saved arguments/locals (real names via the same local-name table) and
 its owner's globals. `setVariable` on a parked frame writes the saved copy, which takes effect when

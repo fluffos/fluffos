@@ -507,81 +507,39 @@ void collect_changed_source_bp_events(const std::unordered_set<std::string>& can
   }
 }
 
-bool scan_brace_matches(const std::string& msg, size_t start, std::vector<size_t>& match_end,
-                        std::vector<bool>& dead, size_t& unclosed_dq, size_t& unclosed_sq) {
-  if (match_end[start] > start) {
-    return true;
-  }
-  if (dead[start]) {
-    return false;
-  }
-  size_t const n = msg.size();
-  std::vector<size_t> opens;
-  opens.push_back(start);
-  char quote = 0;
-  bool esc = false;
-  size_t quote_pos = n;
-  for (size_t j = start + 1; j < n && !opens.empty(); j++) {
-    char const ch = msg[j];
-    if (quote) {
-      if (esc) {
-        esc = false;
-      } else if (ch == '\\') {
-        esc = true;
-      } else if (ch == quote) {
-        quote = 0;
-      }
-      continue;
-    }
-    if (ch == '"' || ch == '\'') {
-      size_t const unclosed_bound = (ch == '"') ? unclosed_dq : unclosed_sq;
-      if (j >= unclosed_bound) {
-        for (size_t idx : opens) {
-          dead[idx] = true;
-        }
-        return false;
-      }
-      quote = ch;
-      quote_pos = j;
-    } else if (ch == '{') {
-      if (match_end[j] > j) {
-        j = match_end[j] - 1;
-      } else if (dead[j]) {
-        for (size_t idx : opens) {
-          dead[idx] = true;
-        }
-        return false;
-      } else {
-        opens.push_back(j);
-      }
-    } else if (ch == '}') {
-      size_t const open_idx = opens.back();
-      opens.pop_back();
-      match_end[open_idx] = j + 1;
-    }
-  }
-  if (!opens.empty()) {
-    for (size_t idx : opens) {
-      dead[idx] = true;
-    }
-    if (quote == '"' && quote_pos < unclosed_dq) {
-      unclosed_dq = quote_pos;
-    } else if (quote == '\'' && quote_pos < unclosed_sq) {
-      unclosed_sq = quote_pos;
-    }
-    return false;
-  }
-  return true;
-}
-
 // A logpoint message as an LPC template literal: `{expr}` interpolates,
 // `{{`/`}}` escape literal braces, and everything else is literal text.
 std::string logpoint_expression(const std::string& msg) {
   size_t const n = msg.size();
-  std::vector<size_t> match_end(n, 0);
-  std::vector<bool> dead(n, false);
-  size_t unclosed_dq = n;
-  size_t unclosed_sq = n;
+  std::vector<size_t> next_close;
+  if (msg.find('{') != std::string::npos) {
+    next_close.assign(n + 1, n);
+    size_t dq1 = n;
+    size_t dq2 = n;
+    size_t sq1 = n;
+    size_t sq2 = n;
+    for (size_t p = n; p-- > 0;) {
+      char const ch = msg[p];
+      if (ch == '}') {
+        next_close[p] = p;
+      } else if (ch == '"') {
+        next_close[p] = (dq1 < n) ? next_close[dq1 + 1] : n;
+      } else if (ch == '\'') {
+        next_close[p] = (sq1 < n) ? next_close[sq1 + 1] : n;
+      } else if (ch == '{') {
+        size_t const inner = next_close[p + 1];
+        next_close[p] = (inner < n) ? next_close[inner + 1] : n;
+      } else {
+        next_close[p] = next_close[p + 1];
+      }
+      size_t const dq0 = (ch == '"') ? p : (ch == '\\' ? dq2 : dq1);
+      dq2 = dq1;
+      dq1 = dq0;
+      size_t const sq0 = (ch == '\'') ? p : (ch == '\\' ? sq2 : sq1);
+      sq2 = sq1;
+      sq1 = sq0;
+    }
+  }
 
   std::string e = "`";
   for (size_t i = 0; i < n; i++) {
@@ -592,12 +550,12 @@ std::string logpoint_expression(const std::string& msg) {
         i++;
         continue;
       }
-      if (scan_brace_matches(msg, i, match_end, dead, unclosed_dq, unclosed_sq) &&
-          match_end[i] > i + 1) {
+      size_t const close_pos = next_close[i + 1];
+      if (close_pos < n) {
         e += "${";
-        e.append(msg, i + 1, match_end[i] - i - 2);
+        e.append(msg, i + 1, close_pos - i - 1);
         e += '}';
-        i = match_end[i] - 1;
+        i = close_pos;
         continue;
       }
     } else if (c == '}' && i + 1 < n && msg[i + 1] == '}') {
@@ -633,8 +591,23 @@ std::string canonical_lpc_path(const char* path) {
 
 // DAP setBreakpoints: replace the full breakpoint set for one source file and
 // answer with the per-breakpoint verification results, in request order.
-djson set_breakpoints_request(const djson& args) {
+djson set_breakpoints_request(const djson& args, std::string* err) {
   auto& s = g_session;
+
+  size_t raw_count = 0;
+  bool use_bp_array = false;
+  if (args.contains("breakpoints") && args["breakpoints"].is_array()) {
+    raw_count = args["breakpoints"].size();
+    use_bp_array = true;
+  } else if (args.contains("lines") && args["lines"].is_array()) {
+    raw_count = args["lines"].size();
+  }
+  if (raw_count > kMaxBreakpointsPerRequest) {
+    if (err) {
+      *err = "too many breakpoints in one request";
+    }
+    return djson();
+  }
 
   std::string client_path;
   int src_ref = 0;
@@ -659,12 +632,18 @@ djson set_breakpoints_request(const djson& args) {
     std::string log_message;
   };
   std::vector<ReqBp> reqs;
-  if (args.contains("breakpoints") && args["breakpoints"].is_array()) {
+  reqs.reserve(raw_count);
+  if (use_bp_array) {
+    size_t idx = 0;
     for (const auto& b : args["breakpoints"]) {
-      reqs.push_back({json_arg_int(b, "line", 0), json_str(b, "hitCondition"),
-                      json_str(b, "condition"), json_str(b, "logMessage")});
+      if (idx++ < kMaxBreakpointsPerFile) {
+        reqs.push_back({json_arg_int(b, "line", 0), json_str(b, "hitCondition"),
+                        json_str(b, "condition"), json_str(b, "logMessage")});
+      } else {
+        reqs.push_back({json_arg_int(b, "line", 0), "", "", ""});
+      }
     }
-  } else if (args.contains("lines") && args["lines"].is_array()) {
+  } else if (raw_count > 0) {
     for (const auto& l : args["lines"]) {
       reqs.push_back({json_to_int(l, 0), "", "", ""});
     }
@@ -769,8 +748,15 @@ djson set_breakpoints_request(const djson& args) {
 }
 
 // DAP setFunctionBreakpoints: replace the whole function-breakpoint set.
-djson set_function_breakpoints_request(const djson& args) {
+djson set_function_breakpoints_request(const djson& args, std::string* err) {
   auto& s = g_session;
+  if (args.contains("breakpoints") && args["breakpoints"].is_array() &&
+      args["breakpoints"].size() > kMaxBreakpointsPerRequest) {
+    if (err) {
+      *err = "too many breakpoints in one request";
+    }
+    return djson();
+  }
   std::unordered_set<int> old_ids;
   for (const auto& fb : s.fbps) {
     old_ids.insert(fb.bp.id);

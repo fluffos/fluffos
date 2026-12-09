@@ -2387,6 +2387,11 @@ void free_sentence(sentence_t* p) {
 static int num_error = 0;
 static int num_mudlib_error = 0;
 
+int hook_get_num_error() { return num_error; }
+void hook_set_num_error(int n) { num_error = n; }
+int hook_get_num_mudlib_error() { return num_mudlib_error; }
+void hook_set_num_mudlib_error(int n) { num_mudlib_error = n; }
+
 /*
  * Error() has been "fixed" so that users can catch and throw them.
  * To catch them nicely, we really have to provide decent error information.

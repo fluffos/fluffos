@@ -433,9 +433,21 @@ void handle_request(const djson& msg) try {
   if (cmd == "configurationDone") {
     send_response(msg, true, djson::object(), nullptr);
   } else if (cmd == "setBreakpoints") {
-    send_response(msg, true, set_breakpoints_request(args), nullptr);
+    std::string err;
+    djson body = set_breakpoints_request(args, &err);
+    if (body.is_null()) {
+      send_response(msg, false, nullptr, err.c_str());
+    } else {
+      send_response(msg, true, std::move(body), nullptr);
+    }
   } else if (cmd == "setFunctionBreakpoints") {
-    send_response(msg, true, set_function_breakpoints_request(args), nullptr);
+    std::string err;
+    djson body = set_function_breakpoints_request(args, &err);
+    if (body.is_null()) {
+      send_response(msg, false, nullptr, err.c_str());
+    } else {
+      send_response(msg, true, std::move(body), nullptr);
+    }
   } else if (cmd == "setExceptionBreakpoints") {
     s.break_uncaught = false;
     s.break_all = false;

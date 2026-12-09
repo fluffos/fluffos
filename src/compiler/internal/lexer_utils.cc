@@ -2203,9 +2203,9 @@ void set_inc_list(const char* list) {
 }
 
 void init_include_path() {
-  // No VM context: keep the config-file include path (inc_list) as-is --
-  // there is no master object to ask, and no eval stack to push onto.
-  if (!compiler_vm_context) {
+  // No VM context (or debugger eval expression compile): keep the config-file
+  // include path (inc_list) as-is without calling master::get_include_path().
+  if (!compiler_vm_context || g_compile.debugger_eval) {
     inc_path = inc_list;
     return;
   }
