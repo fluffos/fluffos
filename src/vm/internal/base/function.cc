@@ -411,9 +411,17 @@ funptr_t* make_lfun_funp(int index, svalue_t* args) {
   }
 
   int const ref_index = index + function_index_offset;
+  int const total_funcs =
+      current_object->prog->last_inherited + current_object->prog->num_functions_defined;
+  if (ref_index < 0 || ref_index >= total_funcs) {
+    error("Invalid Program: Illegal function index.\n");
+  }
   newindex = ref_index;
   if (current_object->prog->function_flags[newindex] & FUNC_ALIAS) {
     newindex = current_object->prog->function_flags[newindex] & ~FUNC_ALIAS;
+    if (newindex < 0 || newindex >= total_funcs) {
+      error("Invalid Program: Illegal function index.\n");
+    }
   }
 
   bool const named = args->type != T_ARRAY;

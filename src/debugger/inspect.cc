@@ -33,6 +33,7 @@
 #include "compiler/internal/disassembler.h"
 #include "compiler/internal/lexer.h"
 #include "packages/core/heartbeat.h"
+#include "applies_table.autogen.h"
 
 #include "debugger/debug_hook.h"
 #include "debugger/debugger.h"
@@ -1567,8 +1568,12 @@ bool run_caught(Fn&& fn, std::string& err) {
   };
   too_deep_error = 0;
   max_eval_error = 0;
-  svalue_t saved_catch = catch_value;
+  vm::Value saved_catch = vm::Value::take(&catch_value);
   catch_value = const1;
+  DEFER {
+    free_svalue(&catch_value, "debugger eval restore");
+    catch_value = saved_catch.release();
+  };
   // Isolate FRAME_CATCH behind a FRAME_FAKE barrier so restore_context()'s
   // `refp->csp >= econ.save_csp` sweep only kills refs created inside fn(),
   // keeping the paused frame's own live ref_t and MAP_LOCKED intact.
@@ -1612,8 +1617,6 @@ bool run_caught(Fn&& fn, std::string& err) {
   }
   pop_context(&econ);
   pop_control_stack();  // pops the FRAME_FAKE barrier
-  free_svalue(&catch_value, "debugger eval restore");
-  catch_value = saved_catch;
   eval_note_caught_error();
   eval_budget_reset();
   if (saved_too_deep) {
@@ -1700,6 +1703,12 @@ void frame_slots(const FrameRegs& f, std::vector<std::string>& names,
 
 bool resolve_hover_path(const FrameRegs& f, const std::string& raw_expr, const svalue_t*& out_sv,
                         svalue_t& temp_byte, std::string& err) {
+  constexpr size_t kMaxHoverExprBytes = 4096;
+  constexpr size_t kMaxHoverSteps = 64;
+  if (raw_expr.size() > kMaxHoverExprBytes) {
+    err = "hover expression too long";
+    return false;
+  }
   std::string const expr = trim_ascii(raw_expr);
   size_t pos = 0;
   std::string const base = parse_ident_at(expr, pos);
@@ -1730,7 +1739,12 @@ bool resolve_hover_path(const FrameRegs& f, const std::string& raw_expr, const s
       pos++;
     }
   };
+  size_t steps = 0;
   while (pos < expr.size()) {
+    if (++steps > kMaxHoverSteps) {
+      err = "hover path too deep";
+      return false;
+    }
     if (expr[pos] == '[') {
       pos++;
       skip_spaces();
@@ -1872,7 +1886,14 @@ program_t* compile_eval_program(object_t* ob, program_t* expected_prog, const pr
   }
   auto& s = g_session;
   std::string const base = object_key_for(expected_prog);
-  object_t* holder = base.empty() ? nullptr : ObjectTable::instance().find(base);
+  bool base_safe = !base.empty();
+  for (unsigned char ch : base) {
+    if (ch == '"' || ch == '\\' || ch == '\r' || ch == '\n' || ch == '\0') {
+      base_safe = false;
+      break;
+    }
+  }
+  object_t* holder = base_safe ? ObjectTable::instance().find(base) : nullptr;
   bool const inherit = holder && !(holder->flags & O_DESTRUCTED) && holder->prog == expected_prog;
 
   EvalCacheKey key{expected_prog, ctx_prog, ctx_idx, inherit, names, expr};
@@ -1946,9 +1967,14 @@ program_t* compile_eval_program(object_t* ob, program_t* expected_prog, const pr
       if (fname && strcmp(fname, "__dbg_eval") == 0) {
         found_idx = prog->last_inherited + i;
         dbg_eval_count++;
+      } else if (!fname || strcmp(fname, APPLY___INIT) != 0) {
+        valid_eval_prog = false;
+        break;
       }
     }
-    valid_eval_prog = (dbg_eval_count == 1 && found_idx >= 0);
+    if (valid_eval_prog) {
+      valid_eval_prog = (dbg_eval_count == 1 && found_idx >= 0);
+    }
   }
   if (!valid_eval_prog) {
     free_prog(&prog);
@@ -2041,19 +2067,9 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
     debug_eval_restore_vm_state(&vm_state);
   };
 
-  int64_t const outer_budget = get_eval();
+  EvalLimitSnapshot const saved_eval = eval_limit_save();
   set_eval(max_eval_cost > 0 ? max_eval_cost : 1000000);
-  DEFER {
-    uint64_t restore_budget = 0;
-    if (!g_session.stopped) {
-      if (g_session.in_hook) {
-        restore_budget = outer_budget > 0 ? static_cast<uint64_t>(outer_budget) : 1;
-      } else if (outer_budget > 0) {
-        restore_budget = static_cast<uint64_t>(outer_budget);
-      }
-    }
-    set_eval(restore_budget);
-  };
+  DEFER { eval_limit_restore(saved_eval); };
 
   int runtime_index = -1;
   bool cached = false;

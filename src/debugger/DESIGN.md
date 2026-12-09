@@ -33,7 +33,7 @@ Plain-TCP DAP listener (`Content-Length` framing over `libevent`), breakpoints (
   paused, the whole mud is paused (see §6.1). A read-only "observe" mode is sketched but optional.
 - **Time-travel / record-replay**, data watchpoints, multi-client sessions.
 - **WASM target support** in the first phases. The design keeps the transport modular so the
-  browser build can later reuse the session core over `jsbridge` (§13.6).
+  browser build can later reuse the session core over `jsbridge` (§13.11).
 
 ---
 
@@ -639,8 +639,8 @@ Rough shape: each phase is a reviewable PR series; phase 0+1 are the meaningful 
 
 **Header-file breakpoints, root-caused and fixed (was a compiler-side gap, not a debugger one):**
 investigated during phase 2 and found NOT to be missing debugger machinery -- `breakpoints.cc`'s
-`file_ids_for()`/`line_run_starts()` already walk every file referenced in a program's `file_info`
-table generically (not just `prog->filename`), and `canonical_lpc_path()`'s `strip_ext()` only
+`scan_program_runs()` already walks every file referenced in a program's `file_info`
+table generically (not just `prog->filename`), and `canonical_lpc_path()`'s `strip_ext_view()` only
 touches `.lpc`/`.c`, leaving a `.h` path's extension untouched symmetrically on both the
 client-request and compiled-program sides. The actual bug was in the compiler: a `return
 <constant>;`/`return;` statement can be built ENTIRELY from `new_node_no_line()` nodes --

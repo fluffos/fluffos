@@ -3047,3 +3047,19 @@ void hooks_on_set_eval() {
 }
 
 int64_t hooks_eval_credit() { return g_hook_eval_credit; }
+
+HookEvalState hooks_save_and_clear_eval_state() {
+  HookEvalState st{g_hook_eval_credit, g_hook_allow_used, g_hook_exempt};
+  g_hook_eval_credit = 0;
+  g_hook_allow_used = 0;
+  g_hook_exempt = 0;
+  refresh_eval_active();
+  return st;
+}
+
+void hooks_restore_eval_state(const HookEvalState& st) {
+  g_hook_eval_credit = st.credit;
+  g_hook_allow_used = st.allow_used;
+  g_hook_exempt = st.exempt;
+  refresh_eval_active();
+}

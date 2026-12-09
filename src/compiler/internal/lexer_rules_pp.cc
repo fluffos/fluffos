@@ -1398,7 +1398,7 @@ LpcDirectiveAction lpc_lex_on_directive(const char* text, int len, void* yyscann
     rest.remove_suffix(1);
   }
 
-  if (g_compile.debugger_eval && g_compile.debugger_eval_started) {
+  if (g_compile.debugger_eval) {
     compiler_directive_start_line = directive_line;
     if (dir == "include") {
       lexerror("#include is not allowed in debugger expressions");

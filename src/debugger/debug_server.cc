@@ -727,6 +727,7 @@ void on_client_established(struct bufferevent* bev, const std::string& peer_addr
   s.authed = false;
   s.connect_time_ms = monotonic_ms();
   s.inbuf.clear();
+  s.frame_state = {};
   s.outq.clear();
   s.pre_auth_msgs = 0;
   s.bad_msgs_logged = 0;
@@ -774,6 +775,7 @@ void detach_client(bool close_socket) {
   s.local_root.clear();
   s.inbuf.clear();
   s.inbuf.shrink_to_fit();
+  s.frame_state = {};
   if (s.enabled) {
     s.outq.clear();
   }

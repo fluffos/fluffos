@@ -191,7 +191,7 @@ void on_read(struct bufferevent* bev, void* /*ctx*/) {
           break;
         }
         bool const ok = raw_frame_feed(
-            s.inbuf, buf, n,
+            s.inbuf, s.frame_state, buf, n,
             [bev](std::string&& msg) {
               dispatch_message(msg);
               return g_session.client == bev && !g_session.pending_close;
@@ -201,6 +201,7 @@ void on_read(struct bufferevent* bev, void* /*ctx*/) {
           debug_message("Debugger: closing a TCP client that does not speak DAP framing.\n");
           s.inbuf.clear();
           s.inbuf.shrink_to_fit();
+          s.frame_state = {};
           framing_error = true;
           break;
         }
@@ -321,7 +322,7 @@ void record_bad_token_ip(const std::string& ip) {
 // Strict framing for plain-TCP DAP: accepts Content-Length and optional
 // Content-Type: application/vscode-jsonrpc..., rejecting HTTP requests or
 // arbitrary headers on the first mismatching byte.
-bool raw_frame_feed(std::string& buf, const char* data, size_t len,
+bool raw_frame_feed(std::string& buf, RawFrameState& state, const char* data, size_t len,
                     const std::function<bool(std::string&&)>& deliver,
                     const std::function<size_t()>& max_msg_bytes_fn) {
   constexpr size_t kMaxHeader = 1024;
@@ -329,8 +330,8 @@ bool raw_frame_feed(std::string& buf, const char* data, size_t len,
   size_t cursor = 0;
 
   auto compact = [&] {
-    if (cursor > 0) {
-      buf.erase(0, cursor);
+    if (cursor > 0 && !buf.empty()) {
+      buf.erase(0, std::min(cursor, buf.size()));
     }
     if (buf.empty() && buf.capacity() > 65536) {
       buf.shrink_to_fit();
@@ -339,11 +340,31 @@ bool raw_frame_feed(std::string& buf, const char* data, size_t len,
 
   for (;;) {
     std::string_view const rem(buf.data() + cursor, buf.size() - cursor);
-    size_t const hdr_end = rem.find("\r\n\r\n");
+    if (state.have_hdr) {
+      if (rem.size() < state.body_off + state.body_len) {
+        compact();
+        return true;
+      }
+      std::string msg(rem.substr(state.body_off, state.body_len));
+      cursor += state.body_off + state.body_len;
+      state = {};
+      if (!deliver(std::move(msg))) {
+        compact();
+        return true;
+      }
+      continue;
+    }
+
+    if (state.hdr_scan > rem.size() || state.hdr_line_pos > rem.size()) {
+      state = {};
+    }
+    size_t const scan_from = state.hdr_scan > 3 ? state.hdr_scan - 3 : 0;
+    size_t const hdr_end = rem.find("\r\n\r\n", scan_from);
     if (hdr_end == std::string_view::npos) {
-      size_t pos = 0;
+      size_t pos = state.hdr_line_pos;
+      size_t search_from = std::max(pos, state.hdr_scan > 0 ? state.hdr_scan - 1 : 0);
       while (true) {
-        size_t const eol = rem.find("\r\n", pos);
+        size_t const eol = rem.find("\r\n", search_from);
         if (eol == std::string_view::npos) {
           std::string_view const partial = rem.substr(pos);
           // When splitting "\r\n\r\n" right after the first "\r\n\r", allow the
@@ -352,6 +373,7 @@ bool raw_frame_feed(std::string& buf, const char* data, size_t len,
             break;
           }
           if (!is_allowed_header_prefix(partial)) {
+            state = {};
             compact();
             return false;
           }
@@ -359,20 +381,26 @@ bool raw_frame_feed(std::string& buf, const char* data, size_t len,
         }
         std::string_view const line = rem.substr(pos, eol - pos);
         if (line.empty() || !is_allowed_header_prefix(line)) {
+          state = {};
           compact();
           return false;
         }
         pos = eol + 2;
+        search_from = pos;
       }
       if (rem.size() > kMaxHeader) {
+        state = {};
         compact();
         return false;
       }
+      state.hdr_line_pos = pos;
+      state.hdr_scan = rem.size();
       compact();
       return true;
     }
 
     if (hdr_end > kMaxHeader) {
+      state = {};
       compact();
       return false;
     }
@@ -387,6 +415,7 @@ bool raw_frame_feed(std::string& buf, const char* data, size_t len,
       pos = eol + 2;
       size_t const colon = line.find(':');
       if (colon == std::string_view::npos) {
+        state = {};
         compact();
         return false;
       }
@@ -398,39 +427,59 @@ bool raw_frame_feed(std::string& buf, const char* data, size_t len,
       if (name == "content-length") {
         size_t const max_msg_bytes = max_msg_bytes_fn ? max_msg_bytes_fn() : kMaxInboundMsg;
         if (seen_cl || !parse_cl_value(val, max_msg_bytes, length)) {
+          state = {};
           compact();
           return false;
         }
         seen_cl = true;
       } else if (name == "content-type") {
         if (seen_ct || !parse_ct_value(val)) {
+          state = {};
           compact();
           return false;
         }
         seen_ct = true;
       } else {
+        state = {};
         compact();
         return false;
       }
     }
 
     if (!seen_cl) {
+      state = {};
       compact();
       return false;
     }
 
     size_t const body_off = hdr_end + 4;
     if (rem.size() - body_off < length) {
+      state.have_hdr = true;
+      state.body_off = body_off;
+      state.body_len = length;
+      state.hdr_scan = 0;
+      state.hdr_line_pos = 0;
       compact();
+      if (buf.capacity() < body_off + length) {
+        buf.reserve(body_off + length);
+      }
       return true;
     }
     std::string msg(rem.substr(body_off, length));
     cursor += body_off + length;
+    state = {};
     if (!deliver(std::move(msg))) {
       compact();
       return true;
     }
   }
+}
+
+bool raw_frame_feed(std::string& buf, const char* data, size_t len,
+                    const std::function<bool(std::string&&)>& deliver,
+                    const std::function<size_t()>& max_msg_bytes_fn) {
+  RawFrameState state{};
+  return raw_frame_feed(buf, state, data, len, deliver, max_msg_bytes_fn);
 }
 
 bool raw_frame_feed(std::string& buf, const char* data, size_t len,

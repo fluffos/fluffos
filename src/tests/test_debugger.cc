@@ -23,10 +23,12 @@
 #include "mainlib.h"
 #include "vm/vm.h"
 #include "vm/internal/apply.h"
+#include "vm/internal/base/array.h"
 #include "vm/internal/base/interpret.h"
 #include "vm/internal/base/mapping.h"
 #include "vm/internal/base/value.h"
 #include "vm/internal/base/vm_stack.h"
+#include "vm/internal/eval_limit.h"
 #include "vm/internal/simul_efun.h"
 #include "vm/internal/simulate.h"
 
@@ -333,10 +335,10 @@ TEST_F(DebuggerTest, ProgramFreeInvalidatesItsBreakpointAddresses) {
 
 // Regression test for a compiler line-attribution bug (now fixed) that
 // used to make a breakpoint set inside an #include'd HEADER file never
-// resolve. breakpoints.cc's file_ids_for()/line_run_starts() were always
+// resolve. breakpoints.cc's scan_program_runs() was always
 // written generically (they walk every file referenced in a program's
 // file_info table, not just prog->filename, and canonical_lpc_path()'s
-// strip_ext() only touches .lpc/.c, leaving a .h path equally untouched on
+// strip_ext_view() only touches .lpc/.c, leaving a .h path equally untouched on
 // both the request and compiled-program sides) -- the debugger-side
 // machinery was never the problem.
 //
@@ -3952,4 +3954,411 @@ TEST_F(DebuggerTest, SetBreakpointsRejectsOversizedRequestArraysBeforeUnbinding)
   s.attached = was_attached;
   s.authed = was_authed;
   dbg::update_flags();
+}
+
+TEST_F(DebuggerTest, DebuggerEvalBlocksLocalFunctionRefAndOobFunctionIndex) {
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  DEFER { CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval; };
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+
+  object_t* ob_noinit = LoadFixture("int helper() {\n  return 7;\n}\n", "dbgtest_fn_idx_noinit");
+  ASSERT_NE(ob_noinit, nullptr);
+  ASSERT_NE(ob_noinit->prog, nullptr);
+  int const oob_idx =
+      ob_noinit->prog->last_inherited + ob_noinit->prog->num_functions_defined;
+  EXPECT_EQ(get_function_at_index(ob_noinit->prog, oob_idx, nullptr, nullptr).first, nullptr);
+
+  object_t* ob = LoadFixture(
+      "int g = 42;\n"
+      "void set_g(int v) { g = v; }\n"
+      "int get_g() { return g; }\n",
+      "dbgtest_fn_idx_init", /*callcreate=*/true);
+  ASSERT_NE(ob, nullptr);
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      vm::Call(99).apply("set_g", ob, ORIGIN_DRIVER);
+    } catch (...) {
+      restore_context(&econ);
+      FAIL() << "set_g threw";
+    }
+    pop_context(&econ);
+  }
+
+  std::string err;
+  dbg::djson ok1 = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "get_g()"}}, err);
+  ASSERT_FALSE(ok1.is_null()) << err;
+  EXPECT_EQ(ok1["result"].get<std::string>(), "99");
+
+  dbg::djson ok2 = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "evaluate((: get_g :))"}}, err);
+  ASSERT_FALSE(ok2.is_null()) << err;
+  EXPECT_EQ(ok2["result"].get<std::string>(), "99");
+
+  const char* blocked[] = {
+      "(: __dbg_eval :)",
+      "evaluate((: __dbg_eval :))",
+      "__dbg_eval",
+      "__dbg_eval()",
+      "function() { bogus(); return (: bogus :); }",
+      "function() { int x = 1; x(); }",
+  };
+  for (const char* expr : blocked) {
+    err.clear();
+    dbg::djson bad =
+        dbg::evaluate_object_request({{"object", ob->obname}, {"expression", expr}}, err);
+    EXPECT_TRUE(bad.is_null()) << "expr unexpectedly succeeded: " << expr << " -> " << bad.dump();
+    EXPECT_FALSE(err.empty()) << "missing error for: " << expr;
+
+    err.clear();
+    dbg::djson bad_noinit = dbg::evaluate_object_request(
+        {{"object", ob_noinit->obname}, {"expression", expr}}, err);
+    EXPECT_TRUE(bad_noinit.is_null())
+        << "noinit expr unexpectedly succeeded: " << expr << " -> " << bad_noinit.dump();
+  }
+
+  // Re-check initialized global was never reset by re-running __INIT.
+  err.clear();
+  dbg::djson check_g = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "get_g()"}}, err);
+  ASSERT_FALSE(check_g.is_null()) << err;
+  EXPECT_EQ(check_g["result"].get<std::string>(), "99");
+}
+
+TEST_F(DebuggerTest, DebuggerEvalSkipsGlobalIncludeAndBlocksFilenameInjection) {
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  DEFER {
+    CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval;
+    free_svalue(&apply_ret_value, "DebuggerTest");
+    apply_ret_value = const0;
+  };
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+
+  object_t* ob = LoadFixture("int ok() { return 1; }\n", "dbgtest_no_glf");
+  ASSERT_NE(ob, nullptr);
+  ASSERT_NE(ob->prog, nullptr);
+
+  free_svalue(&apply_ret_value, "DebuggerTest");
+  apply_ret_value.type = T_NUMBER;
+  apply_ret_value.subtype = 0;
+  apply_ret_value.u.number = 987654;
+
+  dbg::eval_cache_clear();
+  std::string err;
+  dbg::djson res = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "1 + 1"}}, err);
+  ASSERT_FALSE(res.is_null()) << err;
+  EXPECT_EQ(res["result"].get<std::string>(), "2");
+  EXPECT_EQ(apply_ret_value.type, T_NUMBER);
+  EXPECT_EQ(apply_ret_value.u.number, 987654);
+
+  err.clear();
+  dbg::djson pp = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "#define DBG_X 1\nDBG_X"}}, err);
+  EXPECT_TRUE(pp.is_null());
+
+  const char* orig_filename = ob->prog->filename;
+  const char* evil_filename = make_shared_string("data/bad\"; #define DBG_INJ 123\n//.lpc");
+  DEFER {
+    dbg::eval_cache_clear();
+    ob->prog->filename = orig_filename;
+    free_string(evil_filename);
+  };
+  ob->prog->filename = evil_filename;
+  dbg::eval_cache_clear();
+
+  err.clear();
+  dbg::djson res_evil = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "1 + 1"}}, err);
+  ASSERT_FALSE(res_evil.is_null()) << err;
+  EXPECT_EQ(res_evil["result"].get<std::string>(), "2");
+
+  err.clear();
+  dbg::djson res_inj = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "DBG_INJ"}}, err);
+  EXPECT_TRUE(res_inj.is_null());
+}
+
+TEST_F(DebuggerTest, DebuggerEvalPreservesOutoftimeAndHookEvalState) {
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  DEFER {
+    CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval;
+    set_eval(0);
+    eval_budget_reset();
+    hooks_restore_eval_state(HookEvalState{});
+  };
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+
+  object_t* ob = LoadFixture(
+      "int hits = 0;\n"
+      "int spin() {\n"
+      "  int i = 0;\n"
+      "  while (1) {\n"
+      "    i++;\n"
+      "  }\n"
+      "  return i;\n"
+      "}\n",
+      "dbgtest_eval_timer");
+  ASSERT_NE(ob, nullptr);
+
+  outoftime = 1;
+  std::string err;
+  dbg::djson ok = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "1 + 1"}}, err);
+  ASSERT_FALSE(ok.is_null()) << err;
+  EXPECT_EQ(ok["result"].get<std::string>(), "2");
+  EXPECT_EQ(outoftime, 1);
+  eval_budget_reset();
+
+  hooks_restore_eval_state(HookEvalState{123, 456, 1});
+  EvalLimitSnapshot const snap = eval_limit_save();
+  EXPECT_EQ(hooks_eval_credit(), 0);
+  EXPECT_EQ(g_hook_eval_active, 0);
+  set_eval(10000);
+  eval_limit_restore(snap);
+  EXPECT_EQ(hooks_eval_credit(), 123);
+  EXPECT_EQ(g_hook_eval_active, 1);
+  HookEvalState const restored = hooks_save_and_clear_eval_state();
+  EXPECT_EQ(restored.credit, 123);
+  EXPECT_EQ(restored.allow_used, 456);
+  EXPECT_EQ(restored.exempt, 1);
+
+  auto& s = dbg::g_session;
+  s.attached = true;
+  s.authed = true;
+  DEFER { dbg::detach_client(false); };
+
+  dbg::djson bp_res = dbg::set_breakpoints_request(
+      {{"source", {{"path", "/dbgtest_eval_timer"}}},
+       {"breakpoints", dbg::djson::array({{{"line", 5}, {"condition", "++hits < 0"}}})}});
+  ASSERT_EQ(bp_res["breakpoints"].size(), 1u);
+  ASSERT_TRUE(bp_res["breakpoints"][0]["verified"].get<bool>());
+  s.break_uncaught = true;
+  dbg::update_flags();
+
+  bool threw = false;
+  error_context_t econ{};
+  save_context(&econ);
+  try {
+    set_eval(15000);
+    vm::Call().apply("spin", ob, ORIGIN_DRIVER);
+  } catch (...) {
+    restore_context(&econ);
+    threw = true;
+  }
+  pop_context(&econ);
+  int const expired = outoftime;
+  std::string const err_text = s.last_error;
+  set_eval(0);
+  eval_budget_reset();
+  EXPECT_TRUE(threw);
+  EXPECT_EQ(expired, 1);
+  EXPECT_NE(err_text.find("Too long evaluation"), std::string::npos) << err_text;
+  err.clear();
+  dbg::djson hits_res = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "hits"}}, err);
+  ASSERT_FALSE(hits_res.is_null()) << err;
+  EXPECT_GT(std::stoll(hits_res["result"].get<std::string>()), 0);
+}
+
+TEST_F(DebuggerTest, RunCaughtTracksSavedCatchValueInCheckMemory) {
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  DEFER {
+    CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval;
+    free_svalue(&catch_value, "DebuggerTest catch_value");
+    catch_value = const1;
+  };
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+
+  object_t* ob = LoadFixture("int ping() { return 1; }\n", "dbgtest_catch_val");
+  ASSERT_NE(ob, nullptr);
+
+  array_t* arr = allocate_empty_array(2);
+  arr->item[0].type = T_NUMBER;
+  arr->item[0].subtype = 0;
+  arr->item[0].u.number = 111;
+  arr->item[1].type = T_NUMBER;
+  arr->item[1].subtype = 0;
+  arr->item[1].u.number = 222;
+  free_svalue(&catch_value, "DebuggerTest catch_value");
+  catch_value.type = T_ARRAY;
+  catch_value.subtype = 0;
+  catch_value.u.arr = arr;
+
+  std::string err;
+#if defined(DEBUGMALLOC) && defined(DEBUGMALLOC_EXTENSIONS)
+  dbg::djson mem_res = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "check_memory(4)"}}, err);
+  ASSERT_FALSE(mem_res.is_null()) << err;
+  EXPECT_EQ(mem_res["result"].get<std::string>().find("Bad ref count"), std::string::npos)
+      << mem_res.dump();
+#else
+  dbg::djson res = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "({ 1, 2 })"}}, err);
+  ASSERT_FALSE(res.is_null()) << err;
+#endif
+  EXPECT_EQ(catch_value.type, T_ARRAY);
+  EXPECT_EQ(catch_value.u.arr, arr);
+  EXPECT_EQ(arr->ref, 1);
+  EXPECT_EQ(arr->item[0].u.number, 111);
+  EXPECT_EQ(arr->item[1].u.number, 222);
+}
+
+TEST_F(DebuggerTest, RawFrameFeedStatefulChunkedAndLinear) {
+  std::string body(65536, 'x');
+  std::string const hdr =
+      "Content-Type: application/vscode-jsonrpc;" + std::string(900, ' ') +
+      "charset=utf-8\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+  std::string const wire = hdr + body;
+
+  dbg::RawFrameState state{};
+  std::string buf;
+  std::vector<std::string> delivered;
+  auto deliver = [&](std::string&& msg) {
+    delivered.push_back(std::move(msg));
+    return true;
+  };
+  auto cap = []() { return dbg::kMaxInboundMsg; };
+
+  bool checked_mid_body = false;
+  for (size_t i = 0; i < wire.size(); i++) {
+    ASSERT_TRUE(dbg::raw_frame_feed(buf, state, &wire[i], 1, deliver, cap)) << "failed at " << i;
+    if (i == hdr.size() + 10) {
+      EXPECT_TRUE(state.have_hdr);
+      EXPECT_EQ(state.body_len, body.size());
+      EXPECT_GE(buf.capacity(), state.body_off + state.body_len);
+      checked_mid_body = true;
+    }
+  }
+  EXPECT_TRUE(checked_mid_body);
+  ASSERT_EQ(delivered.size(), 1u);
+  EXPECT_EQ(delivered[0], body);
+  EXPECT_FALSE(state.have_hdr);
+  EXPECT_TRUE(buf.empty());
+
+  // Split "\r\n\r\n" right after "\r" and two pipelined frames in one pass.
+  std::string const f1 = "Content-Length: 2\r\n\r\n{}";
+  std::string const f2 = "Content-Length: 2\r\n\r\n[]";
+  delivered.clear();
+  size_t const split = std::string("Content-Length: 2\r\n\r").size();
+  ASSERT_TRUE(dbg::raw_frame_feed(buf, state, f1.data(), split, deliver, cap));
+  EXPECT_FALSE(state.have_hdr);
+  ASSERT_TRUE(
+      dbg::raw_frame_feed(buf, state, (f1.substr(split) + f2).data(), f1.size() - split + f2.size(),
+                          deliver, cap));
+  ASSERT_EQ(delivered.size(), 2u);
+  EXPECT_EQ(delivered[0], "{}");
+  EXPECT_EQ(delivered[1], "[]");
+
+  // Reject malformed "\rX" after header line and reset parser state.
+  std::string const bad = "Content-Length: 2\r\n\rX";
+  EXPECT_FALSE(dbg::raw_frame_feed(buf, state, bad.data(), bad.size(), deliver, cap));
+  EXPECT_FALSE(state.have_hdr);
+}
+
+TEST_F(DebuggerTest, RegisterAddrHighFanoutDeduplicatesAndCleansUp) {
+  object_t* ob = LoadFixture("void create() {}\n", "dbgtest_fbp_fanout");
+  ASSERT_NE(ob, nullptr);
+  ASSERT_NE(ob->prog, nullptr);
+
+  auto& s = dbg::g_session;
+  bool const was_attached = s.attached;
+  s.attached = true;
+  DEFER {
+    dbg::breakpoints_clear_all();
+    s.attached = was_attached;
+  };
+
+  dbg::djson bps = dbg::djson::array();
+  for (int i = 0; i < 100; i++) {
+    bps.push_back({{"name", "create"}});
+  }
+  dbg::djson res = dbg::set_function_breakpoints_request({{"breakpoints", std::move(bps)}});
+  ASSERT_EQ(res["breakpoints"].size(), 100u);
+  for (const auto& b : res["breakpoints"]) {
+    EXPECT_TRUE(b["verified"].get<bool>());
+  }
+  EXPECT_FALSE(s.bp_addr_sets.empty());
+
+  const function_t* fcreate = nullptr;
+  for (int i = 0; i < ob->prog->num_functions_defined; i++) {
+    if (ob->prog->function_table[i].funcname &&
+        strcmp(ob->prog->function_table[i].funcname, "create") == 0) {
+      fcreate = &ob->prog->function_table[i];
+      break;
+    }
+  }
+  ASSERT_NE(fcreate, nullptr);
+  auto ait = s.bp_addrs.find(ob->prog->program + fcreate->address);
+  ASSERT_NE(ait, s.bp_addrs.end());
+  EXPECT_EQ(ait->second.size(), 100u);
+
+  dbg::djson cleared = dbg::set_function_breakpoints_request({{"breakpoints", dbg::djson::array()}});
+  EXPECT_TRUE(cleared["breakpoints"].empty());
+  EXPECT_TRUE(s.bp_addr_sets.empty());
+}
+
+TEST_F(DebuggerTest, HoverPathCapsLengthAndDepth) {
+  auto saved_port = CONFIG_INT(__RC_DEBUGGER_PORT__);
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  DEFER {
+    CONFIG_INT(__RC_DEBUGGER_PORT__) = saved_port;
+    CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval;
+  };
+  CONFIG_INT(__RC_DEBUGGER_PORT__) = 4711;
+
+  object_t* ob = LoadFixture(
+      "promise g_gate;\n"
+      "object a;\n"
+      "void create() { g_gate = promise_create(); a = this_object(); }\n"
+      "async void parked_chain() {\n"
+      "  await g_gate;\n"
+      "}\n",
+      "dbgtest_hover_cap", /*callcreate=*/true);
+  ASSERT_NE(ob, nullptr);
+
+  error_context_t econ{};
+  save_context(&econ);
+  try {
+    vm::Call().apply("parked_chain", ob, ORIGIN_DRIVER);
+  } catch (...) {
+    restore_context(&econ);
+    FAIL() << "parked_chain threw";
+  }
+  pop_context(&econ);
+
+  dbg::djson threads = dbg::build_threads();
+  int coro_tid = -1;
+  for (const auto& t : threads["threads"]) {
+    if (t["name"].get<std::string>().find("parked_chain") != std::string::npos) {
+      coro_tid = t["id"].get<int>();
+      break;
+    }
+  }
+  ASSERT_GT(coro_tid, 1) << threads.dump();
+  int const frame_id = dbg::kCoroFrameBase + coro_tid;
+
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 0;
+  std::string err;
+  dbg::djson ok = dbg::evaluate_request(
+      {{"frameId", frame_id}, {"context", "hover"}, {"expression", "a->a"}}, err);
+  ASSERT_FALSE(ok.is_null()) << err;
+
+  std::string deep = "a";
+  for (int i = 0; i < 70; i++) {
+    deep += "->a";
+  }
+  err.clear();
+  dbg::djson bad_deep = dbg::evaluate_request(
+      {{"frameId", frame_id}, {"context", "hover"}, {"expression", deep}}, err);
+  EXPECT_TRUE(bad_deep.is_null());
+  EXPECT_EQ(err, "hover path too deep");
+
+  err.clear();
+  dbg::djson bad_len = dbg::evaluate_request(
+      {{"frameId", frame_id}, {"context", "hover"}, {"expression", std::string(5000, 'a')}}, err);
+  EXPECT_TRUE(bad_len.is_null());
+  EXPECT_EQ(err, "hover expression too long");
 }

@@ -1872,12 +1872,16 @@ void setup_varargs_variables(int actual, int local, int num_arg) {
 // TODO: return nullptr if not found
 std::pair<program_t*, int> get_function_at_index(program_t* prog, int findex, int* fio,
                                                  int* vio) {
-  if (findex < 0 || findex > prog->last_inherited + prog->num_functions_defined) {
+  int const total_funcs = prog->last_inherited + prog->num_functions_defined;
+  if (findex < 0 || findex >= total_funcs) {
     return std::make_pair(nullptr, 0);
   }
   /* Walk up the inheritance tree to the real definition */
   if (prog->function_flags[findex] & FUNC_ALIAS) {
     findex = prog->function_flags[findex] & ~FUNC_ALIAS;
+    if (findex < 0 || findex >= total_funcs) {
+      return std::make_pair(nullptr, 0);
+    }
   }
 
   while (prog->function_flags[findex] & FUNC_INHERITED) {

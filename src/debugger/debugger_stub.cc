@@ -1,6 +1,6 @@
 // WASM / no-debugger stub: satisfies the hook API (debug_hook.h) for targets
 // that don't link the real debugger (the browser build has no listening
-// sockets; a jsbridge-based transport is future work -- see DESIGN.md §13.6).
+// sockets; a jsbridge-based transport is future work -- see DESIGN.md §13.11).
 // g_lpc_debug_flags stays 0 forever, so the eval-loop hook never fires.
 
 #include "base/std.h"

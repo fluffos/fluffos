@@ -128,6 +128,8 @@ bool parse_hit_condition(const std::string& cond, HitOp& op, int64_t& n, std::st
   return true;
 }
 
+constexpr size_t kBpAddrSetThreshold = 16;
+
 void register_addr(program_t* p, int offset, int bp_id) {
   auto& s = g_session;
   char* addr = p->program + offset;
@@ -144,8 +146,22 @@ void register_addr(program_t* p, int offset, int bp_id) {
     entry.pc_mask |= (1ull << (reinterpret_cast<uintptr_t>(addr) & 63));
     entry.addrs.push_back(addr);
   }
-  if (std::find(it->second.begin(), it->second.end(), bp_id) == it->second.end()) {
-    it->second.push_back(bp_id);
+  auto& ids = it->second;
+  auto sit = s.bp_addr_sets.find(addr);
+  bool added = false;
+  if (sit != s.bp_addr_sets.end()) {
+    added = sit->second.insert(bp_id).second;
+  } else if (std::find(ids.begin(), ids.end(), bp_id) == ids.end()) {
+    added = true;
+    if (ids.size() + 1 >= kBpAddrSetThreshold) {
+      auto& id_set = s.bp_addr_sets[addr];
+      id_set.reserve(ids.size() + 1);
+      id_set.insert(ids.begin(), ids.end());
+      id_set.insert(bp_id);
+    }
+  }
+  if (added) {
+    ids.push_back(bp_id);
     auto bpit = s.bp_by_id.find(bp_id);
     if (bpit != s.bp_by_id.end() && bpit->second) {
       bpit->second->bound_count++;
@@ -165,9 +181,14 @@ void unbind_ids(const std::unordered_set<int>& remove_ids) {
       auto ait = s.bp_addrs.find(addr);
       if (ait != s.bp_addrs.end()) {
         auto& ids = ait->second;
+        auto sit = s.bp_addr_sets.find(addr);
         for (size_t k = 0; k < ids.size();) {
           if (remove_ids.count(ids[k])) {
-            auto bpit = s.bp_by_id.find(ids[k]);
+            int const rid = ids[k];
+            if (sit != s.bp_addr_sets.end()) {
+              sit->second.erase(rid);
+            }
+            auto bpit = s.bp_by_id.find(rid);
             if (bpit != s.bp_by_id.end() && bpit->second && bpit->second->bound_count > 0) {
               bpit->second->bound_count--;
             }
@@ -176,6 +197,9 @@ void unbind_ids(const std::unordered_set<int>& remove_ids) {
           } else {
             k++;
           }
+        }
+        if (sit != s.bp_addr_sets.end() && (ids.empty() || ids.size() < kBpAddrSetThreshold)) {
+          s.bp_addr_sets.erase(sit);
         }
         if (ids.empty()) {
           s.bp_addrs.erase(ait);
@@ -1084,6 +1108,7 @@ void breakpoints_on_program_freed(program_t* prog) {
       }
     }
     s.bp_addrs.erase(ait);
+    s.bp_addr_sets.erase(addr);
   }
 
   std::unordered_set<std::string> affected_canons;
@@ -1144,6 +1169,7 @@ void breakpoints_clear_all() {
   s.fbps.clear();
   s.fbps_by_fn.clear();
   s.bp_addrs.clear();
+  s.bp_addr_sets.clear();
   s.bp_by_prog.clear();
   s.bp_by_id.clear();
   invalidate_bp_cache();

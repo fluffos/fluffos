@@ -3,6 +3,8 @@
 
 #include <cstdint>
 
+#include "vm/internal/hooks.h"
+
 // Use to indicate VM execution limits are met. this variable is accessed through signal handler, so
 // it must be volatile.
 extern volatile int outoftime;
@@ -20,5 +22,16 @@ void set_eval(uint64_t time);
 
 // Get remaining microseconds, if no, 0.
 int64_t get_eval();
+
+struct EvalLimitSnapshot {
+  uint64_t timer_ns = 0;
+  int outoftime = 0;
+  HookEvalState hook_state{};
+};
+
+// Atomically pause and snapshot eval timer, outoftime, and hook eval state
+// for a nested isolated evaluation (e.g., debugger eval / logpoint / condition).
+EvalLimitSnapshot eval_limit_save();
+void eval_limit_restore(const EvalLimitSnapshot& snap);
 
 #endif

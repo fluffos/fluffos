@@ -33,3 +33,32 @@ int64_t get_eval() {
   return max_eval_cost;
 #endif
 }
+
+EvalLimitSnapshot eval_limit_save() {
+  EvalLimitSnapshot snap{};
+#ifdef __linux__
+  snap.timer_ns = posix_eval_timer_disarm_ns();
+#endif
+  snap.outoftime = outoftime;
+  snap.hook_state = hooks_save_and_clear_eval_state();
+  return snap;
+}
+
+void eval_limit_restore(const EvalLimitSnapshot& snap) {
+#ifdef __linux__
+  // Disarm any timer from the nested eval before restoring outoftime or
+  // hook state so a late SIGVTALRM cannot clobber the outer state.
+  posix_eval_timer_disarm_ns();
+#endif
+  hooks_restore_eval_state(snap.hook_state);
+  if (snap.outoftime) {
+    outoftime = snap.outoftime;
+  } else if (snap.timer_ns > 0) {
+    outoftime = 0;
+#ifdef __linux__
+    posix_eval_timer_set_ns(snap.timer_ns);
+#endif
+  } else {
+    outoftime = 0;
+  }
+}

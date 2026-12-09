@@ -236,6 +236,14 @@ constexpr int kMaxBadMsgLogs = 3;  // per connection
 constexpr int kMaxPage = 5000;
 constexpr uint64_t kDisasmOffsetBias = 0x40000000ull;
 
+struct RawFrameState {
+  bool have_hdr = false;
+  size_t body_off = 0;
+  size_t body_len = 0;
+  size_t hdr_scan = 0;
+  size_t hdr_line_pos = 0;
+};
+
 struct Session {
   // ---- transport ----
   struct event_base* base = nullptr;  // private event base (never the main one)
@@ -247,6 +255,7 @@ struct Session {
   bool authed = false;
   int64_t connect_time_ms = 0;
   std::string inbuf;                      // TCP Content-Length framing buffer
+  RawFrameState frame_state;              // cached header scan state for inbuf
   std::deque<std::string> outq;           // unit-test capture when client == nullptr
   int pre_auth_msgs = 0;                  // messages received before a successful attach
   int bad_msgs_logged = 0;                // unparseable-message log lines this connection
@@ -321,6 +330,7 @@ struct Session {
   std::unordered_map<const program_t*, std::vector<DisasmRow>> disasm_cache;
   uint32_t next_prog_id = 1;
   std::unordered_map<char*, std::vector<int>> bp_addrs;  // live code address -> bp ids
+  std::unordered_map<char*, std::unordered_set<int>> bp_addr_sets;
   std::unordered_map<program_t*, ProgBpEntry> bp_by_prog;
   std::unordered_map<int, SrcBp*> bp_by_id;
 
@@ -371,6 +381,9 @@ struct TransportConfig {
 int64_t monotonic_ms();
 void record_bad_token_ip(const std::string& ip);
 bool transport_init(const TransportConfig& cfg);
+bool raw_frame_feed(std::string& buf, RawFrameState& state, const char* data, size_t len,
+                    const std::function<bool(std::string&&)>& deliver,
+                    const std::function<size_t()>& max_msg_bytes_fn);
 bool raw_frame_feed(std::string& buf, const char* data, size_t len,
                     const std::function<bool(std::string&&)>& deliver,
                     const std::function<size_t()>& max_msg_bytes_fn);

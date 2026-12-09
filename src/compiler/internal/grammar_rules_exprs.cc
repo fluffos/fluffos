@@ -613,6 +613,12 @@ void rule_primary_expr_defined_name(parse_node_t** result, ident_hash_elem_t* ih
       yyerror("%s", buf);
     }
   } else if (ihe->dn.function_num != -1) {
+    if (g_compile.debugger_eval && g_compile.debugger_eval_started &&
+        !(FUNCTION_FLAGS(ihe->dn.function_num) & FUNC_INHERITED)) {
+      yyerror("Cannot reference '%s' in debugger expression", ihe->name);
+      CREATE_ERROR(*result);
+      return;
+    }
     *result = new_node();
     (*result)->kind = NODE_FUNCTION_CONSTRUCTOR;
     (*result)->type = TYPE_FUNCTION;
@@ -999,7 +1005,15 @@ LPC_INT rule_functional_ref(struct ident_hash_elem_t* ihe) {
   int idx;
   if ((idx = ihe->dn.local_num) >= 0) return ((LPC_INT)idx << 8) | FP_L_VAR;
   if ((idx = ihe->dn.global_num) >= 0) return ((LPC_INT)idx << 8) | FP_G_VAR;
-  if ((idx = ihe->dn.function_num) >= 0) return ((LPC_INT)idx << 8) | FP_LOCAL;
+  if ((idx = ihe->dn.function_num) >= 0) {
+    if (g_compile.debugger_eval && g_compile.debugger_eval_started &&
+        !(FUNCTION_FLAGS(idx) & FUNC_INHERITED)) {
+      yyerror("Cannot reference '%s' in debugger expression",
+              ihe->name != nullptr ? ihe->name : "?");
+      return FP_FUNCTIONAL;
+    }
+    return ((LPC_INT)idx << 8) | FP_LOCAL;
+  }
   if ((idx = ihe->dn.simul_num) >= 0) return ((LPC_INT)idx << 8) | FP_SIMUL;
   if ((idx = ihe->dn.efun_num) >= 0) return ((LPC_INT)idx << 8) | FP_EFUN;
   yyerror("Unknown function '%s' in functional", ihe->name != nullptr ? ihe->name : "?");
@@ -1228,16 +1242,22 @@ void rule_function_call_defined_name(parse_node_t** result, ident_hash_elem_t* i
   context = saved_context;
   *result = opt_arg_list;
   if ((f = ihe->dn.function_num) != -1) {
-    if (current_function_context) current_function_context->bindable = FP_NOT_BINDABLE;
+    if (g_compile.debugger_eval && g_compile.debugger_eval_started &&
+        !(FUNCTION_FLAGS(f) & FUNC_INHERITED)) {
+      yyerror("Cannot call '%s' in debugger expression", ihe->name);
+      CREATE_ERROR(*result);
+    } else {
+      if (current_function_context) current_function_context->bindable = FP_NOT_BINDABLE;
 
-    (*result)->kind = NODE_CALL_1;
-    (*result)->v.number = F_CALL_FUNCTION_BY_ADDRESS;
-    (*result)->l.number = f;
-    (*result)->type = validate_function_call(f, opt_arg_list->r.expr);
-    if (FUNCTION_FLAGS(f) & FUNC_ASYNC) {
-      /* an async call yields a promise OF the declared return type (which
-       * is what `return` inside the body checks against) */
-      (*result)->type = promise_of_type((*result)->type);
+      (*result)->kind = NODE_CALL_1;
+      (*result)->v.number = F_CALL_FUNCTION_BY_ADDRESS;
+      (*result)->l.number = f;
+      (*result)->type = validate_function_call(f, opt_arg_list->r.expr);
+      if (FUNCTION_FLAGS(f) & FUNC_ASYNC) {
+        /* an async call yields a promise OF the declared return type (which
+         * is what `return` inside the body checks against) */
+        (*result)->type = promise_of_type((*result)->type);
+      }
     }
   } else if ((f = ihe->dn.simul_num) != -1) {
     (*result)->kind = NODE_CALL_1;
@@ -1307,7 +1327,7 @@ void rule_function_call_defined_name(parse_node_t** result, ident_hash_elem_t* i
     expr->r.expr = (*result)->r.expr;
     (*result)->r.expr = expr;
   } else {
-    if (exact_types) {
+    if (exact_types || g_compile.debugger_eval) {
       char buf[256];
       char* end = EndOf(buf);
       char* p;
@@ -1356,7 +1376,7 @@ void rule_function_call_name(parse_node_t** result, const ScratchString* name,
     f = (ihe = lookup_ident(name->c_str())) ? ihe->dn.function_num : -1;
 
     if (f == -1) {
-      if (exact_types) {
+      if (exact_types || g_compile.debugger_eval) {
         const char* n = name->c_str();
         if (*n == ':') n++;
         if (const char* pkg = missing_efun_package(n)) {
@@ -1371,17 +1391,23 @@ void rule_function_call_name(parse_node_t** result, const ScratchString* name,
     }
 
     if (f != -1) {
-      (*result)->kind = NODE_CALL_1;
-      (*result)->v.number = F_CALL_FUNCTION_BY_ADDRESS;
-      (*result)->l.number = f;
-      if (FUNCTION_FLAGS(f) & FUNC_UNDEFINED) {
-        (*result)->type = TYPE_ANY;
+      if (g_compile.debugger_eval && g_compile.debugger_eval_started &&
+          !(FUNCTION_FLAGS(f) & FUNC_INHERITED)) {
+        yyerror("Cannot call '%s' in debugger expression", name->c_str());
+        CREATE_ERROR(*result);
       } else {
-        (*result)->type = validate_function_call(f, opt_arg_list->r.expr);
-        if (FUNCTION_FLAGS(f) & FUNC_ASYNC) {
-          /* an async call yields a promise OF the declared return type
-           * (which is what `return` inside the body checks against) */
-          (*result)->type = promise_of_type((*result)->type);
+        (*result)->kind = NODE_CALL_1;
+        (*result)->v.number = F_CALL_FUNCTION_BY_ADDRESS;
+        (*result)->l.number = f;
+        if (FUNCTION_FLAGS(f) & FUNC_UNDEFINED) {
+          (*result)->type = TYPE_ANY;
+        } else {
+          (*result)->type = validate_function_call(f, opt_arg_list->r.expr);
+          if (FUNCTION_FLAGS(f) & FUNC_ASYNC) {
+            /* an async call yields a promise OF the declared return type
+             * (which is what `return` inside the body checks against) */
+            (*result)->type = promise_of_type((*result)->type);
+          }
         }
       }
     }

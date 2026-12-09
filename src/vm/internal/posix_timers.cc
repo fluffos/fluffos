@@ -86,4 +86,21 @@ uint64_t posix_eval_timer_get(void) {
   return it.it_value.tv_sec * static_cast<uint64_t>(1000000) + it.it_value.tv_nsec / 1000;
 }
 
+uint64_t posix_eval_timer_disarm_ns(void) {
+  struct itimerspec zero{};
+  struct itimerspec old_it{};
+  if (timer_settime(eval_timer_id, 0, &zero, &old_it) < 0) {
+    return 0;
+  }
+  return static_cast<uint64_t>(old_it.it_value.tv_sec) * 1000000000ull +
+         static_cast<uint64_t>(old_it.it_value.tv_nsec);
+}
+
+void posix_eval_timer_set_ns(uint64_t nanos) {
+  struct itimerspec it{};
+  it.it_value.tv_sec = static_cast<time_t>(nanos / 1000000000ull);
+  it.it_value.tv_nsec = static_cast<long>(nanos % 1000000000ull);
+  timer_settime(eval_timer_id, 0, &it, NULL);
+}
+
 #endif  // __linux__
