@@ -3575,6 +3575,31 @@ TEST_F(DebuggerTest, BreakpointExpressionCapsAndLinearLogpoint) {
         dbg::evaluate_object_request({{"expression", too_long_eval}}, eval_err);
     EXPECT_TRUE(eval_res.is_null());
     EXPECT_NE(eval_err.find("expression exceeds maximum length"), std::string::npos);
+
+    // Constant folding ("a" + ({ "b", "c" })[0]) leaves a nullptr hole in
+    // A_STRINGS; both failed-compile clean_parser() and epilog()->free_prog()
+    // must handle holes without dereferencing null in free_string().
+    eval_err.clear();
+    eval_res = dbg::evaluate_object_request({{"expression", "\"a\" + ({ \"b\", \"c\" })[0] )"}},
+                                            eval_err);
+    EXPECT_TRUE(eval_res.is_null());
+    EXPECT_FALSE(eval_err.empty());
+
+    eval_err.clear();
+    eval_res = dbg::evaluate_object_request({{"expression", "\"a\" + ({ \"b\", \"c\" })[0]"}},
+                                            eval_err);
+    EXPECT_FALSE(eval_res.is_null()) << eval_err;
+    EXPECT_EQ(eval_res["result"].get<std::string>(), "\"ab\"");
+    dbg::eval_cache_clear();
+
+    program_t* hole_prog =
+        compile_file("string f() { return \"a\" + ({ \"b\", \"c\" })[0]; }\n",
+                     "__dbgtest_string_hole");
+    ASSERT_NE(hole_prog, nullptr);
+    for (unsigned short i = 0; i < hole_prog->num_strings; ++i) {
+      EXPECT_NE(hole_prog->strings[i], nullptr) << "slot " << i;
+    }
+    free_prog(&hole_prog);
   }
 
   for (const std::string& bad_filter :
@@ -3583,6 +3608,9 @@ TEST_F(DebuggerTest, BreakpointExpressionCapsAndLinearLogpoint) {
     EXPECT_EQ(obj_res["total"].get<int>(), 0);
     EXPECT_TRUE(obj_res["objects"].empty());
   }
+
+  ASSERT_NE(LoadFixture("void dbg_ovl_f() {}\n", "dbgtest_ovl_b1"), nullptr);
+  ASSERT_NE(LoadFixture("void dbg_ovl_f() {}\n", "dbgtest_ovl_b2"), nullptr);
 
   {
     auto saved_meh = CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__);
@@ -3599,7 +3627,14 @@ TEST_F(DebuggerTest, BreakpointExpressionCapsAndLinearLogpoint) {
     error_context_t econ{};
     save_context(&econ);
     try {
-      (void)compile_file(std::string(65536, 'a'), "__dbgtest_yylmax_unwind");
+      std::string const ovl_unwind_src =
+          "#pragma warnings\n"
+          "inherit \"/dbgtest_ovl_b1\";\n"
+          "inherit \"/dbgtest_ovl_b2\";\n"
+          "#pragma no_warnings\n"
+          "int " +
+          std::string(65536, 'a') + ";\n";
+      (void)compile_file(ovl_unwind_src, "__dbgtest_yylmax_unwind");
     } catch (...) {
       restore_context(&econ);
       eval_note_caught_error();
@@ -3609,6 +3644,28 @@ TEST_F(DebuggerTest, BreakpointExpressionCapsAndLinearLogpoint) {
     EXPECT_TRUE(threw);
     EXPECT_EQ(main_file_name(), nullptr);
     EXPECT_EQ(findstring("__dbgtest_yylmax_unwind"), nullptr);
+
+    compiler_drop_arena_state();
+    program_t* after_unwind =
+        compile_file("#pragma warnings\nvoid dbg_after_unwind() {}\n", "__dbgtest_after_ovl_unwind");
+    ASSERT_NE(after_unwind, nullptr);
+    EXPECT_TRUE(compiler_diags.empty());
+    free_prog(&after_unwind);
+
+    program_t* suppressed = compile_file(
+        "#pragma warnings\n"
+        "inherit \"/dbgtest_ovl_b1\";\n"
+        "inherit \"/dbgtest_ovl_b2\";\n"
+        "#pragma no_warnings\n",
+        "__dbgtest_ovl_suppressed");
+    ASSERT_NE(suppressed, nullptr);
+    free_prog(&suppressed);
+    compiler_drop_arena_state();
+    program_t* after_suppressed = compile_file(
+        "#pragma warnings\nvoid dbg_after_suppressed() {}\n", "__dbgtest_after_ovl_suppressed");
+    ASSERT_NE(after_suppressed, nullptr);
+    EXPECT_TRUE(compiler_diags.empty());
+    free_prog(&after_suppressed);
   }
 }
 

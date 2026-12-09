@@ -3080,9 +3080,7 @@ program_t* compile_file(std::string_view source, const char* name, vm_context_t*
       // include path / symbol file do not leak across compiles).
       if (std::uncaught_exceptions() > 0) {
         deinit_include_path();
-        if (pragmas & PRAGMA_WARNINGS) {
-          remove_overload_warnings(nullptr);
-        }
+        remove_overload_warnings(nullptr);
         clean_parser();
         end_new_file();
         if (current_file && current_file != saved_current_file) {
@@ -3404,9 +3402,7 @@ static program_t* epilog(void) {
   if (num_parse_error > 0 || inherit_file) {
     /* don't print these; they can be wrong, since we didn't parse the
        entire file */
-    if (pragmas & PRAGMA_WARNINGS) {
-      remove_overload_warnings(nullptr);
-    }
+    remove_overload_warnings(nullptr);
     clean_parser();
     end_new_file();
     free_string(current_file);
@@ -3416,6 +3412,8 @@ static program_t* epilog(void) {
 
   if (pragmas & PRAGMA_WARNINGS) {
     show_overload_warnings();
+  } else {
+    remove_overload_warnings(nullptr);
   }
 
   /*
@@ -3696,6 +3694,7 @@ static program_t* epilog(void) {
   if (prog_flags) {
     memcpy(p, prog_flags, (comp_last_inherited + num_func) * sizeof(unsigned short));
     FREE((char*)prog_flags);
+    prog_flags = nullptr;
   }
   p += align(sizeof(unsigned short) * (comp_last_inherited + num_func));
 
@@ -3727,6 +3726,14 @@ static program_t* epilog(void) {
   prog->strings = reinterpret_cast<char**>(p);
   prog->num_strings = mem_block[A_STRINGS].current_size / sizeof(char*);
   copy_in(A_STRINGS, &p);
+  // free_prog_string() nulls interior slots (without shifting indices) when
+  // constant folding drops a string literal while a higher slot stays live;
+  // fill surviving holes so prog->strings consumers always see valid strings.
+  for (i = 0; i < prog->num_strings; i++) {
+    if (!prog->strings[i]) {
+      prog->strings[i] = const_cast<char*>(make_shared_string(""));
+    }
+  }
 
   prog->num_variables_defined = mem_block[A_VAR_NAME].current_size / sizeof(char*);
   prog->num_variables_total = mem_block[A_VAR_TEMP].current_size / sizeof(variable_t);
@@ -3780,13 +3787,16 @@ static program_t* epilog(void) {
     if (mem_block[i].block) {
       FREE((char*)mem_block[i].block);
       mem_block[i].block = nullptr;
+      mem_block[i].current_size = 0;
     }
   }
   if (comp_def_index_map) {
     FREE((char*)comp_def_index_map);
+    comp_def_index_map = nullptr;
   }
   if (func_index_map) {
     FREE((char*)func_index_map);
+    func_index_map = nullptr;
   }
 
   /*  marion
@@ -3931,7 +3941,9 @@ static void clean_parser() {
 
   n = mem_block[A_STRINGS].current_size / sizeof(char*);
   for (i = 0; i < n; i++) {
-    free_string(*(reinterpret_cast<char**>(mem_block[A_STRINGS].block) + i));
+    if (char* s = *(reinterpret_cast<char**>(mem_block[A_STRINGS].block) + i)) {
+      free_string(s);
+    }
   }
   n = mem_block[A_VAR_NAME].current_size / sizeof(char*);
   for (i = 0; i < n; i++) {

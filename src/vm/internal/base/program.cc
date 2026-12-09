@@ -28,7 +28,9 @@ void deallocate_program(program_t* progp) {
   }
   /* Free all strings */
   for (i = 0; i < progp->num_strings; i++) {
-    free_string(progp->strings[i]);
+    if (progp->strings[i]) {
+      free_string(progp->strings[i]);
+    }
   }
   /* Free all variable names */
   for (i = 0; i < progp->num_variables_defined; i++) {
