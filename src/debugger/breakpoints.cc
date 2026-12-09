@@ -738,7 +738,19 @@ djson set_breakpoints_request(const djson& args, std::string* err) {
       client_path = it->second;
     }
   }
+  if (client_path.size() > kMaxSourcePathBytes * 2) {
+    if (err) {
+      *err = "source path exceeds maximum length";
+    }
+    return djson();
+  }
   std::string const canon = canonical_lpc_path(client_path.c_str());
+  if (canon.size() > kMaxSourcePathBytes) {
+    if (err) {
+      *err = "source path exceeds maximum length";
+    }
+    return djson();
+  }
 
   struct ReqBp {
     int line = 0;

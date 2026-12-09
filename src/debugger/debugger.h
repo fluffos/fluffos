@@ -217,6 +217,7 @@ constexpr size_t kMaxBreakpointsPerRequest = 2 * kMaxTotalBreakpoints;
 constexpr size_t kMaxBpExprBytes = 8192;
 constexpr size_t kMaxHitConditionBytes = 64;
 constexpr size_t kMaxFuncBpNameBytes = 512;
+constexpr size_t kMaxSourcePathBytes = 4096;
 constexpr int64_t kPendingCloseTimeoutMs = 2000;
 constexpr size_t kBpCacheSize = 64;
 constexpr uint64_t kMaxNonStoppingBpEvalUs = 500000;  // 0.5s total non-stopping BP eval cap per hit

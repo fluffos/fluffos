@@ -3512,6 +3512,46 @@ TEST_F(DebuggerTest, BreakpointExpressionCapsAndLinearLogpoint) {
   EXPECT_TRUE(log_res["breakpoints"][0]["verified"].get<bool>());
   const auto& log_bp = dbg::g_session.bps["dbgtest_bp_expr_caps"][0];
   EXPECT_NE(log_bp.compiled_log_expr.find("${1+2}"), std::string::npos);
+
+  size_t const bps_before_path_caps = dbg::g_session.bps.size();
+  std::string const too_long_canon_path = "/" + std::string(dbg::kMaxSourcePathBytes + 1, 'a');
+  std::string const too_long_raw_path = "/" + std::string(dbg::kMaxSourcePathBytes * 2 + 1, 'a');
+  for (const std::string& p : {too_long_canon_path, too_long_raw_path}) {
+    std::string bp_err;
+    dbg::djson bad_path_res = dbg::set_breakpoints_request(
+        {{"source", {{"path", p}}},
+         {"breakpoints", dbg::djson::array({{{"line", 2}}})}},
+        &bp_err);
+    EXPECT_TRUE(bad_path_res.is_null());
+    EXPECT_NE(bp_err.find("source path"), std::string::npos);
+    EXPECT_EQ(dbg::g_session.bps.size(), bps_before_path_caps);
+    EXPECT_EQ(dbg::g_session.bps.count(dbg::canonical_lpc_path(p.c_str())), 0u);
+  }
+
+  auto& s = dbg::g_session;
+  bool const old_attached = s.attached;
+  bool const old_authed = s.authed;
+  std::string const old_root = s.local_root;
+  int const old_pre_auth_msgs = s.pre_auth_msgs;
+  DEFER {
+    s.attached = old_attached;
+    s.authed = old_authed;
+    s.local_root = old_root;
+    s.pre_auth_msgs = old_pre_auth_msgs;
+    dbg::update_flags();
+  };
+  s.attached = true;
+  s.authed = true;
+  s.local_root = "/mudlib";
+  std::string const too_long_root = "/" + std::string(dbg::kMaxSourcePathBytes + 1, 'r');
+  for (const char* key : {"localRoot", "mudlibRoot"}) {
+    dbg::djson attach_req = {{"seq", 99},
+                             {"type", "request"},
+                             {"command", "attach"},
+                             {"arguments", dbg::djson{{key, too_long_root}}}};
+    dbg::dispatch_message(attach_req.dump());
+    EXPECT_EQ(s.local_root, "/mudlib") << key;
+  }
 }
 
 TEST_F(DebuggerTest, PrefixEqWindowsDriveRootCaseInsensitive) {

@@ -413,6 +413,10 @@ void handle_request(const djson& msg) try {
     if (root.empty()) {
       root = json_str(args, "mudlibRoot", "");
     }
+    if (root.size() > kMaxSourcePathBytes) {
+      send_response(msg, false, nullptr, "localRoot exceeds maximum length");
+      return;
+    }
     for (char& ch : root) {
       if (ch == '\\') {
         ch = '/';

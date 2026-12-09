@@ -1126,9 +1126,11 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
   }
   restore_simulate(sim);
 
-  /* A handler's error stops at the boundary that owns the budget it ran on,
-   * and is cleared BEFORE the accounting below decides what the caller is
-   * left with (that may set outoftime for the caller, which must stand).
+  /* A handler's error stops at the boundary that owns the budget it ran on:
+   * too_deep_error (and, for exempt calls, max_eval_error) is cleared BEFORE
+   * the accounting below, while outoftime is left to the accounting block
+   * (atomically cleared via raw_timer_set() on re-arm, or preserved for
+   * hooks_eval_slowpath() / caller abort).
    *
    * The outermost hook call owns its handler's budget (exempt): an eval-cost
    * or depth error is contained here. A nested call's handler ran on the
