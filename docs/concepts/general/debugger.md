@@ -130,14 +130,14 @@ clients can fetch source content over DAP `source` without a local copy.
 ## Using `lpcdbg` (built-in terminal debugger)
 
 FluffOS also ships [`lpcdbg`](/cli/lpcdbg), a standalone `gdb -tui`-style
-terminal client speaking plain-TCP DAP with no extra dependencies:
+terminal client speaking plain-TCP DAP with no extra runtime dependencies:
 
 ```bash
 LPCDBG_TOKEN=change-me ./lpcdbg 127.0.0.1:4711
 ```
 
 Inside `lpcdbg`, you can set line/function breakpoints (`b`), step (`n`, `s`,
-`si`, `fin`), inspect and mutate variables (`info locals`, `p`, `set`), switch
+`si`, `ni`, `fin`), inspect and mutate variables (`info locals`, `p`, `set`), switch
 to parked `async` coroutine threads (`info threads`, `thread <id>`), view
 bytecode disassembly (`layout split`), and query live objects/files even while
 the mud is running. See [`cli / lpcdbg`](/cli/lpcdbg) for the full command and

@@ -385,6 +385,7 @@ The committed Bison/Flex outputs (`src/compiler/internal/*.autogen.*`) are pinne
 ### Debugging
 - A source-level LPC debugger built into the driver: set breakpoints (line, hit-count, function, and exception breakpoints), single-step (including over `await` and by opcode), inspect variables via read-only `hover` paths, disassemble bytecode, and inspect and edit the call stack, variables (shown with their real source names, not `arg0`/`local0`), and any loaded object.
 - Speaks standard [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) `Content-Length` framing over plain TCP, so VS Code (`debugServer`), `nvim-dap`, and other DAP clients can connect directly without an extension or bridge.
+- Includes the [`lpcdbg`](https://www.fluffos.info/cli/lpcdbg) CLI and `gdb -tui`-style terminal debugger client (syntax-highlighted source and bytecode disassembly split view, async coroutine inspection, live object/file browsing, and `--batch` scripting).
 - `debug_break()` / `debugger_attached()` efuns for programmatic breakpoints — `debug_break()` is a no-op when nothing is attached, safe to leave in shipped mudlib code.
 - Disabled by default (no listener and unmodified interpreter loop); enable with `debugger port : <port>` and opt in via `master::valid_debugger()` in your mudlib. See the [LPC Debugger guide](https://www.fluffos.info/concepts/general/debugger) for setup, security notes, and details.
 

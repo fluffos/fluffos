@@ -7,9 +7,11 @@ title: cli / lpcdbg
 `lpcdbg` is a standalone interactive terminal and `gdb -tui`-style debugger for
 running FluffOS drivers. It connects directly to the driver's plain-TCP
 [Debug Adapter Protocol (DAP)](/concepts/general/debugger) listener (`Content-Length`
-framing) with no external dependencies, letting you set breakpoints, single-step
-source or bytecode, inspect and edit live variables, inspect parked `async`
-coroutines, and browse loaded mudlib objects right from an SSH terminal.
+framing) with no extra runtime dependencies (links vendored libevent), letting you
+set breakpoints, single-step source or bytecode, inspect and edit live variables,
+inspect parked `async` coroutines, and browse loaded mudlib objects right from an
+SSH terminal. All source files are fetched directly from the running driver over
+the DAP `source` request rather than read from local disk.
 
 ## Usage
 
@@ -31,6 +33,15 @@ coroutines, and browse loaded mudlib objects right from an SSH terminal.
 | `--batch` | off | Execute `-ex` / `-x` commands non-interactively and exit with status 0/1. |
 | `--timeout <ms>` | `10000` | DAP request and step-stop wait timeout in milliseconds. |
 
+## Modes
+
+| Mode | When | Behavior |
+|---|---|---|
+| Interactive TUI | Default on a POSIX TTY (`--tui`), unless `--no-tui` or `--batch` | Renders the full-screen `gdb -tui` interface with syntax-highlighted source and bytecode disassembly panes. |
+| Streaming CLI | `--no-tui` on a POSIX TTY (or interactive console on Windows) | Prints line-oriented debugger output with `(lpcdbg) ` prompts; press `Ctrl-C` to pause or `Ctrl-D` (`Ctrl-Z` then `Enter` on Windows) to detach and exit. |
+| Piped / Script | `-x <file>`, or non-TTY pipe / file stdin without `--batch` | Runs startup commands, then drains further stdin commands alongside asynchronous DAP stop/output events until EOF or `q`. |
+| Batch | `--batch` | Runs `-ex` and `-x` commands sequentially non-interactively, stops on the first failing command, and exits with status `0` or `1`. |
+
 ## TUI Layouts & Keybindings
 
 When running in TUI mode (`--tui` or default TTY), `lpcdbg` renders a split
@@ -45,9 +56,13 @@ console:
 | `layout none` | Switch to full-height command output inside the TUI. |
 | `Ctrl-X A` | Toggle between full-screen TUI mode and plain scrolling CLI mode without detaching. |
 | `Ctrl-C` | Send DAP `pause` when running (or clear the current input line when paused). |
+| `Left` / `Right` / `Delete` | Move the cursor or delete within the current command line. |
+| `Ctrl-A` / `Home` / `Ctrl-E` / `End` | Jump to the start or end of the input line. |
+| `Ctrl-K` / `Ctrl-U` / `Ctrl-W` | Kill to end of line, clear the entire line, or delete the previous word. |
 | `Up` / `Down` | Navigate command history. |
 | `PgUp` / `PgDn` | Scroll the TUI source viewport. |
 | `Tab` | Complete debugger command names. |
+| `Ctrl-D` (or `Ctrl-Z` + `Enter` on Windows) | Quit and detach cleanly when pressed on an empty line. |
 | Empty `Enter` | Repeat the previous execution command (`n`, `s`, `si`, `stepi`, `ni`, `nexti`, `fin`, `c`). |
 
 ## Commands
@@ -74,6 +89,7 @@ console:
 | `catch <uncaught\|all\|off>` | — | Configure exception breakpoints on LPC runtime errors. |
 | `objects [filter]` / `object <name>` | — | Browse loaded objects and inspect any object's globals (works while the VM is running). |
 | `files [dir]` / `sources` | — | List mudlib files or compiled `loadedSources` (works while the VM is running). |
+| `help` | `h` | Print a concise summary of debugger commands. |
 | `q` | `quit`, `detach` | Send DAP `disconnect` and detach cleanly without shutting down the mud. |
 
 ## Example
@@ -100,6 +116,22 @@ calc_damage () at /demo/combat.lpc:7  (0x14000001b)
 (lpcdbg) q
 Detached cleanly from 127.0.0.1:4711.
 ```
+
+## Batch / Scripting Example
+
+```bash
+LPCDBG_TOKEN=change-me ./lpcdbg 127.0.0.1:4711 --batch \
+  -ex "objects /single" \
+  -ex "list /single/master.lpc:1" \
+  -ex q
+```
+
+## Exit Codes
+
+| Code | Description |
+|---|---|
+| `0` | Clean detach (`q` / `quit` / `detach` / stdin EOF), or all `--batch` commands succeeded. |
+| `1` | Invalid CLI arguments, connection or authentication failure, unreadable `-x` command file, failed `--batch` command, or unexpected server disconnect / termination. |
 
 ## See Also
 
