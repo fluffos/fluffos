@@ -18,6 +18,8 @@
 #endif
 
 #include "packages/core/heartbeat.h"
+#include "base/internal/scratchpad.h"
+#include "base/internal/stralloc.h"
 #include "compiler/internal/compiler.h"
 #include "compiler/internal/disassembler.h"
 #include "compiler/internal/lexer.h"
@@ -3580,6 +3582,33 @@ TEST_F(DebuggerTest, BreakpointExpressionCapsAndLinearLogpoint) {
     dbg::djson obj_res = dbg::build_objects_list(bad_filter, 0, 10);
     EXPECT_EQ(obj_res["total"].get<int>(), 0);
     EXPECT_TRUE(obj_res["objects"].empty());
+  }
+
+  {
+    auto saved_meh = CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__);
+    bool const saved_quiet = compiler_diags_quiet;
+    DEFER {
+      compiler_drop_arena_state();
+      scratch_default_arena().reset();
+      compiler_diags_quiet = saved_quiet;
+      CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__) = saved_meh;
+    };
+    CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__) = 0;
+    compiler_diags_quiet = true;
+    bool threw = false;
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      (void)compile_file(std::string(65536, 'a'), "__dbgtest_yylmax_unwind");
+    } catch (...) {
+      restore_context(&econ);
+      eval_note_caught_error();
+      threw = true;
+    }
+    pop_context(&econ);
+    EXPECT_TRUE(threw);
+    EXPECT_EQ(main_file_name(), nullptr);
+    EXPECT_EQ(findstring("__dbgtest_yylmax_unwind"), nullptr);
   }
 }
 

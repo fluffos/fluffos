@@ -3075,9 +3075,20 @@ program_t* compile_file(std::string_view source, const char* name, vm_context_t*
 
   {
     DEFER {
-      // Clean up parser if compile aborted via C++ Exception
+      // Clean up parser if compile aborted via C++ Exception (mirroring epilog()'s
+      // failure teardown so current_file / main_filename / overload warnings /
+      // include path / symbol file do not leak across compiles).
       if (std::uncaught_exceptions() > 0) {
+        deinit_include_path();
+        if (pragmas & PRAGMA_WARNINGS) {
+          remove_overload_warnings(nullptr);
+        }
         clean_parser();
+        end_new_file();
+        if (current_file && current_file != saved_current_file) {
+          free_string(current_file);
+        }
+        symbol_end();
       }
 
       // Free the isolated scratchpads allocated for this level
@@ -3932,13 +3943,16 @@ static void clean_parser() {
     if (mem_block[i].block) {
       FREE(mem_block[i].block);
       mem_block[i].block = nullptr;
+      mem_block[i].current_size = 0;
     }
   }
   if (comp_def_index_map) {
     FREE((char*)comp_def_index_map);
+    comp_def_index_map = nullptr;
   }
   if (func_index_map) {
     FREE((char*)func_index_map);
+    func_index_map = nullptr;
   }
   if (comp_sorted_funcs) {
     FREE((char*)comp_sorted_funcs);
@@ -3946,6 +3960,7 @@ static void clean_parser() {
   }
   if (prog_flags) {
     FREE((char*)prog_flags);
+    prog_flags = nullptr;
   }
 
   /* don't need the parse trees any more */
