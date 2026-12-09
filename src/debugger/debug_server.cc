@@ -411,6 +411,7 @@ void handle_request(const djson& msg) try {
     s.local_root = std::move(root);
 
     s.authed = true;
+    s.ever_authed = true;
     s.attached = true;
     g_lpc_debug_poll_countdown = kPollEvery;
     update_flags();
@@ -707,6 +708,7 @@ void on_client_established(struct bufferevent* bev, const std::string& peer_addr
   auto& s = g_session;
   s.client = bev;
   s.authed = false;
+  s.ever_authed = false;
   s.connect_time_ms = monotonic_ms();
   s.inbuf.clear();
   s.frame_state = {};
@@ -725,9 +727,11 @@ void on_client_closed(struct bufferevent* bev) {
   if (bev != s.client) {
     return;
   }
-  bool const was_authed = s.authed;
+  bool const was_authed = s.authed || s.ever_authed;
   std::string const peer = s.client_addr;
   s.client = nullptr;
+  s.ever_authed = false;
+  s.client_addr.clear();
   s.pending_close = false;
   s.force_close = false;
   s.pending_close_since_ms = 0;

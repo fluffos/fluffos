@@ -579,6 +579,7 @@ void rebind_source_files(const std::unordered_set<std::string>& canons,
       }
       s.bp_by_id[bp.id] = &bp;
       bp.verified = false;
+      bp.rebind_on_free = false;
       bp.actual_line = bp.req_line;
     }
   }
@@ -983,6 +984,27 @@ void breakpoints_on_program_loaded(program_t* prog) {
     });
   }
 
+  object_t* live_ob =
+      !prog_canon.empty() ? ObjectTable::instance().find(std::string(prog_canon)) : nullptr;
+  program_t* old_gen =
+      (live_ob && !(live_ob->flags & O_DESTRUCTED) && live_ob->prog && live_ob->prog != prog &&
+       canonical_prog_path_view(live_ob->prog->filename) == prog_canon)
+          ? live_ob->prog
+          : nullptr;
+
+  std::unordered_set<int> old_gen_bp_ids;
+  if (old_gen && !matched_src.empty()) {
+    auto oit = s.bp_by_prog.find(old_gen);
+    if (oit != s.bp_by_prog.end()) {
+      for (char* addr : oit->second.addrs) {
+        auto ait = s.bp_addrs.find(addr);
+        if (ait != s.bp_addrs.end()) {
+          old_gen_bp_ids.insert(ait->second.begin(), ait->second.end());
+        }
+      }
+    }
+  }
+
   std::unordered_set<std::string> rebind_canons;
   for (auto& [canon, pruns] : matched_src) {
     std::sort(pruns.begin(), pruns.end(), [](const RunRef& a, const RunRef& b) {
@@ -1001,7 +1023,8 @@ void breakpoints_on_program_loaded(program_t* prog) {
       }
       auto it = std::lower_bound(pruns.begin(), pruns.end(), bp.req_line,
                                  [](const RunRef& r, int line) { return r.line < line; });
-      if (it != pruns.end() && it->line < bp.actual_line) {
+      if ((it != pruns.end() && it->line < bp.actual_line) ||
+          (!old_gen && (it == pruns.end() || it->line != bp.actual_line))) {
         rebind_canons.insert(canon);
         break;
       }
@@ -1014,11 +1037,39 @@ void breakpoints_on_program_loaded(program_t* prog) {
     collect_changed_source_bp_events(rebind_canons, before, changed_events);
   }
 
-  object_t* live_ob =
-      !prog_canon.empty() ? ObjectTable::instance().find(std::string(prog_canon)) : nullptr;
-  bool const is_recompile_new_gen =
-      live_ob && !(live_ob->flags & O_DESTRUCTED) && live_ob->prog && live_ob->prog != prog &&
-      canonical_prog_path_view(live_ob->prog->filename) == prog_canon;
+  if (!old_gen_bp_ids.empty()) {
+    // Recompile pre-swap: bind new generation's addresses for header BPs held by
+    // old_gen so __INIT can hit moved lines without altering bp.actual_line yet.
+    for (const auto& [canon, pruns] : matched_src) {
+      if (canon == prog_canon) {
+        continue;
+      }
+      auto bit = s.bps.find(canon);
+      if (bit == s.bps.end()) {
+        continue;
+      }
+      for (auto& bp : bit->second) {
+        if (!bp.hit_condition_valid || !bp.verified || !old_gen_bp_ids.count(bp.id)) {
+          continue;
+        }
+        auto it = std::lower_bound(pruns.begin(), pruns.end(), bp.req_line,
+                                   [](const RunRef& r, int line) { return r.line < line; });
+        if (it == pruns.end() || it->line == bp.actual_line) {
+          continue;
+        }
+        int const best = it->line;
+        bool bound_pre = false;
+        for (; it != pruns.end() && it->line == best; ++it) {
+          if (register_addr(prog, it->addr, bp.id)) {
+            bound_pre = true;
+          }
+        }
+        if (bound_pre) {
+          bp.rebind_on_free = true;
+        }
+      }
+    }
+  }
 
   for (const auto& [canon, pruns] : matched_src) {
     if (rebind_canons.count(canon)) {
@@ -1040,19 +1091,6 @@ void breakpoints_on_program_loaded(program_t* prog) {
       }
       int const best = it->line;
       if (!is_primary && bp.verified && best != bp.actual_line) {
-        if (is_recompile_new_gen) {
-          // Bind new generation's addresses pre-swap so __INIT can hit a moved
-          // header line, leaving bp.actual_line intact until post-swap rebind.
-          bool bound_pre = false;
-          for (; it != pruns.end() && it->line == best; ++it) {
-            if (register_addr(prog, it->addr, bp.id)) {
-              bound_pre = true;
-            }
-          }
-          if (bound_pre) {
-            bp.rebind_on_free = true;
-          }
-        }
         continue;  // Keep the earlier (closer) binding; rebind_source_files handles removal if needed.
       }
       bool const was_verified = bp.verified;
@@ -1139,13 +1177,7 @@ void breakpoints_on_program_freed(program_t* prog) {
   if (prog->filename) {
     std::string const prog_canon(canonical_prog_path_view(prog->filename));
     if (!prog_canon.empty() && s.bps.count(prog_canon)) {
-      object_t* live_ob = ObjectTable::instance().find(prog_canon);
-      bool const same_live = live_ob && !(live_ob->flags & O_DESTRUCTED) && live_ob->prog &&
-                             live_ob->prog != prog &&
-                             canonical_prog_path_view(live_ob->prog->filename) == prog_canon;
-      if (!same_live) {
-        affected_canons.insert(prog_canon);
-      }
+      affected_canons.insert(prog_canon);
     }
   }
 

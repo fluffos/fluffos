@@ -12,7 +12,6 @@
 #include <map>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -220,6 +219,7 @@ struct Session {
   struct bufferevent* client = nullptr;  // the single connected client, if any
   std::string client_addr;               // peer IP string, for valid_debugger()
   bool authed = false;
+  bool ever_authed = false;
   int64_t connect_time_ms = 0;
   std::string inbuf;                      // TCP Content-Length framing buffer
   RawFrameState frame_state;              // cached header scan state for inbuf

@@ -7,6 +7,7 @@
 #include <event2/listener.h>
 #include <event2/util.h>
 
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -16,6 +17,7 @@
 #ifndef _WIN32
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -70,6 +72,7 @@ class DebuggerTest : public ::testing::Test {
     s.client_supports_invalidated = false;
     s.attached = false;
     s.authed = false;
+    s.ever_authed = false;
     s.stopped = false;
     s.stopped_post_fetch = false;
     s.resume = false;
@@ -2982,6 +2985,20 @@ TEST_F(DebuggerTest, TransportOverflowDrainAndPendingCloseGuard) {
   dbg::transport_shutdown();
   EXPECT_EQ(s.client, nullptr);
 
+  fd_set rfds;
+  int sel = 0;
+  do {
+    FD_ZERO(&rfds);
+    FD_SET(pair[1], &rfds);
+    struct timeval tv{1, 0};
+#ifdef _WIN32
+    sel = select(0, &rfds, nullptr, nullptr, &tv);
+#else
+    sel = select(static_cast<int>(pair[1]) + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+  } while (sel < 0 && errno == EINTR);
+  EXPECT_GT(sel, 0);
+
   char rbuf[16]{};
   int const got = recv(pair[1], rbuf, sizeof(rbuf), 0);
   EXPECT_EQ(got, 3);
@@ -3806,14 +3823,7 @@ TEST_F(DebuggerTest, EnterStoppedPreservesOutoftimeAndHookCredit) {
   ASSERT_TRUE(dbg::transport_init({0, "127.0.0.1", true}));
   ASSERT_FALSE(s.listeners.empty());
 
-  evutil_socket_t lfd = evconnlistener_get_fd(s.listeners[0]);
-  ASSERT_NE(lfd, -1);
-  struct sockaddr_in sin{};
-  socklen_t slen = sizeof(sin);
-  ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
-
-  evutil_socket_t cfd = socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_NE(cfd, -1);
+  evutil_socket_t cfd = -1;
   DEFER {
     dbg::detach_client(true);
     dbg::transport_shutdown();
@@ -3825,6 +3835,15 @@ TEST_F(DebuggerTest, EnterStoppedPreservesOutoftimeAndHookCredit) {
     hooks_restore_eval_state(HookEvalState{});
     s.outq.clear();
   };
+
+  evutil_socket_t lfd = evconnlistener_get_fd(s.listeners[0]);
+  ASSERT_NE(lfd, -1);
+  struct sockaddr_in sin{};
+  socklen_t slen = sizeof(sin);
+  ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
+
+  cfd = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_NE(cfd, -1);
 
   struct sockaddr_in dst{};
   dst.sin_family = AF_INET;
@@ -4199,14 +4218,7 @@ TEST_F(DebuggerTest, SteppingAcrossActiveLpcHookDoesNotStopOrCancel) {
   ASSERT_TRUE(dbg::transport_init({0, "127.0.0.1", true}));
   ASSERT_FALSE(s.listeners.empty());
 
-  evutil_socket_t lfd = evconnlistener_get_fd(s.listeners[0]);
-  ASSERT_NE(lfd, -1);
-  struct sockaddr_in sin{};
-  socklen_t slen = sizeof(sin);
-  ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
-
-  evutil_socket_t cfd = socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_NE(cfd, -1);
+  evutil_socket_t cfd = -1;
   DEFER {
     hooks_clear();
     dbg::breakpoints_clear_all();
@@ -4215,8 +4227,20 @@ TEST_F(DebuggerTest, SteppingAcrossActiveLpcHookDoesNotStopOrCancel) {
     if (cfd != -1) {
       evutil_closesocket(cfd);
     }
+    set_eval(0);
+    eval_budget_reset();
+    hooks_restore_eval_state(HookEvalState{});
     s.outq.clear();
   };
+
+  evutil_socket_t lfd = evconnlistener_get_fd(s.listeners[0]);
+  ASSERT_NE(lfd, -1);
+  struct sockaddr_in sin{};
+  socklen_t slen = sizeof(sin);
+  ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
+
+  cfd = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_NE(cfd, -1);
 
   struct sockaddr_in dst{};
   dst.sin_family = AF_INET;
@@ -4295,11 +4319,17 @@ TEST_F(DebuggerTest, SteppingAcrossActiveLpcHookDoesNotStopOrCancel) {
           std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
       struct pollfd pfd{cfd, POLLIN, 0};
       int const pr = poll(&pfd, 1, rem_ms > 0 ? rem_ms : 1);
+      if (pr < 0 && errno == EINTR) {
+        continue;
+      }
       if (pr <= 0) {
         return false;
       }
       char tmp[4096];
       ssize_t const n = recv(cfd, tmp, sizeof(tmp), 0);
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
       if (n <= 0) {
         return false;
       }
@@ -4316,6 +4346,9 @@ TEST_F(DebuggerTest, SteppingAcrossActiveLpcHookDoesNotStopOrCancel) {
     size_t off = 0;
     while (off < wire.size()) {
       ssize_t const n = send(cfd, wire.data() + off, wire.size() - off, 0);
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
       if (n <= 0) {
         break;
       }
@@ -4324,6 +4357,12 @@ TEST_F(DebuggerTest, SteppingAcrossActiveLpcHookDoesNotStopOrCancel) {
   };
 
   std::thread client_thr([&]() {
+    bool sent_final_continue = false;
+    DEFER {
+      if (!sent_final_continue) {
+        shutdown(cfd, SHUT_RDWR);
+      }
+    };
     for (int iter = 0; iter < 32; iter++) {
       dbg::djson msg;
       if (!read_msg(5000, msg)) {
@@ -4349,6 +4388,7 @@ TEST_F(DebuggerTest, SteppingAcrossActiveLpcHookDoesNotStopOrCancel) {
           second_top_func = frames[0].value("name", "");
           second_top_line = frames[0].value("line", 0);
         }
+        sent_final_continue = true;
         send_req("continue", {{"threadId", 1}});
         break;
       }
@@ -4681,4 +4721,336 @@ TEST_F(DebuggerTest, FileListPaginatesAndReadMudlibFileWorks) {
   EXPECT_TRUE(dbg::read_mudlib_file("/single/master.lpc", content, err)) << err;
   EXPECT_NE(content.find("valid_debugger"), std::string::npos);
   EXPECT_FALSE(dbg::read_mudlib_file("/single", content, err));
+}
+
+TEST_F(DebuggerTest, CleanDisconnectDoesNotThrottleWhileUnauthCloseDoes) {
+  auto& s = dbg::g_session;
+  struct event_base* tmp_base = event_base_new();
+  ASSERT_NE(tmp_base, nullptr);
+  struct bufferevent* bev1 = nullptr;
+  struct bufferevent* bev2 = nullptr;
+  evutil_socket_t p1[2] = {-1, -1};
+  evutil_socket_t p2[2] = {-1, -1};
+  DEFER {
+    s.client = nullptr;
+    if (bev1) {
+      bufferevent_free(bev1);
+    }
+    if (bev2) {
+      bufferevent_free(bev2);
+    }
+    for (evutil_socket_t fd : {p1[1], p2[1]}) {
+      if (fd != -1) {
+        evutil_closesocket(fd);
+      }
+    }
+    event_base_free(tmp_base);
+  };
+
+#ifdef _WIN32
+  ASSERT_EQ(evutil_socketpair(AF_INET, SOCK_STREAM, 0, p1), 0);
+  ASSERT_EQ(evutil_socketpair(AF_INET, SOCK_STREAM, 0, p2), 0);
+#else
+  ASSERT_EQ(evutil_socketpair(AF_UNIX, SOCK_STREAM, 0, p1), 0);
+  ASSERT_EQ(evutil_socketpair(AF_UNIX, SOCK_STREAM, 0, p2), 0);
+#endif
+  evutil_make_socket_nonblocking(p1[0]);
+  evutil_make_socket_nonblocking(p2[0]);
+  bev1 = bufferevent_socket_new(tmp_base, p1[0], BEV_OPT_CLOSE_ON_FREE);
+  bev2 = bufferevent_socket_new(tmp_base, p2[0], BEV_OPT_CLOSE_ON_FREE);
+  ASSERT_NE(bev1, nullptr);
+  ASSERT_NE(bev2, nullptr);
+
+  // Clean authenticated disconnect: must NOT add peer to bad_token_by_ip.
+  dbg::on_client_established(bev1, "198.51.100.11");
+  dbg::dispatch_message(R"({"type":"request","seq":1,"command":"attach","arguments":{}})");
+  ASSERT_TRUE(s.attached);
+  ASSERT_TRUE(s.authed);
+  ASSERT_TRUE(s.ever_authed);
+
+  dbg::dispatch_message(R"({"type":"request","seq":2,"command":"disconnect"})");
+  EXPECT_FALSE(s.attached);
+  EXPECT_FALSE(s.authed);
+  if (s.client == bev1) {
+    dbg::on_client_closed(bev1);
+  }
+  EXPECT_EQ(s.bad_token_by_ip.count("198.51.100.11"), 0u);
+  EXPECT_TRUE(s.client_addr.empty());
+
+  // Unauthenticated close: MUST record peer IP for bad-token throttling.
+  dbg::on_client_established(bev2, "198.51.100.12");
+  dbg::on_client_closed(bev2);
+  EXPECT_EQ(s.bad_token_by_ip.count("198.51.100.12"), 1u);
+  EXPECT_TRUE(s.client_addr.empty());
+}
+
+TEST_F(DebuggerTest, HeaderAndPrimaryHotReloadEdgeCases) {
+  auto load_p = [](const char* vpath) -> object_t* {
+    object_t* ob = nullptr;
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      ob = load_object(vpath, 1);
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+    return ob;
+  };
+  auto recomp_p = [](object_t* ob) {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      recompile_object(ob);
+    } catch (...) {
+      restore_context(&econ);
+      ADD_FAILURE() << "recompile_object failed";
+    }
+    pop_context(&econ);
+  };
+  auto destr_p = [](object_t* ob, bool sweep) {
+    if (!ob || (ob->flags & O_DESTRUCTED)) {
+      return;
+    }
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      destruct_object(ob);
+      if (sweep) {
+        remove_destructed_objects();
+      }
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+  };
+
+  auto& s = dbg::g_session;
+
+  // (a) #ifdef MODE_A vs #else header: recompiling #else object must NOT bind wrong branch.
+  {
+    const char* hfile = "data/dbgtest_hr_ifdef.h";
+    const char* cfile = "data/dbgtest_hr_ifdef_c.lpc";
+    const char* afile = "data/dbgtest_hr_ifdef_a.lpc";
+    object_t* ob_c = nullptr;
+    object_t* ob_a = nullptr;
+    DEFER {
+      destr_p(ob_a, false);
+      destr_p(ob_c, true);
+      std::remove(hfile);
+      std::remove(cfile);
+      std::remove(afile);
+      dbg::breakpoints_clear_all();
+    };
+    {
+      std::ofstream hout(hfile);
+      hout << "#ifdef MODE_A\nint mode_fn() { return 1; }\n#else\nint mode_fn() { return 2; }\n#endif\n";
+      std::ofstream cout(cfile);
+      cout << "#define MODE_A\n#include \"/data/dbgtest_hr_ifdef.h\"\n";
+      std::ofstream aout(afile);
+      aout << "#include \"/data/dbgtest_hr_ifdef.h\"\nint dummy() { return mode_fn(); }\n";
+    }
+    ob_c = load_p("/data/dbgtest_hr_ifdef_c");
+    ob_a = load_p("/data/dbgtest_hr_ifdef_a");
+    ASSERT_NE(ob_c, nullptr);
+    ASSERT_NE(ob_a, nullptr);
+
+    dbg::djson res = dbg::set_breakpoints_request(
+        {{"source", {{"path", "/data/dbgtest_hr_ifdef.h"}}},
+         {"breakpoints", dbg::djson::array({{{"line", 2}}})}});
+    ASSERT_TRUE(res["breakpoints"][0]["verified"].get<bool>()) << res.dump();
+    EXPECT_EQ(s.bps["data/dbgtest_hr_ifdef.h"][0].bound_count, 1);
+
+    {
+      std::ofstream aout(afile);
+      aout << "#include \"/data/dbgtest_hr_ifdef.h\"\nint dummy() { return mode_fn() + 1; }\n";
+    }
+    recomp_p(ob_a);
+    EXPECT_EQ(s.bp_by_prog.count(ob_a->prog), 0u);
+    auto& hbp = s.bps["data/dbgtest_hr_ifdef.h"][0];
+    EXPECT_EQ(hbp.bound_count, 1);
+    EXPECT_EQ(hbp.actual_line, 2);
+    EXPECT_FALSE(hbp.rebind_on_free);
+  }
+
+  // (b) Mixed UP + DOWN header breakpoint moves during recompile_object().
+  {
+    const char* hfile = "data/dbgtest_hr_mix.h";
+    const char* lfile = "data/dbgtest_hr_mix_host.lpc";
+    object_t* host = nullptr;
+    DEFER {
+      destr_p(host, true);
+      std::remove(hfile);
+      std::remove(lfile);
+      s.attached = false;
+      s.outq.clear();
+      dbg::breakpoints_clear_all();
+    };
+    {
+      std::ofstream hout(hfile);
+      hout << "// L1\n"
+              "// L2\n"
+              "int up_fn() { return 10; }\n"
+              "// L4\n"
+              "int down_fn() { return 20; }\n";
+      std::ofstream lout(lfile);
+      lout << "#include \"/data/dbgtest_hr_mix.h\"\nint g = down_fn();\n";
+    }
+    host = load_p("/data/dbgtest_hr_mix_host");
+    ASSERT_NE(host, nullptr);
+
+    dbg::djson res = dbg::set_breakpoints_request(
+        {{"source", {{"path", "/data/dbgtest_hr_mix.h"}}},
+         {"breakpoints", dbg::djson::array({{{"line", 2}}, {{"line", 5}}})}});
+    ASSERT_EQ(res["breakpoints"].size(), 2u);
+    ASSERT_TRUE(res["breakpoints"][0]["verified"].get<bool>());
+    ASSERT_TRUE(res["breakpoints"][1]["verified"].get<bool>());
+    int const id_up = res["breakpoints"][0]["id"].get<int>();
+    int const id_dn = res["breakpoints"][1]["id"].get<int>();
+
+    {
+      std::ofstream hout(hfile);
+      hout << "// L1\n"
+              "int up_fn() { return 10; }\n"
+              "// L3\n"
+              "// L4\n"
+              "// L5\n"
+              "// L6\n"
+              "int down_fn() { return 20; }\n";
+    }
+    s.attached = true;
+    s.outq.clear();
+    recomp_p(host);
+
+    auto& bps = s.bps["data/dbgtest_hr_mix.h"];
+    ASSERT_EQ(bps.size(), 2u);
+    EXPECT_EQ(bps[0].actual_line, 2);
+    EXPECT_EQ(bps[1].actual_line, 7);
+    EXPECT_FALSE(bps[0].rebind_on_free);
+    EXPECT_FALSE(bps[1].rebind_on_free);
+    EXPECT_EQ(s.bp_by_prog.count(host->prog), 1u);
+
+    int saw_up = 0;
+    int saw_dn = 0;
+    for (const auto& text : s.outq) {
+      dbg::djson m = dbg::djson::parse(text, nullptr, false);
+      if (m.is_object() && m.value("event", "") == "breakpoint") {
+        int const bid = m["body"]["breakpoint"]["id"].get<int>();
+        if (bid == id_up) {
+          saw_up = m["body"]["breakpoint"]["line"].get<int>();
+        } else if (bid == id_dn) {
+          saw_dn = m["body"]["breakpoint"]["line"].get<int>();
+        }
+      }
+    }
+    EXPECT_EQ(saw_up, 2);
+    EXPECT_EQ(saw_dn, 7);
+  }
+
+  // (c) destruct(old); load_object(path); before remove_destructed_objects() with moved-down header.
+  {
+    const char* hfile = "data/dbgtest_hr_dl.h";
+    const char* lfile = "data/dbgtest_hr_dl_host.lpc";
+    object_t* ob_old = nullptr;
+    object_t* ob_new = nullptr;
+    DEFER {
+      destr_p(ob_old, false);
+      destr_p(ob_new, true);
+      std::remove(hfile);
+      std::remove(lfile);
+      dbg::breakpoints_clear_all();
+    };
+    {
+      std::ofstream hout(hfile);
+      hout << "int dl_fn() {\n  return 1;\n}\n";
+      std::ofstream lout(lfile);
+      lout << "#include \"/data/dbgtest_hr_dl.h\"\nint g = dl_fn();\n";
+    }
+    ob_old = load_p("/data/dbgtest_hr_dl_host");
+    ASSERT_NE(ob_old, nullptr);
+
+    dbg::djson res = dbg::set_breakpoints_request(
+        {{"source", {{"path", "/data/dbgtest_hr_dl.h"}}},
+         {"breakpoints", dbg::djson::array({{{"line", 2}}})}});
+    ASSERT_TRUE(res["breakpoints"][0]["verified"].get<bool>());
+
+    {
+      std::ofstream hout(hfile);
+      hout << "\n\nint dl_fn() {\n  return 1;\n}\n";
+    }
+    destr_p(ob_old, /*sweep=*/false);
+    ob_new = load_p("/data/dbgtest_hr_dl_host");
+    ASSERT_NE(ob_new, nullptr);
+
+    auto& hbps = s.bps["data/dbgtest_hr_dl.h"];
+    ASSERT_EQ(hbps.size(), 1u);
+    EXPECT_TRUE(hbps[0].verified);
+    EXPECT_EQ(hbps[0].actual_line, 4);
+    EXPECT_EQ(s.bp_by_prog.count(ob_new->prog), 1u);
+  }
+
+  // (d) Multi-generation primary hot reload: v1 (line 4) freed on v2 (shortened, no code >= 4)
+  // while child still pins v0 (line 6) -> actual_line must update to 6.
+  {
+    const char* bfile = "data/dbgtest_hr_pg_base.lpc";
+    const char* cfile = "data/dbgtest_hr_pg_child.lpc";
+    object_t* bob = nullptr;
+    object_t* cob = nullptr;
+    DEFER {
+      destr_p(cob, false);
+      destr_p(bob, true);
+      std::remove(cfile);
+      std::remove(bfile);
+      s.attached = false;
+      s.outq.clear();
+      dbg::breakpoints_clear_all();
+    };
+    {
+      std::ofstream bout(bfile);
+      bout << "\n\n\n\nint base_fn() {\n  return 6;\n}\n";  // return 6 at line 6
+      std::ofstream cout(cfile);
+      cout << "inherit \"/data/dbgtest_hr_pg_base\";\nint via() { return base_fn(); }\n";
+    }
+    bob = load_p("/data/dbgtest_hr_pg_base");
+    cob = load_p("/data/dbgtest_hr_pg_child");
+    ASSERT_NE(bob, nullptr);
+    ASSERT_NE(cob, nullptr);
+
+    {
+      std::ofstream bout(bfile);
+      bout << "\n\nint base_fn() {\n  return 4;\n}\n";  // v1: return 4 at line 4
+    }
+    recomp_p(bob);
+
+    dbg::djson res = dbg::set_breakpoints_request(
+        {{"source", {{"path", "/data/dbgtest_hr_pg_base"}}},
+         {"breakpoints", dbg::djson::array({{{"line", 4}}})}});
+    ASSERT_TRUE(res["breakpoints"][0]["verified"].get<bool>());
+    int const bp_id = res["breakpoints"][0]["id"].get<int>();
+    auto& bps = s.bps["data/dbgtest_hr_pg_base"];
+    ASSERT_EQ(bps.size(), 1u);
+    EXPECT_EQ(bps[0].actual_line, 4);
+    EXPECT_EQ(bps[0].bound_count, 2);
+
+    {
+      std::ofstream bout(bfile);
+      bout << "int only_var;\n";  // v2: 1 line, no code >= 4
+    }
+    s.attached = true;
+    s.outq.clear();
+    recomp_p(bob);
+
+    EXPECT_TRUE(bps[0].verified);
+    EXPECT_EQ(bps[0].bound_count, 1);
+    EXPECT_EQ(bps[0].actual_line, 6);
+    int moved_to = 0;
+    for (const auto& text : s.outq) {
+      dbg::djson m = dbg::djson::parse(text, nullptr, false);
+      if (m.is_object() && m.value("event", "") == "breakpoint" &&
+          m["body"]["breakpoint"]["id"] == bp_id) {
+        moved_to = m["body"]["breakpoint"]["line"].get<int>();
+      }
+    }
+    EXPECT_EQ(moved_to, 6);
+  }
 }

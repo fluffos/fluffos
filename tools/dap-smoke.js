@@ -907,7 +907,7 @@ async function testDebugBreakEfun(ctx) {
   ctx.telnet.write("eval return \"/clone/dap_fixture\"->check_attached_and_break()\r\n");
   const brk = await waitEvent(c, "stopped", 15000);
   const ft = await fetchTopFrame(c);
-  check("debug_break() stops at next instruction when attached", isDebugBreakStop(brk, ft, ctx.fixLine("DAP_DEBUG_BREAK_LINE"), ctx.fixLine("DAP_DEBUG_BREAK_RETURN")), JSON.stringify({ brk: brk, ft: ft }));
+  check("debug_break() stops at next instruction when attached", isDebugBreakStop(brk, ft, ctx.fixLine("DAP_DEBUG_BREAK_LINE"), ctx.fixLine("DAP_DEBUG_BREAK_RETURN")), JSON.stringify({ brk, ft }));
   await c.request("continue", { threadId: 1 });
   check("debugger_attached() returns 1 while attached", await waitFor(() => ctx.out.includes("Result = 1"), 10000), ctx.out.slice(-200));
 }
@@ -1013,6 +1013,7 @@ async function testAsyncAndCoroutines(ctx) {
     await inspectParkedThread(ctx, ct);
   }
   await c.request("continue", { threadId: 1 });
+  await waitFor(() => ctx.out.includes("Result = 1"), 10000);
   ctx.out = "";
   ctx.telnet.write("eval \"/clone/dap_fixture\"->open_gate()\r\n");
   await waitFor(() => ctx.out.includes("Result"), 10000);

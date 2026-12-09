@@ -1591,7 +1591,7 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
     err = "cannot open file";
     return false;
   }
-  int const fd = open(canon.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  int const fd = open(canon.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) {
     err = "cannot open file";
     return false;
@@ -1613,28 +1613,45 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
     err = "file too large";
     return false;
   }
+  FILE* fp = fdopen(fd, "rb");
+  if (!fp) {
+    err = "cannot open file";
+    return false;
+  }
+  fd_guard.fd = -1;  // ownership transferred to `fp`
+  struct FileGuard {
+    FILE* fp;
+    ~FileGuard() {
+      if (fp) {
+        std::fclose(fp);
+      }
+    }
+  } file_guard{fp};
   out.clear();
   out.reserve(static_cast<size_t>(st.st_size));
   char buf[65536];
   for (;;) {
-    ssize_t const n = read(fd, buf, sizeof(buf));
-    if (n == 0) {
+    size_t const n = std::fread(buf, 1, sizeof(buf), fp);
+    if (n > 0) {
+      if (out.size() + n > kMaxSourceBytes) {
+        out.clear();
+        err = "file too large";
+        return false;
+      }
+      out.append(buf, n);
+    }
+    if (n < sizeof(buf)) {
+      if (std::ferror(fp)) {
+        if (errno == EINTR) {
+          std::clearerr(fp);
+          continue;
+        }
+        out.clear();
+        err = "cannot open file";
+        return false;
+      }
       break;
     }
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      out.clear();
-      err = "cannot open file";
-      return false;
-    }
-    if (out.size() + static_cast<size_t>(n) > kMaxSourceBytes) {
-      out.clear();
-      err = "file too large";
-      return false;
-    }
-    out.append(buf, static_cast<size_t>(n));
   }
   return true;
 #endif

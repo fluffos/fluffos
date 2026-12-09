@@ -304,7 +304,7 @@ Entering STOPPED:
 1. Snapshot + atomically disarm/drain the eval timer and save `outoftime` / `HookEvalState` via
    `eval_limit_save()` (§2.2).
 2. Emit DAP `stopped` (reason: `breakpoint` / `step` / `pause` / `exception` / `function
-   breakpoint` for `debug_break()`), thread id 1.
+   breakpoint`, with `description: "debug_break()"` on `breakpoint` stops triggered by `debug_break()`), thread id 1.
 3. Enter the blocking service loop.
 
 Leaving STOPPED: drop all variables/frame handles (DAP lifetime rules), refresh `saved_eval.timer_ns`
@@ -425,7 +425,7 @@ collect `get_svalue_trace()` there). DAP `setExceptionBreakpoints` filters:
 
 | Filter | Meaning |
 |---|---|
-| `uncaught` (default on) | stop only when no `FRAME_CATCH` protects the throw |
+| `uncaught` (default off) | stop only when no `FRAME_CATCH` protects the throw |
 | `all` | stop on every `error()` / `throw()`, including ones a `catch()` would absorb |
 
 On stop: `stopped(reason: exception)` + `exceptionInfo` carrying the error text and the would-be
@@ -501,13 +501,13 @@ Standard DAP:
 - `source`: return file content by mudlib path or `sourceReference` (driver-level read using canonical containment within the mudlib root, so symlinks/backslashes/drive prefixes cannot escape) so a remote client can display sources and set breakpoints without a shared filesystem. Optional `localRoot` in `attach` maps outbound/inbound paths directly to a local checkout.
 
 Custom (`fluffos/*`):
-- `fluffos/objects` `{filter?, start?, count?}` → page of `{name, program, flags:
-  clone|destructed-pending, gen}` from `obj_list` — **works while running** (§5.3).
-- `fluffos/object` `{name}` → globals (name/type/preview, expandable one level per call),
-  program info (inherits, function count, sizes — `debug_info(1)`-style), clone family
-  (`ObjectTable::children`). Re-looked-up by name per request, so destruction between requests is
-  a clean error, never a dangling pointer.
-- `fluffos/files` `{path}` → directory listing (driver-level, mudlib-rooted, `..`-escape-proof).
+- `fluffos/objects` `{filter?, start?, count?}` → `{objects: [{name, program, clone}], total}` from
+  `obj_list` — **works while running** (§5.3).
+- `fluffos/object` `{name}` → `{found, ...}` with globals (non-expandable previews), program info
+  (inherits, function count, sizes), and `clones` (`children_count()`). Re-looked-up by name per
+  request, so destruction between requests is a clean miss, never a dangling pointer.
+- `fluffos/files` `{path, start?, count?}` → `{files, total, truncated}` paginated directory listing
+  (driver-level, mudlib-rooted, `..`-escape-proof).
 - `fluffos/eval` — reserved custom request (currently disabled, returns `"expression evaluation is disabled"`).
 
 Note the trust model: these bypass mudlib `valid_read`/`valid_write` — the debugger operates at
@@ -804,7 +804,7 @@ one real thread). Lets you see what a suspended `await` chain is holding.
 
 ### 18.5 Evaluate, conditional breakpoints, logpoints
 
-**DISABLED (follow-up).** Read-only `hover` inspection ships today (`supportsEvaluateForHovers: true`): while stopped, `evaluate` with `context: "hover"` resolves plain variables and side-effect-free member/index paths (`arr[0]`, `m["k"]`, `m.k`, `ob->var`) without compiling or executing LPC code. Compiled expression evaluation (`watch` / `repl` / default `evaluate`, `fluffos/eval`, `debugger eval`), breakpoint `condition` expressions (`supportsConditionalBreakpoints: false`), and `logMessage` logpoints (`supportsLogPoints: false`) are disabled in this PR and deferred to a follow-up PR; requests attempting them fail cleanly with explicit `"disabled"` diagnostics.
+**DISABLED (follow-up).** Read-only `hover` inspection ships today (`supportsEvaluateForHovers: true`): while stopped, `evaluate` with `context: "hover"` resolves plain variables and side-effect-free member/index paths (`arr[0]`, `m["k"]`, `m.k`, `ob->var`) without compiling or executing LPC code. Compiled expression evaluation (`watch` / `repl` / default `evaluate`, `fluffos/eval`), breakpoint `condition` expressions (`supportsConditionalBreakpoints: false`), and `logMessage` logpoints (`supportsLogPoints: false`) are disabled in this PR and deferred to a follow-up PR; requests attempting them fail cleanly with explicit `"disabled"` diagnostics.
 
 ### 18.6 Disassembly & plain-TCP transport simplification
 
