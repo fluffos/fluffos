@@ -1,26 +1,21 @@
-// Source breakpoints: file:line -> bytecode address resolution over the
-// per-program line tables, plus store maintenance across program load/free.
-//
-// Line-table encoding (produced by switch_to_line() in compiler/internal/
-// icode.cc, decoded by find_line() in interpret.cc): prog->line_info is a
-// sequence of [uint8 run_len][ADDRESS_TYPE abs_line] entries; a run covers
-// the next run_len bytecode bytes and attributes them to absolute line
-// abs_line, which translate_absolute_line() maps through prog->file_info to
-// an (include-)file index + local line.  The first byte of a run is the first
-// opcode generated for that source line, which is exactly where the
-// instruction hook's `pc` will point when it is about to execute -- so run
-// starts are our breakpoint addresses.
+// Source and function breakpoints: file:line / fn -> bytecode address
+// resolution over the per-program line tables, plus store maintenance across
+// program load/free.
 
 #include "base/std.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
-#include <set>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "vm/internal/base/machine.h"
+#include "vm/internal/otable.h"
 #include "vm/internal/simulate.h"
 
 #include "debugger/debugger.h"
@@ -29,106 +24,38 @@ namespace dbg {
 
 namespace {
 
-// "/std/room.c" | "std/room.lpc" | "/std/room" -> "std/room" (matches the
-// driver's extension-blind object identity rules).
-std::string strip_ext(std::string s) {
+// "std/room.c" | "std/room.lpc" | "std/room" -> "std/room"
+std::string_view strip_ext_view(std::string_view s) {
   if (s.size() > 4 && s.compare(s.size() - 4, 4, ".lpc") == 0) {
-    s.erase(s.size() - 4);
+    s.remove_suffix(4);
   } else if (s.size() > 2 && s.compare(s.size() - 2, 2, ".c") == 0) {
-    s.erase(s.size() - 2);
+    s.remove_suffix(2);
   }
   return s;
 }
 
-void collect_prog_rec(program_t* p, std::unordered_set<program_t*>& out) {
-  if (!p || !out.insert(p).second) {
+void collect_prog_rec(program_t* p, std::unordered_set<program_t*>& out, const program_t* skip) {
+  if (!p || p == skip || !out.insert(p).second) {
     return;
   }
   for (int i = 0; i < p->num_inherited; i++) {
-    collect_prog_rec(p->inherit[i].prog, out);
+    collect_prog_rec(p->inherit[i].prog, out, skip);
   }
 }
 
-// Every live program: each object's program plus its transitive inherits,
-// and `extra` -- a program no object runs yet (recompile_object() binds the
-// new program before swapping it in, so its global initializers can stop).
-void collect_programs(std::unordered_set<program_t*>& out, program_t* extra) {
+void collect_programs(std::unordered_set<program_t*>& out, program_t* extra, const program_t* skip) {
   for (object_t* ob = obj_list; ob; ob = ob->next_all) {
-    collect_prog_rec(ob->prog, out);
+    collect_prog_rec(ob->prog, out, skip);
   }
-  collect_prog_rec(extra, out);
-}
-
-// File ids (1-based indexes into prog->strings) under which `canon` appears
-// in this program's file_info table.  Empty set = program doesn't involve
-// that source file.
-std::set<int> file_ids_for(program_t* p, const std::string& canon) {
-  std::set<int> ids;
-  if (!p->file_info || !p->line_info) {
-    return ids;
-  }
-  // file_info words are lpc_file_info_t (int, issue #1359 -- they were
-  // unsigned short when this walker was written): fi[1] is the offset, in
-  // WORDS, from the table start to the line-number bytes, so the (count,
-  // file-id) pairs run from fi[2] up to fi + fi[1].
-  lpc_file_info_t* fi = p->file_info;
-  auto* li_start = reinterpret_cast<unsigned char*>(fi + fi[1]);
-  lpc_file_info_t* e = fi + 2;
-  while (reinterpret_cast<unsigned char*>(e) < li_start) {
-    int fid = e[1];
-    if (fid >= 1 && fid <= p->num_strings && !ids.count(fid)) {
-      if (strip_ext(p->strings[fid - 1]) == canon) {
-        ids.insert(fid);
-      }
-    }
-    e += 2;
-  }
-  return ids;
-}
-
-struct RunStart {
-  int addr;  // bytecode offset of the run's first opcode
-  int line;  // local line within the requested file
-};
-
-// All run starts in `p` that begin code for a line of one of `fids`' files.
-// Consecutive runs for the same (file, line) collapse to their first start
-// (>255-byte lines are split into multiple entries by the encoder).
-std::vector<RunStart> line_run_starts(program_t* p, const std::set<int>& fids) {
-  std::vector<RunStart> out;
-  lpc_file_info_t* fi = p->file_info;
-  unsigned char* li = p->line_info;
-  auto* li_end = reinterpret_cast<unsigned char*>(reinterpret_cast<char*>(fi) + fi[0]);
-  int addr = 0;
-  int prev_file = -1, prev_line = -1;
-  while (li < li_end) {
-    int len = *li++;
-    ADDRESS_TYPE abs_line;
-    memcpy(&abs_line, li, sizeof(ADDRESS_TYPE));
-    li += sizeof(ADDRESS_TYPE);
-    int fidx = 0, lline = 0;
-    // Pass the table's end like find_line() does: a zero count would
-    // otherwise walk off the table (see translate_absolute_line()).
-    translate_absolute_line(abs_line, &fi[2], &fidx, &lline, &fi[fi[1]]);
-    if (fids.count(fidx) && !(fidx == prev_file && lline == prev_line)) {
-      out.push_back({addr, lline});
-    }
-    prev_file = fidx;
-    prev_line = lline;
-    addr += len;
-  }
-  return out;
+  collect_prog_rec(extra, out, skip);
 }
 
 // Parses a DAP hitCondition string: an optional comparator (> >= < <= == =
-// != %) followed by an integer; a bare integer means >=N (VS Code's typed
-// hit-count UI sends the raw text as-is, so this is a debug-adapter-defined
-// grammar, not something DAP itself mandates). Empty is valid (no
-// condition). Returns false with `err` set on anything else, including
-// trailing garbage after the number.
-bool parse_hit_condition(const std::string& cond, std::string& op, long& n, std::string& err) {
+// != %) followed by an integer; a bare integer means >=N. Empty is valid.
+bool parse_hit_condition(const std::string& cond, HitOp& op, int64_t& n, std::string& err) {
   if (cond.empty()) {
-    op.clear();
+    op = HitOp::kNone;
+    n = 0;
     return true;
   }
   size_t i = 0;
@@ -139,38 +66,38 @@ bool parse_hit_condition(const std::string& cond, std::string& op, long& n, std:
   };
   skip_ws();
   if (cond.compare(i, 2, ">=") == 0) {
-    op = ">=";
+    op = HitOp::kGe;
     i += 2;
   } else if (cond.compare(i, 2, "<=") == 0) {
-    op = "<=";
+    op = HitOp::kLe;
     i += 2;
   } else if (cond.compare(i, 2, "==") == 0) {
-    op = "==";
+    op = HitOp::kEq;
     i += 2;
   } else if (cond.compare(i, 2, "!=") == 0) {
-    op = "!=";
+    op = HitOp::kNe;
     i += 2;
   } else if (i < cond.size() && cond[i] == '>') {
-    op = ">";
+    op = HitOp::kGt;
     i += 1;
   } else if (i < cond.size() && cond[i] == '<') {
-    op = "<";
+    op = HitOp::kLt;
     i += 1;
   } else if (i < cond.size() && cond[i] == '=') {
-    op = "==";
+    op = HitOp::kEq;
     i += 1;
   } else if (i < cond.size() && cond[i] == '%') {
-    op = "%";
+    op = HitOp::kMod;
     i += 1;
   } else {
-    op = ">=";  // bare number
+    op = HitOp::kGe;  // bare number
   }
   skip_ws();
-  size_t digits_start = i;
+  size_t const digits_start = i;
   if (i < cond.size() && (cond[i] == '-' || cond[i] == '+')) {
     i++;
   }
-  size_t num_start = i;
+  size_t const num_start = i;
   while (i < cond.size() && isdigit(static_cast<unsigned char>(cond[i]))) {
     i++;
   }
@@ -182,356 +109,498 @@ bool parse_hit_condition(const std::string& cond, std::string& op, long& n, std:
   }
   errno = 0;
   char* endp = nullptr;
-  n = strtol(cond.c_str() + digits_start, &endp, 10);
-  if (errno == ERANGE || endp == cond.c_str() + digits_start) {
+  long long const parsed = strtoll(cond.c_str() + digits_start, &endp, 10);
+  if (errno == ERANGE || endp == cond.c_str() + digits_start || parsed < INT_MIN ||
+      parsed > INT_MAX) {
     err = "hitCondition integer is out of range";
     return false;
   }
+  n = parsed;
   skip_ws();
   if (i != cond.size()) {
     err = "unexpected trailing text in hitCondition: '" + cond.substr(i) + "'";
     return false;
   }
-  if (op == "%" && n <= 0) {
+  if (op == HitOp::kMod && n <= 0) {
     err = "hitCondition modulo divisor must be positive";
     return false;
   }
   return true;
 }
 
-// Does `p` define `fb`'s function (and live in its file, if it names one)?
-// Returns the function_table index, or -1. Only the program's OWN defined
-// functions count: an inherited function is bound in its defining program.
-int defined_function_index(program_t* p, const FuncBp& fb) {
-  if (!fb.path.empty() && strip_ext(p->filename ? p->filename : "") != fb.path) {
-    return -1;
+void register_addr(program_t* p, int offset, int bp_id) {
+  auto& s = g_session;
+  char* addr = p->program + offset;
+  auto [it, inserted] = s.bp_addrs.try_emplace(addr);
+  if (inserted) {
+    ProgBpEntry& entry = s.bp_by_prog[p];
+    if (entry.addrs.empty()) {
+      entry.lo = addr;
+      entry.hi = addr;
+    } else {
+      if (addr < entry.lo) entry.lo = addr;
+      if (addr > entry.hi) entry.hi = addr;
+    }
+    entry.pc_mask |= (1ull << (reinterpret_cast<uintptr_t>(addr) & 63));
+    entry.addrs.push_back(addr);
   }
+  if (std::find(it->second.begin(), it->second.end(), bp_id) == it->second.end()) {
+    it->second.push_back(bp_id);
+    auto bpit = s.bp_by_id.find(bp_id);
+    if (bpit != s.bp_by_id.end() && bpit->second) {
+      bpit->second->bound_count++;
+    }
+  }
+}
+
+void unbind_ids(const std::unordered_set<int>& remove_ids) {
+  if (remove_ids.empty()) {
+    return;
+  }
+  auto& s = g_session;
+  for (auto pit = s.bp_by_prog.begin(); pit != s.bp_by_prog.end();) {
+    ProgBpEntry& entry = pit->second;
+    for (size_t i = 0; i < entry.addrs.size();) {
+      char* addr = entry.addrs[i];
+      auto ait = s.bp_addrs.find(addr);
+      if (ait != s.bp_addrs.end()) {
+        auto& ids = ait->second;
+        for (size_t k = 0; k < ids.size();) {
+          if (remove_ids.count(ids[k])) {
+            auto bpit = s.bp_by_id.find(ids[k]);
+            if (bpit != s.bp_by_id.end() && bpit->second && bpit->second->bound_count > 0) {
+              bpit->second->bound_count--;
+            }
+            ids[k] = ids.back();
+            ids.pop_back();
+          } else {
+            k++;
+          }
+        }
+        if (ids.empty()) {
+          s.bp_addrs.erase(ait);
+          entry.addrs[i] = entry.addrs.back();
+          entry.addrs.pop_back();
+          continue;
+        }
+      } else {
+        entry.addrs[i] = entry.addrs.back();
+        entry.addrs.pop_back();
+        continue;
+      }
+      i++;
+    }
+    if (entry.addrs.empty()) {
+      pit = s.bp_by_prog.erase(pit);
+    } else {
+      entry.lo = entry.addrs[0];
+      entry.hi = entry.addrs[0];
+      entry.pc_mask = 0;
+      for (char* a : entry.addrs) {
+        if (a < entry.lo) entry.lo = a;
+        if (a > entry.hi) entry.hi = a;
+        entry.pc_mask |= (1ull << (reinterpret_cast<uintptr_t>(a) & 63));
+      }
+      ++pit;
+    }
+  }
+}
+
+void bind_fbps_in_program(program_t* p, std::vector<djson>* changed_events) {
+  auto& s = g_session;
+  if (!p || !p->function_table || s.fbps_by_fn.empty()) {
+    return;
+  }
+  std::string_view const prog_canon = strip_ext_view(p->filename ? p->filename : "");
   for (int i = 0; i < p->num_functions_defined; i++) {
     const function_t& f = p->function_table[i];
-    if (!f.funcname || fb.fn != f.funcname || f.address == ADDRESS_MAX) {
+    if (!f.funcname || f.address == ADDRESS_MAX) {
       continue;
     }
     if (p->function_flags &&
         (p->function_flags[p->last_inherited + i] & (FUNC_UNDEFINED | FUNC_PROTOTYPE))) {
       continue;
     }
-    return i;
-  }
-  return -1;
-}
-
-void register_addr(program_t* p, int offset, int bp_id);
-
-void bind_function(program_t* p, FuncBp& fb) {
-  int const i = defined_function_index(p, fb);
-  if (i >= 0) {
-    register_addr(p, p->function_table[i].address, fb.bp.id);
-    fb.bp.verified = true;
-  }
-}
-
-void register_addr(program_t* p, int offset, int bp_id) {
-  auto& s = g_session;
-  char* addr = p->program + offset;
-  if (s.bp_addrs.emplace(addr, bp_id).second) {
-    s.bp_by_prog[p].push_back(addr);
-  }
-}
-
-// Re-resolve every stored breakpoint against the live program set (plus
-// `extra`, see collect_programs()).  Returns per-(path, index) verification
-// results via the store itself.
-void rebind_all(program_t* extra = nullptr) {
-  auto& s = g_session;
-  s.bp_addrs.clear();
-  s.bp_by_prog.clear();
-  // Every SrcBp, valid or not -- breakpoint_hit_should_stop() needs to find
-  // it by id. Rebuilt unconditionally since set_breakpoints_request()
-  // always replaces a whole canonical path's vector wholesale, which can
-  // move every SrcBp in it to a new address.
-  s.bp_by_id.clear();
-  for (auto& [canon, list] : s.bps) {
-    for (auto& bp : list) {
-      s.bp_by_id[bp.id] = &bp;
+    auto mit = s.fbps_by_fn.find(std::string_view(f.funcname));
+    if (mit == s.fbps_by_fn.end()) {
+      continue;
+    }
+    for (size_t idx : mit->second) {
+      FuncBp& fb = s.fbps[idx];
+      if (!fb.bp.hit_condition_valid) {
+        continue;
+      }
+      if (!fb.path.empty() && prog_canon != fb.path) {
+        continue;
+      }
+      bool const was_verified = fb.bp.verified;
+      register_addr(p, f.address, fb.bp.id);
+      fb.bp.verified = true;
+      if (changed_events && !was_verified && s.attached) {
+        changed_events->push_back(
+            {{"reason", "changed"}, {"breakpoint", {{"id", fb.bp.id}, {"verified", true}}}});
+      }
     }
   }
-  for (auto& fb : s.fbps) {
-    s.bp_by_id[fb.bp.id] = &fb.bp;
+}
+
+struct RunRef {
+  program_t* prog;
+  int addr;
+  int line;
+};
+
+template <typename ResolveTarget>
+void scan_program_runs(program_t* p, ResolveTarget&& resolve_target) {
+  if (!p || !p->file_info || !p->line_info || !p->program) {
+    return;
   }
-  if (s.bps.empty() && s.fbps.empty()) {
-    update_flags();
+  std::string lookup_key;
+  std::vector<std::pair<int, std::vector<RunRef>*>> fid_targets;
+  lpc_file_info_t* fi = p->file_info;
+  auto* li_start = reinterpret_cast<unsigned char*>(fi + fi[1]);
+  for (lpc_file_info_t* e = fi + 2; reinterpret_cast<unsigned char*>(e) < li_start; e += 2) {
+    int const fid = e[1];
+    if (fid < 1 || fid > p->num_strings) {
+      continue;
+    }
+    bool seen_fid = false;
+    for (const auto& ft : fid_targets) {
+      if (ft.first == fid) {
+        seen_fid = true;
+        break;
+      }
+    }
+    if (seen_fid) {
+      continue;
+    }
+    const char* fstr = p->strings[fid - 1];
+    if (!fstr) {
+      continue;
+    }
+    std::string_view const stripped = strip_ext_view(fstr);
+    lookup_key.assign(stripped.data(), stripped.size());
+    if (std::vector<RunRef>* target = resolve_target(lookup_key)) {
+      fid_targets.push_back({fid, target});
+    }
+  }
+  if (fid_targets.empty()) {
+    return;
+  }
+
+  unsigned char* li = p->line_info;
+  auto* li_end = reinterpret_cast<unsigned char*>(reinterpret_cast<char*>(fi) + fi[0]);
+  int addr = 0;
+  int prev_file = -1;
+  int prev_line = -1;
+  while (li + 1 + sizeof(ADDRESS_TYPE) <= li_end) {
+    int const len = *li++;
+    ADDRESS_TYPE abs_line;
+    memcpy(&abs_line, li, sizeof(ADDRESS_TYPE));
+    li += sizeof(ADDRESS_TYPE);
+    int fidx = 0;
+    int lline = 0;
+    translate_absolute_line(abs_line, &fi[2], &fidx, &lline, &fi[fi[1]]);
+    if (!(fidx == prev_file && lline == prev_line)) {
+      for (const auto& ft : fid_targets) {
+        if (ft.first == fidx) {
+          ft.second->push_back({p, addr, lline});
+          break;
+        }
+      }
+    }
+    prev_file = fidx;
+    prev_line = lline;
+    addr += len;
+  }
+}
+
+void bind_source_files(const std::unordered_set<std::string>& canons,
+                       program_t* extra = nullptr, const program_t* skip = nullptr) {
+  auto& s = g_session;
+  std::unordered_set<std::string> active_canons;
+  for (const std::string& canon : canons) {
+    auto sit = s.bps.find(canon);
+    if (sit == s.bps.end()) {
+      continue;
+    }
+    for (const auto& bp : sit->second) {
+      if (bp.hit_condition_valid) {
+        active_canons.insert(canon);
+        break;
+      }
+    }
+  }
+  if (active_canons.empty()) {
     return;
   }
 
   std::unordered_set<program_t*> progs;
-  collect_programs(progs, extra);
+  collect_programs(progs, extra, skip);
 
-  for (auto& [canon, list] : s.bps) {
-    // Gather candidate run starts across every program touching this file.
-    std::vector<std::pair<program_t*, RunStart>> runs;
-    for (program_t* p : progs) {
-      auto fids = file_ids_for(p, canon);
-      if (fids.empty()) {
-        continue;
+  std::unordered_map<std::string, std::unordered_map<program_t*, std::vector<RunRef>>>
+      primary_by_canon;
+  std::unordered_map<std::string, std::vector<RunRef>> include_by_canon;
+
+  for (program_t* p : progs) {
+    std::string_view const prog_canon = strip_ext_view(p->filename ? p->filename : "");
+    scan_program_runs(p, [&](const std::string& key) -> std::vector<RunRef>* {
+      if (!active_canons.count(key)) {
+        return nullptr;
       }
-      for (const auto& r : line_run_starts(p, fids)) {
-        runs.push_back({p, r});
+      if (key == prog_canon) {
+        return &primary_by_canon[key][p];
       }
-    }
-    for (auto& bp : list) {
-      bp.verified = false;
-      bp.actual_line = bp.req_line;
-      if (!bp.hit_condition_valid) {
-        continue;  // bad hitCondition syntax: permanently unverified
-      }
-      if (runs.empty()) {
-        continue;
-      }
-      // Exact line match first; otherwise snap to the nearest following line
-      // that has code.
-      int best = INT_MAX;
-      for (const auto& [p, r] : runs) {
-        if (r.line >= bp.req_line && r.line < best) {
-          best = r.line;
-        }
-      }
-      if (best == INT_MAX) {
-        continue;
-      }
-      bp.actual_line = best;
-      bp.verified = true;
-      for (const auto& [p, r] : runs) {
-        if (r.line == best) {
-          register_addr(p, r.addr, bp.id);
-        }
-      }
-    }
+      return &include_by_canon[key];
+    });
   }
 
-  for (auto& fb : s.fbps) {
-    fb.bp.verified = false;
-    if (!fb.bp.hit_condition_valid) {
+  for (const std::string& canon : active_canons) {
+    auto sit = s.bps.find(canon);
+    if (sit == s.bps.end()) {
       continue;
     }
-    for (program_t* p : progs) {
-      bind_function(p, fb);
+    program_t* live_primary = nullptr;
+    if (extra && extra != skip && strip_ext_view(extra->filename ? extra->filename : "") == canon) {
+      live_primary = extra;
+    } else if (object_t* ob = ObjectTable::instance().find(canon)) {
+      if (!(ob->flags & O_DESTRUCTED) && ob->prog && ob->prog != skip) {
+        live_primary = ob->prog;
+      }
+    }
+
+    auto pit = primary_by_canon.find(canon);
+    if (pit != primary_by_canon.end()) {
+      for (auto& [prog_p, pruns] : pit->second) {
+        std::sort(pruns.begin(), pruns.end(), [](const RunRef& a, const RunRef& b) {
+          return a.line < b.line;
+        });
+      }
+    }
+    auto iit = include_by_canon.find(canon);
+    if (iit != include_by_canon.end()) {
+      std::sort(iit->second.begin(), iit->second.end(), [](const RunRef& a, const RunRef& b) {
+        return a.line < b.line;
+      });
+    }
+
+    for (auto& bp : sit->second) {
+      if (!bp.hit_condition_valid) {
+        continue;
+      }
+      bool bound_primary = false;
+      int live_line = -1;
+      int min_primary_line = -1;
+      if (pit != primary_by_canon.end()) {
+        for (const auto& [prog_p, pruns] : pit->second) {
+          auto it = std::lower_bound(pruns.begin(), pruns.end(), bp.req_line,
+                                     [](const RunRef& r, int line) { return r.line < line; });
+          if (it == pruns.end()) {
+            continue;
+          }
+          int const best_p = it->line;
+          for (; it != pruns.end() && it->line == best_p; ++it) {
+            register_addr(it->prog, it->addr, bp.id);
+          }
+          bound_primary = true;
+          if (prog_p == live_primary) {
+            live_line = best_p;
+          }
+          if (min_primary_line < 0 || best_p < min_primary_line) {
+            min_primary_line = best_p;
+          }
+        }
+      }
+
+      int inc_line = -1;
+      if (iit != include_by_canon.end() && !iit->second.empty()) {
+        const auto& inc_runs = iit->second;
+        auto it = std::lower_bound(inc_runs.begin(), inc_runs.end(), bp.req_line,
+                                   [](const RunRef& r, int line) { return r.line < line; });
+        if (it != inc_runs.end()) {
+          int const best_inc = it->line;
+          for (; it != inc_runs.end() && it->line == best_inc; ++it) {
+            register_addr(it->prog, it->addr, bp.id);
+          }
+          inc_line = best_inc;
+        }
+      }
+
+      if (bound_primary) {
+        bp.verified = true;
+        bp.actual_line = (live_line >= 0) ? live_line : min_primary_line;
+      } else if (inc_line >= 0) {
+        bp.verified = true;
+        bp.actual_line = inc_line;
+      }
     }
   }
+}
+
+void rebind_source_files(const std::unordered_set<std::string>& canons,
+                         program_t* extra = nullptr, const program_t* skip = nullptr) {
+  auto& s = g_session;
+  std::unordered_set<int> remove_ids;
+  for (const std::string& canon : canons) {
+    auto sit = s.bps.find(canon);
+    if (sit == s.bps.end()) {
+      continue;
+    }
+    for (auto& bp : sit->second) {
+      remove_ids.insert(bp.id);
+      s.bp_by_id[bp.id] = &bp;
+      bp.verified = false;
+      bp.actual_line = bp.req_line;
+    }
+  }
+  unbind_ids(remove_ids);
+  for (const std::string& canon : canons) {
+    auto sit = s.bps.find(canon);
+    if (sit == s.bps.end()) {
+      continue;
+    }
+    for (auto& bp : sit->second) {
+      bp.bound_count = 0;
+    }
+  }
+  bind_source_files(canons, extra, skip);
+  invalidate_bp_cache();
   update_flags();
 }
 
-}  // namespace
-
-std::string canonical_lpc_path(const char* path) {
-  if (!path) {
-    return "";
+std::map<int, std::pair<bool, int>> snapshot_source_bp_states(
+    const std::unordered_set<std::string>& canons) {
+  auto& s = g_session;
+  std::map<int, std::pair<bool, int>> before;
+  for (const std::string& canon : canons) {
+    auto sit = s.bps.find(canon);
+    if (sit == s.bps.end()) {
+      continue;
+    }
+    for (const auto& bp : sit->second) {
+      before[bp.id] = {bp.verified, bp.verified ? bp.actual_line : bp.req_line};
+    }
   }
-  const char* p = path;
-  while (*p == '/') {
-    p++;
-  }
-  return strip_ext(p);
+  return before;
 }
 
-// DAP setBreakpoints: replace the full breakpoint set for one source file and
-// answer with the per-breakpoint verification results, in request order.
-djson set_breakpoints_request(const djson& args) {
+void collect_changed_source_bp_events(const std::unordered_set<std::string>& canons,
+                                      const std::map<int, std::pair<bool, int>>& before,
+                                      std::vector<djson>& events) {
   auto& s = g_session;
-
-  std::string client_path;
-  if (args.contains("source") && args["source"].is_object() &&
-      args["source"].contains("path") && args["source"]["path"].is_string()) {
-    client_path = args["source"]["path"].get<std::string>();
+  if (!s.attached) {
+    return;
   }
-  std::string canon = canonical_lpc_path(client_path.c_str());
-
-  struct ReqBp {
-    int line = 0;
-    std::string hit_condition;
-    std::string condition;
-    std::string log_message;
-  };
-  auto field_str = [](const djson& obj, const char* key) -> std::string {
-    if (!obj.is_object()) {
-      return std::string();
+  for (const std::string& canon : canons) {
+    auto sit = s.bps.find(canon);
+    if (sit == s.bps.end()) {
+      continue;
     }
-    auto it = obj.find(key);
-    return (it != obj.end() && it->is_string()) ? it->get<std::string>() : std::string();
-  };
-  std::vector<ReqBp> reqs;
-  if (args.contains("breakpoints") && args["breakpoints"].is_array()) {
-    for (const auto& b : args["breakpoints"]) {
-      // line MUST go through json_arg_int: a float / oversized-integer literal
-      // reaches nlohmann's static_cast<int>(float) UB, which aborts under the
-      // sanitizer/CI build and is NOT catchable by dispatch's try/catch.
-      reqs.push_back({json_arg_int(b, "line", 0), field_str(b, "hitCondition"),
-                      field_str(b, "condition"), field_str(b, "logMessage")});
-    }
-  } else if (args.contains("lines") && args["lines"].is_array()) {
-    for (const auto& l : args["lines"]) {
-      reqs.push_back({json_to_int(l, 0), "", "", ""});
-    }
-  }
-
-  s.bps.erase(canon);
-  // Parallel to the new SrcBp list: a per-entry hitCondition parse error, or
-  // empty for none. Kept separate from SrcBp itself -- it's only needed
-  // once, to build this response.
-  std::vector<std::string> hit_errs;
-  if (!canon.empty() && !reqs.empty()) {
-    auto& list = s.bps[canon];
-    for (const auto& req : reqs) {
-      SrcBp bp;
-      bp.id = s.next_bp_id++;
-      bp.req_line = req.line;
-      bp.hit_condition = req.hit_condition;
-      bp.condition = req.condition;
-      bp.log_message = req.log_message;
-      std::string op, err;
-      long n = 0;
-      bp.hit_condition_valid = parse_hit_condition(req.hit_condition, op, n, err);
-      if (bp.hit_condition_valid && (!bp.condition.empty() || !bp.log_message.empty()) &&
-          !CONFIG_INT(__RC_DEBUGGER_EVAL__)) {
-        // Both run LPC; never silently degrade one to an unconditional stop.
-        bp.hit_condition_valid = false;
-        err = "conditions and logpoints are disabled ('debugger eval : 0')";
+    for (const auto& bp : sit->second) {
+      int const line = bp.verified ? bp.actual_line : bp.req_line;
+      auto it = before.find(bp.id);
+      if (it == before.end() || it->second.first != bp.verified || it->second.second != line) {
+        events.push_back({{"reason", "changed"},
+                          {"breakpoint", {{"id", bp.id}, {"verified", bp.verified}, {"line", line}}}});
       }
-      hit_errs.push_back(bp.hit_condition_valid ? "" : err);
-      list.push_back(bp);
     }
   }
-  rebind_all();
+}
 
-  djson result = djson::array();
-  if (!canon.empty()) {
-    auto it = s.bps.find(canon);
-    if (it != s.bps.end()) {
-      for (size_t i = 0; i < it->second.size(); i++) {
-        const auto& bp = it->second[i];
-        djson entry = {{"id", bp.id},
-                       {"verified", bp.verified},
-                       {"line", bp.verified ? bp.actual_line : bp.req_line}};
-        if (i < hit_errs.size() && !hit_errs[i].empty()) {
-          entry["message"] = hit_errs[i];
+bool scan_brace_matches(const std::string& msg, size_t start, std::vector<size_t>& match_end,
+                        std::vector<bool>& dead, size_t& unclosed_dq, size_t& unclosed_sq) {
+  if (match_end[start] > start) {
+    return true;
+  }
+  if (dead[start]) {
+    return false;
+  }
+  size_t const n = msg.size();
+  std::vector<size_t> opens;
+  opens.push_back(start);
+  char quote = 0;
+  bool esc = false;
+  size_t quote_pos = n;
+  for (size_t j = start + 1; j < n && !opens.empty(); j++) {
+    char const ch = msg[j];
+    if (quote) {
+      if (esc) {
+        esc = false;
+      } else if (ch == '\\') {
+        esc = true;
+      } else if (ch == quote) {
+        quote = 0;
+      }
+      continue;
+    }
+    if (ch == '"' || ch == '\'') {
+      size_t const unclosed_bound = (ch == '"') ? unclosed_dq : unclosed_sq;
+      if (j >= unclosed_bound) {
+        for (size_t idx : opens) {
+          dead[idx] = true;
         }
-        result.push_back(entry);
+        return false;
       }
-    }
-  }
-  return djson{{"breakpoints", result}};
-}
-
-// DAP setFunctionBreakpoints: replace the whole function-breakpoint set.
-// Names are `fn` or `path::fn`; an unresolvable name stays pending (verified
-// false) and binds when a program defining it loads.
-djson set_function_breakpoints_request(const djson& args) {
-  auto& s = g_session;
-  s.fbps.clear();
-  std::vector<std::string> errs;
-  if (args.contains("breakpoints") && args["breakpoints"].is_array()) {
-    auto field_str = [](const djson& obj, const char* key) -> std::string {
-      if (!obj.is_object()) {
-        return std::string();
-      }
-      auto it = obj.find(key);
-      return (it != obj.end() && it->is_string()) ? it->get<std::string>() : std::string();
-    };
-    for (const auto& b : args["breakpoints"]) {
-      FuncBp fb;
-      fb.name = field_str(b, "name");
-      size_t const sep = fb.name.rfind("::");
-      if (sep != std::string::npos) {
-        fb.path = canonical_lpc_path(fb.name.substr(0, sep).c_str());
-        fb.fn = fb.name.substr(sep + 2);
+      quote = ch;
+      quote_pos = j;
+    } else if (ch == '{') {
+      if (match_end[j] > j) {
+        j = match_end[j] - 1;
+      } else if (dead[j]) {
+        for (size_t idx : opens) {
+          dead[idx] = true;
+        }
+        return false;
       } else {
-        fb.fn = fb.name;
+        opens.push_back(j);
       }
-      fb.bp.id = s.next_bp_id++;
-      fb.bp.hit_condition = field_str(b, "hitCondition");
-      fb.bp.condition = field_str(b, "condition");
-      std::string op, err;
-      long n = 0;
-      fb.bp.hit_condition_valid = parse_hit_condition(fb.bp.hit_condition, op, n, err);
-      if (fb.bp.hit_condition_valid && !fb.bp.condition.empty() && !CONFIG_INT(__RC_DEBUGGER_EVAL__)) {
-        fb.bp.hit_condition_valid = false;
-        err = "conditions are disabled ('debugger eval : 0')";
-      }
-      if (fb.fn.empty()) {
-        fb.bp.hit_condition_valid = false;  // nothing to bind: permanently unverified
-        err = "expected a function name, or path::function";
-      }
-      errs.push_back(fb.bp.hit_condition_valid ? "" : err);
-      s.fbps.push_back(std::move(fb));
+    } else if (ch == '}') {
+      size_t const open_idx = opens.back();
+      opens.pop_back();
+      match_end[open_idx] = j + 1;
     }
   }
-  rebind_all();
-  djson result = djson::array();
-  for (size_t i = 0; i < s.fbps.size(); i++) {
-    djson entry = {{"id", s.fbps[i].bp.id}, {"verified", s.fbps[i].bp.verified}};
-    if (!errs[i].empty()) {
-      entry["message"] = errs[i];
+  if (!opens.empty()) {
+    for (size_t idx : opens) {
+      dead[idx] = true;
     }
-    result.push_back(entry);
+    if (quote == '"' && quote_pos < unclosed_dq) {
+      unclosed_dq = quote_pos;
+    } else if (quote == '\'' && quote_pos < unclosed_sq) {
+      unclosed_sq = quote_pos;
+    }
+    return false;
   }
-  return djson{{"breakpoints", result}};
+  return true;
 }
-
-bool is_function_breakpoint(int bp_id) {
-  for (const auto& fb : g_session.fbps) {
-    if (fb.bp.id == bp_id) {
-      return true;
-    }
-  }
-  return false;
-}
-
-namespace {
 
 // A logpoint message as an LPC template literal: `{expr}` interpolates,
-// `{{`/`}}` escape literal braces, and everything else is literal text
-// (backtick, backslash and $ escaped; a newline kept as \n, since a raw one
-// inside a template literal collapses).
+// `{{`/`}}` escape literal braces, and everything else is literal text.
 std::string logpoint_expression(const std::string& msg) {
+  size_t const n = msg.size();
+  std::vector<size_t> match_end(n, 0);
+  std::vector<bool> dead(n, false);
+  size_t unclosed_dq = n;
+  size_t unclosed_sq = n;
+
   std::string e = "`";
-  for (size_t i = 0; i < msg.size(); i++) {
+  for (size_t i = 0; i < n; i++) {
     char const c = msg[i];
     if (c == '{') {
-      if (i + 1 < msg.size() && msg[i + 1] == '{') {
+      if (i + 1 < n && msg[i + 1] == '{') {
         e += '{';
         i++;
         continue;
       }
-      int depth = 1;
-      size_t j = i + 1;
-      char quote = 0;
-      bool esc = false;
-      while (j < msg.size() && depth > 0) {
-        char const ch = msg[j];
-        if (quote) {
-          if (esc) {
-            esc = false;
-          } else if (ch == '\\') {
-            esc = true;
-          } else if (ch == quote) {
-            quote = 0;
-          }
-        } else {
-          if (ch == '"' || ch == '\'') {
-            quote = ch;
-          } else if (ch == '{') {
-            depth++;
-          } else if (ch == '}') {
-            depth--;
-          }
-        }
-        j++;
-      }
-      if (depth == 0) {
-        e += "${" + msg.substr(i + 1, j - i - 2) + "}";
-        i = j - 1;
+      if (scan_brace_matches(msg, i, match_end, dead, unclosed_dq, unclosed_sq) &&
+          match_end[i] > i + 1) {
+        e += "${";
+        e.append(msg, i + 1, match_end[i] - i - 2);
+        e += '}';
+        i = match_end[i] - 1;
         continue;
       }
-    } else if (c == '}' && i + 1 < msg.size() && msg[i + 1] == '}') {
+    } else if (c == '}' && i + 1 < n && msg[i + 1] == '}') {
       e += '}';
       i++;
       continue;
@@ -550,37 +619,310 @@ std::string logpoint_expression(const std::string& msg) {
 
 }  // namespace
 
+std::string canonical_lpc_path(const char* path) {
+  if (!path) {
+    return "";
+  }
+  std::string const stripped = strip_client_root_prefix(path);
+  std::string_view sv(stripped);
+  while (!sv.empty() && sv.front() == '/') {
+    sv.remove_prefix(1);
+  }
+  return std::string(strip_ext_view(sv));
+}
+
+// DAP setBreakpoints: replace the full breakpoint set for one source file and
+// answer with the per-breakpoint verification results, in request order.
+djson set_breakpoints_request(const djson& args) {
+  auto& s = g_session;
+
+  std::string client_path;
+  int src_ref = 0;
+  if (args.contains("source") && args["source"].is_object()) {
+    client_path = json_str(args["source"], "path", "");
+    if (client_path.empty()) {
+      src_ref = json_arg_int(args["source"], "sourceReference", 0);
+    }
+  }
+  if (client_path.empty() && src_ref > 0) {
+    auto it = s.ref_sources.find(src_ref);
+    if (it != s.ref_sources.end()) {
+      client_path = it->second;
+    }
+  }
+  std::string const canon = canonical_lpc_path(client_path.c_str());
+
+  struct ReqBp {
+    int line = 0;
+    std::string hit_condition;
+    std::string condition;
+    std::string log_message;
+  };
+  std::vector<ReqBp> reqs;
+  if (args.contains("breakpoints") && args["breakpoints"].is_array()) {
+    for (const auto& b : args["breakpoints"]) {
+      reqs.push_back({json_arg_int(b, "line", 0), json_str(b, "hitCondition"),
+                      json_str(b, "condition"), json_str(b, "logMessage")});
+    }
+  } else if (args.contains("lines") && args["lines"].is_array()) {
+    for (const auto& l : args["lines"]) {
+      reqs.push_back({json_to_int(l, 0), "", "", ""});
+    }
+  }
+
+  if (canon.empty()) {
+    djson result = djson::array();
+    for (const auto& req : reqs) {
+      result.push_back({{"verified", false}, {"line", req.line}, {"message", "unknown source"}});
+    }
+    return djson{{"breakpoints", std::move(result)}};
+  }
+
+  std::unordered_set<int> old_ids;
+  if (auto old_it = s.bps.find(canon); old_it != s.bps.end()) {
+    for (const auto& bp : old_it->second) {
+      old_ids.insert(bp.id);
+      s.bp_by_id.erase(bp.id);
+    }
+  }
+  unbind_ids(old_ids);
+  s.bps.erase(canon);
+
+  size_t total_other = s.fbps.size();
+  for (const auto& [k, existing] : s.bps) {
+    total_other += existing.size();
+  }
+  size_t const cap_remaining =
+      total_other < kMaxTotalBreakpoints ? (kMaxTotalBreakpoints - total_other) : 0;
+  size_t const file_cap = std::min(kMaxBreakpointsPerFile, cap_remaining);
+  size_t const accepted = std::min(reqs.size(), file_cap);
+
+  std::vector<std::string> hit_errs;
+  if (accepted > 0) {
+    auto& list = s.bps[canon];
+    list.reserve(accepted);
+    for (size_t i = 0; i < accepted; i++) {
+      const auto& req = reqs[i];
+      SrcBp bp;
+      bp.id = s.next_bp_id++;
+      bp.req_line = req.line;
+      bp.actual_line = req.line;
+      bp.canon = canon;
+      bp.is_function = false;
+      std::string err;
+      if (req.hit_condition.size() > kMaxHitConditionBytes) {
+        bp.hit_condition_valid = false;
+        err = "hitCondition exceeds maximum length";
+      } else if (req.condition.size() > kMaxBpExprBytes) {
+        bp.hit_condition_valid = false;
+        err = "condition exceeds maximum length";
+      } else if (req.log_message.size() > kMaxBpExprBytes) {
+        bp.hit_condition_valid = false;
+        err = "logMessage exceeds maximum length";
+      } else {
+        bp.hit_condition = req.hit_condition;
+        bp.condition = req.condition;
+        bp.log_message = req.log_message;
+        bp.hit_condition_valid = parse_hit_condition(bp.hit_condition, bp.hit_op, bp.hit_n, err);
+        if (bp.hit_condition_valid && (!bp.condition.empty() || !bp.log_message.empty()) &&
+            !CONFIG_INT(__RC_DEBUGGER_EVAL__)) {
+          bp.hit_condition_valid = false;
+          err = "conditions and logpoints are disabled ('debugger eval : 0')";
+        }
+        if (bp.hit_condition_valid && !bp.log_message.empty()) {
+          bp.compiled_log_expr = logpoint_expression(bp.log_message);
+        }
+      }
+      hit_errs.push_back(bp.hit_condition_valid ? "" : err);
+      list.push_back(std::move(bp));
+    }
+    for (auto& bp : list) {
+      s.bp_by_id[bp.id] = &bp;
+    }
+  }
+  bind_source_files({canon});
+  invalidate_bp_cache();
+  update_flags();
+
+  djson result = djson::array();
+  if (accepted > 0) {
+    auto it = s.bps.find(canon);
+    if (it != s.bps.end()) {
+      for (size_t i = 0; i < it->second.size(); i++) {
+        const auto& bp = it->second[i];
+        djson entry = {{"id", bp.id},
+                       {"verified", bp.verified},
+                       {"line", bp.verified ? bp.actual_line : bp.req_line}};
+        if (i < hit_errs.size() && !hit_errs[i].empty()) {
+          entry["message"] = hit_errs[i];
+        }
+        result.push_back(std::move(entry));
+      }
+    }
+  }
+  for (size_t i = accepted; i < reqs.size(); i++) {
+    result.push_back({{"verified", false},
+                      {"line", reqs[i].line},
+                      {"message", "breakpoint limit exceeded"}});
+  }
+  return djson{{"breakpoints", std::move(result)}};
+}
+
+// DAP setFunctionBreakpoints: replace the whole function-breakpoint set.
+djson set_function_breakpoints_request(const djson& args) {
+  auto& s = g_session;
+  std::unordered_set<int> old_ids;
+  for (const auto& fb : s.fbps) {
+    old_ids.insert(fb.bp.id);
+    s.bp_by_id.erase(fb.bp.id);
+  }
+  unbind_ids(old_ids);
+  s.fbps.clear();
+  s.fbps_by_fn.clear();
+
+  size_t total_src = 0;
+  for (const auto& [k, list] : s.bps) {
+    total_src += list.size();
+  }
+  size_t const cap = total_src < kMaxTotalBreakpoints ? (kMaxTotalBreakpoints - total_src) : 0;
+
+  std::vector<std::string> errs;
+  size_t overflow_count = 0;
+  if (args.contains("breakpoints") && args["breakpoints"].is_array()) {
+    size_t const req_n = args["breakpoints"].size();
+    s.fbps.reserve(std::min(req_n, cap));
+    for (const auto& b : args["breakpoints"]) {
+      if (s.fbps.size() >= cap) {
+        overflow_count++;
+        continue;
+      }
+      FuncBp fb;
+      fb.bp.id = s.next_bp_id++;
+      fb.bp.is_function = true;
+      std::string raw_name = json_str(b, "name");
+      std::string raw_hit = json_str(b, "hitCondition");
+      std::string raw_cond = json_str(b, "condition");
+      std::string err;
+      if (raw_name.size() > kMaxFuncBpNameBytes) {
+        fb.bp.hit_condition_valid = false;
+        err = "function breakpoint name exceeds maximum length";
+      } else if (raw_hit.size() > kMaxHitConditionBytes) {
+        fb.bp.hit_condition_valid = false;
+        err = "hitCondition exceeds maximum length";
+      } else if (raw_cond.size() > kMaxBpExprBytes) {
+        fb.bp.hit_condition_valid = false;
+        err = "condition exceeds maximum length";
+      } else {
+        fb.name = std::move(raw_name);
+        size_t const sep = fb.name.rfind("::");
+        if (sep != std::string::npos) {
+          fb.path = canonical_lpc_path(fb.name.substr(0, sep).c_str());
+          fb.fn = fb.name.substr(sep + 2);
+        } else {
+          fb.fn = fb.name;
+        }
+        fb.bp.hit_condition = std::move(raw_hit);
+        fb.bp.condition = std::move(raw_cond);
+        fb.bp.hit_condition_valid =
+            parse_hit_condition(fb.bp.hit_condition, fb.bp.hit_op, fb.bp.hit_n, err);
+        if (fb.bp.hit_condition_valid && !fb.bp.condition.empty() &&
+            !CONFIG_INT(__RC_DEBUGGER_EVAL__)) {
+          fb.bp.hit_condition_valid = false;
+          err = "conditions are disabled ('debugger eval : 0')";
+        }
+        if (fb.fn.empty()) {
+          fb.bp.hit_condition_valid = false;
+          err = "expected a function name, or path::function";
+        }
+      }
+      errs.push_back(fb.bp.hit_condition_valid ? "" : err);
+      s.fbps.push_back(std::move(fb));
+    }
+  }
+  for (size_t k = 0; k < s.fbps.size(); k++) {
+    s.bp_by_id[s.fbps[k].bp.id] = &s.fbps[k].bp;
+    if (s.fbps[k].bp.hit_condition_valid && !s.fbps[k].fn.empty()) {
+      s.fbps_by_fn[s.fbps[k].fn].push_back(k);
+    }
+  }
+  if (!s.fbps_by_fn.empty()) {
+    std::unordered_set<program_t*> progs;
+    collect_programs(progs, nullptr, nullptr);
+    for (program_t* p : progs) {
+      bind_fbps_in_program(p, nullptr);
+    }
+  }
+  invalidate_bp_cache();
+  update_flags();
+
+  djson result = djson::array();
+  for (size_t i = 0; i < s.fbps.size(); i++) {
+    djson entry = {{"id", s.fbps[i].bp.id}, {"verified", s.fbps[i].bp.verified}};
+    if (!errs[i].empty()) {
+      entry["message"] = errs[i];
+    }
+    result.push_back(std::move(entry));
+  }
+  for (size_t i = 0; i < overflow_count; i++) {
+    result.push_back({{"verified", false}, {"message", "breakpoint limit exceeded"}});
+  }
+  return djson{{"breakpoints", std::move(result)}};
+}
+
+bool is_function_breakpoint(int bp_id) {
+  auto it = g_session.bp_by_id.find(bp_id);
+  return it != g_session.bp_by_id.end() && it->second && it->second->is_function;
+}
+
 BpAction breakpoint_hit(int bp_id, std::string& err) {
   auto& s = g_session;
   auto it = s.bp_by_id.find(bp_id);
   if (it == s.bp_by_id.end() || !it->second) {
     return BpAction::kStop;  // shouldn't happen; fail open rather than never stopping
   }
-  SrcBp& bp = *it->second;
-  if (!bp.condition.empty()) {
+  // Copy fields locally before evaluate_in_frame(), which can run LPC or
+  // overflow outq -> close_client_now() -> breakpoints_clear_all().
+  std::string const cond = it->second->condition;
+  std::string const log_msg = it->second->log_message;
+  std::string log_expr = it->second->compiled_log_expr;
+  bool const was_attached = s.attached;
+
+  if (!cond.empty()) {
     svalue_t v{};
-    if (!evaluate_in_frame(0, bp.condition, &v, err)) {
-      err = "breakpoint condition `" + bp.condition + "`: " + err;
+    if (!evaluate_in_frame(0, cond, &v, err)) {
+      err = "breakpoint condition `" + cond + "`: " + err;
       return BpAction::kStopError;
     }
     bool const holds = lpc_value_is_true(&v);
     free_svalue(&v, "breakpoint condition");
+    if (was_attached && !s.attached) {
+      return BpAction::kSkip;
+    }
     if (!holds) {
       return BpAction::kSkip;
     }
   }
-  if (!breakpoint_hit_should_stop(bp_id)) {  // counts the hit
+  if (!s.bp_by_id.count(bp_id)) {
     return BpAction::kSkip;
   }
-  if (!bp.log_message.empty()) {
+  if (!breakpoint_hit_should_stop(bp_id)) {
+    return BpAction::kSkip;
+  }
+  if (!log_msg.empty()) {
+    if (log_expr.empty()) {
+      log_expr = logpoint_expression(log_msg);
+    }
     svalue_t v{};
-    if (!evaluate_in_frame(0, logpoint_expression(bp.log_message), &v, err)) {
-      err = "logpoint `" + bp.log_message + "`: " + err;
+    if (!evaluate_in_frame(0, log_expr, &v, err)) {
+      err = "logpoint `" + log_msg + "`: " + err;
       return BpAction::kStopError;
     }
     std::string line =
         v.type == T_STRING ? std::string(v.u.string, SVALUE_STRLEN(&v)) : std::string("?");
     free_svalue(&v, "logpoint");
+    if (was_attached && !s.attached) {
+      return BpAction::kSkip;
+    }
     send_event("output", {{"category", "console"}, {"output", line + "\n"}});
     return BpAction::kSkip;
   }
@@ -591,114 +933,234 @@ bool breakpoint_hit_should_stop(int bp_id) {
   auto& s = g_session;
   auto it = s.bp_by_id.find(bp_id);
   if (it == s.bp_by_id.end() || !it->second) {
-    return true;  // shouldn't happen; fail open rather than silently never stopping
+    return true;
   }
   SrcBp& bp = *it->second;
   bp.hit_count++;
   if (bp.hit_condition.empty()) {
     return true;
   }
-  std::string op, err;
-  long n = 0;
-  // Re-parses rather than caching the parsed op/n on SrcBp: this only runs
-  // when `pc` already matched a registered breakpoint address, i.e. it's
-  // already off the per-instruction hot path, so the cost is negligible
-  // and one grammar (parse_hit_condition) stays the single source of truth
-  // for both validation (setBreakpoints) and evaluation (here).
-  if (!parse_hit_condition(bp.hit_condition, op, n, err)) {
-    return true;  // shouldn't happen: a bad condition never gets an address registered
+  if (bp.hit_op == HitOp::kUnparsed) {
+    std::string err;
+    if (!parse_hit_condition(bp.hit_condition, bp.hit_op, bp.hit_n, err)) {
+      return true;
+    }
   }
-  int count = bp.hit_count;
-  if (op == ">=") return count >= n;
-  if (op == ">") return count > n;
-  if (op == "<=") return count <= n;
-  if (op == "<") return count < n;
-  if (op == "==") return count == n;
-  if (op == "!=") return count != n;
-  if (op == "%") return n != 0 && (count % n) == 0;
-  return true;
+  int64_t const count = bp.hit_count;
+  int64_t const n = bp.hit_n;
+  switch (bp.hit_op) {
+    case HitOp::kGe:
+      return count >= n;
+    case HitOp::kGt:
+      return count > n;
+    case HitOp::kLe:
+      return count <= n;
+    case HitOp::kLt:
+      return count < n;
+    case HitOp::kEq:
+      return count == n;
+    case HitOp::kNe:
+      return count != n;
+    case HitOp::kMod:
+      return n != 0 && (count % n) == 0;
+    default:
+      return true;
+  }
 }
 
 void breakpoints_on_program_loaded(program_t* prog) {
   auto& s = g_session;
-  if ((s.bps.empty() && s.fbps.empty()) || !prog) {
+  if ((s.bps.empty() && s.fbps_by_fn.empty()) || !prog) {
     return;
   }
-  // Only rebind when the new program involves a breakpointed file or defines
-  // a function a function breakpoint names (a full rebind walks every live
-  // program, so skipping the irrelevant loads matters at boot).
-  bool relevant = false;
-  for (const auto& [canon, list] : s.bps) {
-    if (!file_ids_for(prog, canon).empty()) {
-      relevant = true;
-      break;
+
+  std::vector<djson> changed_events;
+  bind_fbps_in_program(prog, &changed_events);
+
+  std::string_view const prog_canon = strip_ext_view(prog->filename ? prog->filename : "");
+  std::map<std::string, std::vector<RunRef>> matched_src;
+  if (!s.bps.empty()) {
+    scan_program_runs(prog, [&s, &matched_src](const std::string& key) -> std::vector<RunRef>* {
+      auto sit = s.bps.find(key);
+      if (sit == s.bps.end()) {
+        return nullptr;
+      }
+      for (const auto& bp : sit->second) {
+        if (bp.hit_condition_valid) {
+          return &matched_src[key];
+        }
+      }
+      return nullptr;
+    });
+  }
+
+  std::unordered_set<std::string> rebind_canons;
+  for (auto& [canon, pruns] : matched_src) {
+    std::sort(pruns.begin(), pruns.end(), [](const RunRef& a, const RunRef& b) {
+      return a.line < b.line;
+    });
+    if (canon == prog_canon) {
+      continue;  // Primary files bind per-generation without clearing existing generations.
     }
-  }
-  for (size_t k = 0; !relevant && k < s.fbps.size(); k++) {
-    relevant = defined_function_index(prog, s.fbps[k]) >= 0;
-  }
-  if (!relevant) {
-    return;
-  }
-  // Snapshot what the client was last told, so every breakpoint whose
-  // binding changes gets a DAP `breakpoint` event: pending -> verified when
-  // its file first loads, and a moved (or vanished) line when a hot reload
-  // (recompile_object()) changes the code under it.
-  std::map<int, std::pair<bool, int>> before;
-  for (const auto& [canon, list] : s.bps) {
-    for (const auto& bp : list) {
-      before[bp.id] = {bp.verified, bp.verified ? bp.actual_line : bp.req_line};
+    auto bit = s.bps.find(canon);
+    if (bit == s.bps.end()) {
+      continue;
     }
-  }
-  for (const auto& fb : s.fbps) {
-    before[fb.bp.id] = {fb.bp.verified, 0};
-  }
-  rebind_all(prog);
-  if (!s.attached) {
-    return;
-  }
-  for (const auto& [canon, list] : s.bps) {
-    for (const auto& bp : list) {
-      int const line = bp.verified ? bp.actual_line : bp.req_line;
-      auto const& was = before[bp.id];
-      if (was.first != bp.verified || was.second != line) {
-        send_event("breakpoint",
-                   {{"reason", "changed"},
-                    {"breakpoint", {{"id", bp.id}, {"verified", bp.verified}, {"line", line}}}});
+    for (const auto& bp : bit->second) {
+      if (!bp.hit_condition_valid || !bp.verified) {
+        continue;
+      }
+      auto it = std::lower_bound(pruns.begin(), pruns.end(), bp.req_line,
+                                 [](const RunRef& r, int line) { return r.line < line; });
+      if (it != pruns.end() && it->line < bp.actual_line) {
+        rebind_canons.insert(canon);
+        break;
       }
     }
   }
-  for (const auto& fb : s.fbps) {
-    if (before[fb.bp.id].first != fb.bp.verified) {
-      send_event("breakpoint",
-                 {{"reason", "changed"},
-                  {"breakpoint", {{"id", fb.bp.id}, {"verified", fb.bp.verified}}}});
+
+  if (!rebind_canons.empty()) {
+    auto before = snapshot_source_bp_states(rebind_canons);
+    rebind_source_files(rebind_canons, prog, nullptr);
+    collect_changed_source_bp_events(rebind_canons, before, changed_events);
+  }
+
+  for (const auto& [canon, pruns] : matched_src) {
+    if (rebind_canons.count(canon)) {
+      continue;
     }
+    auto bit = s.bps.find(canon);
+    if (bit == s.bps.end()) {
+      continue;
+    }
+    bool const is_primary = (canon == prog_canon);
+    for (auto& bp : bit->second) {
+      if (!bp.hit_condition_valid) {
+        continue;
+      }
+      auto it = std::lower_bound(pruns.begin(), pruns.end(), bp.req_line,
+                                 [](const RunRef& r, int line) { return r.line < line; });
+      if (it == pruns.end()) {
+        continue;
+      }
+      int const best = it->line;
+      if (!is_primary && bp.verified && best != bp.actual_line) {
+        continue;  // Keep the earlier (closer) binding; rebind_source_files handles removal if needed.
+      }
+      bool const was_verified = bp.verified;
+      int const prev_line = was_verified ? bp.actual_line : bp.req_line;
+      bp.verified = true;
+      bp.actual_line = best;
+      for (; it != pruns.end() && it->line == best; ++it) {
+        register_addr(prog, it->addr, bp.id);
+      }
+      if ((!was_verified || prev_line != best) && s.attached) {
+        changed_events.push_back(
+            {{"reason", "changed"},
+             {"breakpoint", {{"id", bp.id}, {"verified", true}, {"line", bp.actual_line}}}});
+      }
+    }
+  }
+
+  invalidate_bp_cache();
+  update_flags();
+  for (auto& ev : changed_events) {
+    if (!s.attached) {
+      break;
+    }
+    send_event("breakpoint", std::move(ev));
   }
 }
 
 void breakpoints_on_program_freed(program_t* prog) {
   auto& s = g_session;
-  auto it = s.bp_by_prog.find(prog);
-  if (it == s.bp_by_prog.end()) {
+  auto pit = s.bp_by_prog.find(prog);
+  if (pit == s.bp_by_prog.end()) {
     return;
   }
-  // The program's bytecode is about to be freed: drop its addresses NOW.
-  // Verification state is refreshed lazily on the next load/setBreakpoints.
-  for (char* addr : it->second) {
-    s.bp_addrs.erase(addr);
+
+  std::vector<char*> addrs = std::move(pit->second.addrs);
+  s.bp_by_prog.erase(pit);
+
+  std::unordered_set<int> dropped_ids;
+  for (char* addr : addrs) {
+    auto ait = s.bp_addrs.find(addr);
+    if (ait == s.bp_addrs.end()) {
+      continue;
+    }
+    for (int id : ait->second) {
+      auto bpit = s.bp_by_id.find(id);
+      if (bpit != s.bp_by_id.end() && bpit->second) {
+        if (--bpit->second->bound_count <= 0) {
+          bpit->second->bound_count = 0;
+          dropped_ids.insert(id);
+        }
+      }
+    }
+    s.bp_addrs.erase(ait);
   }
-  s.bp_by_prog.erase(it);
+
+  std::unordered_set<std::string> affected_canons;
+  std::vector<int> zero_fbp_ids;
+  for (int id : dropped_ids) {
+    auto bpit = s.bp_by_id.find(id);
+    if (bpit == s.bp_by_id.end() || !bpit->second) {
+      continue;
+    }
+    if (bpit->second->is_function) {
+      zero_fbp_ids.push_back(id);
+    } else if (!bpit->second->canon.empty()) {
+      affected_canons.insert(bpit->second->canon);
+    }
+  }
+
+  if (prog->filename) {
+    std::string const prog_canon(strip_ext_view(prog->filename));
+    if (!prog_canon.empty() && s.bps.count(prog_canon)) {
+      object_t* live_ob = ObjectTable::instance().find(prog_canon);
+      if (!(live_ob && !(live_ob->flags & O_DESTRUCTED) && live_ob->prog &&
+            live_ob->prog != prog)) {
+        affected_canons.insert(prog_canon);
+      }
+    }
+  }
+
+  std::vector<djson> events;
+  if (!affected_canons.empty()) {
+    auto before = snapshot_source_bp_states(affected_canons);
+    rebind_source_files(affected_canons, nullptr, prog);
+    collect_changed_source_bp_events(affected_canons, before, events);
+  }
+
+  for (int id : zero_fbp_ids) {
+    auto bpit = s.bp_by_id.find(id);
+    if (bpit != s.bp_by_id.end() && bpit->second && bpit->second->verified) {
+      bpit->second->verified = false;
+      if (s.attached) {
+        events.push_back(
+            {{"reason", "changed"}, {"breakpoint", {{"id", id}, {"verified", false}}}});
+      }
+    }
+  }
+  invalidate_bp_cache();
   update_flags();
+  for (auto& ev : events) {
+    if (!s.attached) {
+      break;
+    }
+    send_event("breakpoint", std::move(ev));
+  }
 }
 
 void breakpoints_clear_all() {
   auto& s = g_session;
   s.bps.clear();
   s.fbps.clear();
+  s.fbps_by_fn.clear();
   s.bp_addrs.clear();
   s.bp_by_prog.clear();
   s.bp_by_id.clear();
+  invalidate_bp_cache();
   update_flags();
 }
 

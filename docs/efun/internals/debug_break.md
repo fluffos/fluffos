@@ -13,7 +13,7 @@ title: internals / debug_break
 
 ### DESCRIPTION
 
-    Pauses the VM at the next executed instruction when a WebSocket LPC
+    Pauses the VM at the next executed instruction when an LPC
     debugger client is attached, equivalent to hitting a manually-set
     breakpoint at this line. The attached debugger receives a `stopped`
     event and can inspect the call stack, local variables, and object
@@ -23,7 +23,7 @@ title: internals / debug_break
     to leave in shipped mudlib code, the same way JavaScript's `debugger;`
     statement is safe in shipped browser code.
 
-    See the [WebSocket LPC Debugger](/concepts/general/debugger)
+    See the [LPC Debugger](/concepts/general/debugger)
     guide for how to enable the debugger (`debugger port` in the config
     file).
 

@@ -1,41 +1,37 @@
 // Read-only inspection: stack frames, scopes, variables, loaded sources,
-// object/file browsing.  Frame walking mirrors dump_trace()/get_svalue_trace()
-// (src/vm/internal/trace.cc): the TOP frame's live registers are the globals
-// (current_prog/current_object/pc/fp); every lower frame at csp entry `p`
-// reads its registers from p[1], because push_control_stack() saves the
-// CALLER's state.
-//
-// While the VM is stopped nothing can mutate or free LPC values, so variable
-// handles borrow raw pointers; the table is cleared on resume (debug_server),
-// which is what DAP specifies for variablesReference lifetimes anyway.
+// object/file browsing, expression evaluation, and disassembly.
 
 #include "base/std.h"
 
-#include <dirent.h>
-#include <sys/stat.h>
-
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <sstream>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
+#include "ghc/filesystem.hpp"
+
+#include "vm/internal/apply.h"
+#include "vm/internal/base/interpret.h"
 #include "vm/internal/base/machine.h"
 #include "vm/internal/base/mapping.h"
-#include "vm/internal/base/promise.h"  // parked coroutines (coroutine threads)
-#include "vm/internal/simulate.h"
-#include "vm/internal/otable.h"
+#include "vm/internal/base/promise.h"
+#include "vm/internal/base/value.h"
+#include "vm/internal/base/vm_stack.h"
 #include "vm/internal/eval_limit.h"
-#include "vm/internal/base/vm_stack.h"  // sp, push_svalue
-#include "vm/internal/base/value.h"     // vm::Value
-#include "vm/internal/apply.h"          // ORIGIN_DRIVER
-#include "vm/internal/master.h"         // master_ob
-#include "compiler/internal/compiler.h"  // compile_file, g_compile, compiler_diags
-#include "compiler/internal/disassembler.h"  // disassemble_program_rows
+#include "vm/internal/master.h"
+#include "vm/internal/otable.h"
+#include "vm/internal/simul_efun.h"
+#include "vm/internal/simulate.h"
+#include "compiler/internal/compiler.h"
+#include "compiler/internal/disassembler.h"
+#include "compiler/internal/lexer.h"
 
 #include "debugger/debug_hook.h"
 #include "debugger/debugger.h"
@@ -46,42 +42,126 @@ extern int stack_in_use_as_temporary;  // interpret.cc (foreach temporaries)
 
 namespace dbg {
 
+namespace fs = ghc::filesystem;
+
 namespace {
 
 constexpr size_t kStringPreviewCap = 200;
 constexpr int kDefaultPage = 1000;
 constexpr size_t kMaxSourceBytes = 2u << 20;
 
-// Half-open page end for a [start, end) paging loop over a container of `size`
-// elements. The DAP `variables` request carries client-controlled `start`/
-// `count` ints straight from JSON; a negative `start` (e.g. {"start":-1}) would
-// otherwise drive the render loops below to index BEFORE element 0 -- an
-// out-of-bounds read whose bytes get serialized straight back to the client --
-// and a huge `start` would overflow `start + count` (signed UB). Callers must
-// pass an already-non-negative `start` (clamp via the sibling helper); this
-// computes `end` in wide arithmetic so it never exceeds `size` and never
-// overflows.
 inline int page_end(int size, int start, int count) {
-  long long e = static_cast<long long>(start) + count;
-  long long lim = static_cast<long long>(size);
+  long long const e = static_cast<long long>(start) + count;
+  long long const lim = static_cast<long long>(size);
   return static_cast<int>(e < lim ? e : lim);
 }
 
-// Clamp a client-supplied paging `start` to a sane non-negative value.
 inline int page_start(int start) { return start < 0 ? 0 : start; }
 
+fs::path mudlib_root_canonical() {
+  std::error_code ec;
+  fs::path cwd = fs::current_path(ec);
+  if (ec) {
+    return fs::path();
+  }
+  fs::path can = fs::canonical(cwd, ec);
+  return ec ? cwd : can;
+}
+
+bool is_within_root(const fs::path& root, const fs::path& cand) {
+  if (root.empty()) {
+    return false;
+  }
+  auto rit = root.begin();
+  auto cit = cand.begin();
+  for (; rit != root.end(); ++rit, ++cit) {
+    if (cit == cand.end() || *rit != *cit) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool prefix_eq(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+#ifdef _WIN32
+  for (size_t i = 0; i < a.size(); i++) {
+    if (tolower(static_cast<unsigned char>(a[i])) != tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+#else
+  if (a.size() >= 2 && isalpha(static_cast<unsigned char>(a[0])) && a[1] == ':' &&
+      (a.size() == 2 || a[2] == '/')) {
+    return tolower(static_cast<unsigned char>(a[0])) == tolower(static_cast<unsigned char>(b[0])) &&
+           a.substr(1) == b.substr(1);
+  }
+  return a == b;
+#endif
+}
+
+bool try_strip_dir_prefix(std::string_view norm, std::string_view prefix, std::string& out) {
+  while (prefix.size() > 1 && prefix.back() == '/') {
+    prefix.remove_suffix(1);
+  }
+  if (prefix.empty() || prefix == "/" || norm.size() < prefix.size()) {
+    return false;
+  }
+  if (!prefix_eq(norm.substr(0, prefix.size()), prefix)) {
+    return false;
+  }
+  if (norm.size() == prefix.size()) {
+    out = "/";
+    return true;
+  }
+  if (norm[prefix.size()] == '/') {
+    out = std::string(norm.substr(prefix.size()));
+    return true;
+  }
+  return false;
+}
+
+djson source_json_for(const char* file) {
+  std::string rel = (file && *file) ? file : "";
+  while (!rel.empty() && rel.front() == '/') {
+    rel.erase(0, 1);
+  }
+  size_t const slash = rel.rfind('/');
+  std::string const base = slash == std::string::npos ? rel : rel.substr(slash + 1);
+  auto& s = g_session;
+  if (!s.local_root.empty()) {
+    std::string out_path = s.local_root == "/" ? ("/" + rel) : (s.local_root + "/" + rel);
+    return djson{{"name", base}, {"path", std::move(out_path)}};
+  }
+  std::string const mud_path = "/" + rel;
+  auto it = s.source_refs.find(mud_path);
+  if (it != s.source_refs.end()) {
+    return djson{{"name", base}, {"path", mud_path}, {"sourceReference", it->second}};
+  }
+  if (s.source_refs.size() >= kMaxSourceRefs) {
+    return djson{{"name", base}, {"path", mud_path}};
+  }
+  int const ref = s.next_source_ref++;
+  s.source_refs.emplace(mud_path, ref);
+  s.ref_sources[ref] = mud_path;
+  return djson{{"name", base}, {"path", mud_path}, {"sourceReference", ref}};
+}
+
 // A frame to inspect: a live control-stack frame, or the single saved frame
-// of a parked async function (a coroutine thread, DESIGN.md 18.4). Filled in
-// place by get_frame() and never copied -- for a coroutine `entry` points at
-// `synth`, this struct's own synthetic control-stack entry.
+// of a parked async function (a coroutine thread, DESIGN.md 18.4).
 struct FrameRegs {
-  control_stack_t* entry = nullptr;  // identity: framekind + fr live here
-  program_t* prog = nullptr;         // live registers of this frame:
+  control_stack_t* entry = nullptr;
+  program_t* prog = nullptr;
   object_t* ob = nullptr;
   char* pc_ = nullptr;
   svalue_t* fp_ = nullptr;
   bool top = false;
-  int nslots = INT_MAX;  // valid slots at fp_ (a parked frame saved only so many)
+  bool pre_fetch = false;
+  int var_offset = 0;
+  int nslots = INT_MAX;
   control_stack_t synth{};
   FrameRegs() = default;
   FrameRegs(const FrameRegs&) = delete;
@@ -93,6 +173,48 @@ lpc_coroutine_t* coroutine_for_tid(int tid) {
   return it == g_session.tid_coros.end() ? nullptr : find_parked_coroutine(it->second);
 }
 
+const control_stack_t* enclosing_func_entry(const FrameRegs& f) {
+  const control_stack_t* p = f.entry;
+  if (p && p >= &control_stack[0] && p <= csp && frame_kind(p->framekind) == FRAME_CATCH) {
+    while (p > &control_stack[0] && frame_kind(p->framekind) == FRAME_CATCH) {
+      p--;
+    }
+  }
+  return p;
+}
+
+bool is_plain_lpc_value(uint32_t t) {
+  return t != 0 && (t & T_ANY) == t && t != T_REF;
+}
+
+bool is_uninitialized_top_frame(const control_stack_t* q) {
+  if (q != csp || q <= &control_stack[0]) {
+    return false;
+  }
+  short const kind = frame_kind(q->framekind);
+  if (kind == FRAME_FUNCTION) {
+    int const findex = static_cast<int>(q->fr.table_index);
+    if (!current_prog || findex < 0 || findex >= current_prog->num_functions_defined) {
+      return true;
+    }
+    const function_t& fn = current_prog->function_table[findex];
+    if (fn.num_arg == 0 && fn.num_local == 0) {
+      return false;
+    }
+    return q->num_local_variables != fn.num_arg + fn.num_local;
+  }
+  if (kind == FRAME_FUNP) {
+    if (!q->fr.funp) {
+      return true;
+    }
+    return q->num_local_variables !=
+           q->fr.funp->f.functional.num_arg + q->fr.funp->f.functional.num_local;
+  }
+  return false;
+}
+
+void frame_func(const FrameRegs& f, std::string& name, int& num_arg, int& num_local);
+
 bool get_frame(int idx, FrameRegs& out) {
   if (idx >= kCoroFrameBase) {
     lpc_coroutine_t* coro = coroutine_for_tid(idx - kCoroFrameBase);
@@ -102,11 +224,13 @@ bool get_frame(int idx, FrameRegs& out) {
     out.synth.framekind = FRAME_FUNCTION;
     out.synth.fr.table_index = coro->table_index;
     out.entry = &out.synth;
-    out.prog = coro->prog;  // the DEFINING program, which table_index indexes
+    out.prog = coro->prog;
     out.ob = coro->ob;
-    out.pc_ = coro->prog->program + coro->pc_offset;  // next opcode, like a top frame
+    out.pc_ = coro->prog->program + coro->pc_offset;
     out.fp_ = coro->frame;
     out.top = true;
+    out.pre_fetch = false;
+    out.var_offset = coro->variable_index_offset;
     out.nslots = coro->frame_size;
     return true;
   }
@@ -116,28 +240,65 @@ bool get_frame(int idx, FrameRegs& out) {
   control_stack_t* p = csp - idx;
   out.entry = p;
   out.top = (p == csp);
+  out.pre_fetch = out.top && !g_session.stopped_post_fetch;
   if (out.top) {
     out.prog = current_prog;
     out.ob = current_object;
     out.pc_ = pc;
     out.fp_ = fp;
+    out.var_offset = variable_index_offset;
   } else {
     out.prog = p[1].prog;
     out.ob = p[1].ob;
     out.pc_ = p[1].pc;
     out.fp_ = p[1].fp;
+    out.var_offset = p[1].variable_index_offset;
   }
-  return out.prog != nullptr;
+  if (!out.prog) {
+    return false;
+  }
+  if (!out.fp_ || out.fp_ < start_of_stack || out.fp_ > sp) {
+    out.nslots = 0;
+  } else {
+    ptrdiff_t avail = std::min<ptrdiff_t>(sp - out.fp_ + 1, end_of_stack - out.fp_);
+    if (!out.top) {
+      control_stack_t* q = p + 1;
+      while (q <= csp &&
+             (frame_kind(q->framekind) == FRAME_CATCH || frame_kind(q->framekind) == FRAME_FAKE)) {
+        q++;
+      }
+      if (q <= csp && !(q == csp && is_uninitialized_top_frame(q))) {
+        svalue_t* callee_fp = (q == csp) ? fp : q[1].fp;
+        if (callee_fp >= out.fp_ && callee_fp <= end_of_stack) {
+          avail = std::min<ptrdiff_t>(avail, callee_fp - out.fp_);
+        }
+      }
+    }
+    out.nslots = static_cast<int>(std::min<ptrdiff_t>(avail, static_cast<ptrdiff_t>(INT_MAX)));
+    if (out.top) {
+      std::string ignored;
+      int na = -1;
+      int nl = -1;
+      frame_func(out, ignored, na, nl);
+      if (is_uninitialized_top_frame(p) || (na >= 0 && nl >= 0 && out.nslots < na + nl)) {
+        out.nslots = 0;
+      }
+    }
+  }
+  return true;
 }
 
-// Function name and arg/local counts for a frame (num_arg == -1 for frames
-// with no LPC variables: catch / fake).  Mirrors get_trace_details().
 void frame_func(const FrameRegs& f, std::string& name, int& num_arg, int& num_local) {
   num_arg = -1;
   num_local = -1;
   switch (frame_kind(f.entry->framekind)) {
     case FRAME_FUNCTION: {
-      function_t* fn = &f.prog->function_table[f.entry->fr.table_index];
+      int const findex = static_cast<int>(f.entry->fr.table_index);
+      if (!f.prog || findex < 0 || findex >= f.prog->num_functions_defined) {
+        name = "<unknown>";
+        return;
+      }
+      function_t* fn = &f.prog->function_table[findex];
       name = fn->funcname ? fn->funcname : "<unknown>";
       num_arg = fn->num_arg;
       num_local = fn->num_local;
@@ -148,9 +309,25 @@ void frame_func(const FrameRegs& f, std::string& name, int& num_arg, int& num_lo
       num_arg = f.entry->fr.funp->f.functional.num_arg;
       num_local = f.entry->fr.funp->f.functional.num_local;
       break;
-    case FRAME_CATCH:
+    case FRAME_CATCH: {
       name = "catch";
+      const control_stack_t* enc = enclosing_func_entry(f);
+      if (enc && enc != f.entry) {
+        short const ek = frame_kind(enc->framekind);
+        if (ek == FRAME_FUNCTION && f.prog) {
+          int const findex = static_cast<int>(enc->fr.table_index);
+          if (findex >= 0 && findex < f.prog->num_functions_defined) {
+            const function_t* fn = &f.prog->function_table[findex];
+            num_arg = fn->num_arg;
+            num_local = fn->num_local;
+          }
+        } else if (ek == FRAME_FUNP && enc->fr.funp) {
+          num_arg = enc->fr.funp->f.functional.num_arg;
+          num_local = enc->fr.funp->f.functional.num_local;
+        }
+      }
       break;
+    }
     case FRAME_FAKE:
       name = "<fake>";
       break;
@@ -160,17 +337,25 @@ void frame_func(const FrameRegs& f, std::string& name, int& num_arg, int& num_lo
   }
 }
 
-// For the top frame `pc` points AT the opcode about to execute, but
-// find_line() expects a mid-instruction pointer (return addresses, error
-// pcs); query pc+1 so the first instruction of a line reports that line.
 void frame_line(const FrameRegs& f, const char** file, int* line) {
-  get_explicit_line_number_info(f.top ? f.pc_ + 1 : f.pc_, f.prog, file, line);
+  if (!f.pc_ || !f.prog || f.prog == &fake_prog) {
+    get_explicit_line_number_info(f.pc_, f.prog, file, line);
+    return;
+  }
+  char* qpc = f.pre_fetch ? f.pc_ + 1 : f.pc_;
+  char* const end_pc = f.prog->program + f.prog->program_size;
+  if (qpc > end_pc) {
+    qpc = end_pc;
+  }
+  get_explicit_line_number_info(qpc, f.prog, file, line);
 }
 
 std::string preview_string(const svalue_t* sv) {
   const char* s = sv->u.string;
-  size_t len = SVALUE_STRLEN(sv);
-  std::string out = "\"";
+  size_t const len = SVALUE_STRLEN(sv);
+  std::string out;
+  out.reserve(std::min(len, kStringPreviewCap) + 28);
+  out += '"';
   if (len > kStringPreviewCap) {
     out.append(s, kStringPreviewCap);
     char tail[64];
@@ -178,7 +363,7 @@ std::string preview_string(const svalue_t* sv) {
     out += tail;
   } else {
     out.append(s, len);
-    out += "\"";
+    out += '"';
   }
   return out;
 }
@@ -258,14 +443,10 @@ std::string preview(const svalue_t* sv) {
       snprintf(buf, sizeof(buf), "<buffer %u bytes>", sv->u.buf->size);
       return buf;
     case T_PROMISE:
-      // State only. The settled value or rejection reason lives in
-      // prom->result; it is deliberately not expanded (no handle kind for it).
       snprintf(buf, sizeof(buf), "<promise %s>",
                sv->u.prom ? promise_state_name(sv->u.prom->state) : "?");
       return buf;
     case T_REF:
-      // A `ref` parameter / foreach ref variable. Not dereferenced: the
-      // target may be a byte/codepoint/range lvalue box or already invalid.
       return "<reference>";
     default:
       snprintf(buf, sizeof(buf), "<type 0x%x>", sv->type);
@@ -273,27 +454,21 @@ std::string preview(const svalue_t* sv) {
   }
 }
 
-// Real name for frame slot `slot` (0..num_arg-1 = arguments, num_arg.. =
-// locals), if the compiler captured one (DESIGN.md §9, gated on "debugger
-// port" being set at COMPILE time); nullptr means fall back to the
-// argN/localN index name -- either "debugger port" was 0 when this program
-// compiled, this is a FRAME_FUNP frame (lambdas: rule_func() is the only
-// capture site), or the slot belonged to a for/switch-scoped local whose
-// block had already closed by the time the function finished compiling
-// (see the "Scoping honesty" note in the design doc).
-// How many argument (or local) slots of frame `f` can be read: all of them for
-// a live frame, never more than a parked frame actually saved.
 int slot_count(const FrameRegs& f, bool args, int na, int nl) {
-  int n = args ? na : (nl < 0 ? 0 : nl);
+  int const n = args ? na : (nl < 0 ? 0 : nl);
   int const avail = args ? f.nslots : f.nslots - na;
   return n < avail ? n : (avail < 0 ? 0 : avail);
 }
 
 const char* local_name_for(const FrameRegs& f, int slot) {
-  if (frame_kind(f.entry->framekind) != FRAME_FUNCTION) {
+  const control_stack_t* eff = enclosing_func_entry(f);
+  if (!eff || frame_kind(eff->framekind) != FRAME_FUNCTION || !f.prog) {
     return nullptr;
   }
-  int const findex = f.entry->fr.table_index;
+  int const findex = static_cast<int>(eff->fr.table_index);
+  if (findex < 0 || findex >= f.prog->num_functions_defined) {
+    return nullptr;
+  }
   function_t* fn = &f.prog->function_table[findex];
   lpc_local_names_t** table = lpc_debugger_local_names(f.prog);
   const lpc_local_names_t* names = table ? table[findex] : nullptr;
@@ -305,12 +480,20 @@ const char* local_name_for(const FrameRegs& f, int slot) {
 
 int make_handle(VarHandle h) {
   auto& s = g_session;
+  HandleKey const key{h.kind, h.frame, h.ptr};
+  auto it = s.handle_dedup.find(key);
+  if (it != s.handle_dedup.end()) {
+    return it->second;
+  }
+  if (s.handles.size() >= kMaxHandles) {
+    return 0;
+  }
   s.handles.push_back(h);
-  return kHandleBase + static_cast<int>(s.handles.size()) - 1;
+  int const id = kHandleBase + static_cast<int>(s.handles.size()) - 1;
+  s.handle_dedup.emplace(key, id);
+  return id;
 }
 
-// A DAP variable for one svalue; compound values get a child handle so the
-// client can expand them lazily.
 djson render_var(const std::string& name, svalue_t* sv) {
   int ref = 0;
   switch (sv->type) {
@@ -355,16 +538,13 @@ djson render_var(const std::string& name, svalue_t* sv) {
   return var;
 }
 
-// Object globals: names resolved through the recursive inherited-variable
-// walk (variable_name), values straight out of ob->variables -- the same
-// pairing debug_info(2, ob) uses.
 void render_globals(object_t* ob, int start, int count, djson& out) {
   if (!ob || (ob->flags & O_DESTRUCTED) || !ob->prog || !ob->variables) {
     return;
   }
-  int total = ob->prog->num_variables_total;
+  int const total = ob->prog->num_variables_total;
   start = page_start(start);
-  int end = page_end(total, start, count);
+  int const end = page_end(total, start, count);
   for (int i = start; i < end; i++) {
     char* vname = variable_name(ob->prog, i);
     std::string name = vname ? vname : ("global" + std::to_string(i));
@@ -372,65 +552,103 @@ void render_globals(object_t* ob, int start, int count, djson& out) {
   }
 }
 
-// Resolve an object global by its display name (variable_name() over the
-// inherited layout, same pairing render_globals() uses).
-svalue_t* resolve_global(object_t* ob, const std::string& name, std::string& err) {
+void scan_prog_globals(program_t* p, const std::string& name, int offset, int inh_type,
+                       bool direct, int& visible_idx, int& hidden_idx) {
+  if (!p || visible_idx >= 0) {
+    return;
+  }
+  int const first =
+      (p->num_inherited > 0)
+          ? (p->inherit[p->num_inherited - 1].variable_index_offset +
+             p->inherit[p->num_inherited - 1].prog->num_variables_total)
+          : 0;
+  for (int i = p->num_variables_defined - 1; i >= 0; i--) {
+    if (p->variable_table && p->variable_table[i] && name == p->variable_table[i]) {
+      int t = p->variable_types ? DECL_MODIFY(p->variable_types[i], inh_type) : inh_type;
+      if (!direct && p->variable_types && (p->variable_types[i] & DECL_PRIVATE)) {
+        t = (t & ~DECL_PRIVATE) | DECL_HIDDEN;
+      }
+      if (!(t & DECL_HIDDEN)) {
+        visible_idx = offset + first + i;
+        return;
+      }
+      if (hidden_idx < 0) {
+        hidden_idx = offset + first + i;
+      }
+    }
+  }
+  for (int i = p->num_inherited - 1; i >= 0; i--) {
+    int t = DECL_MODIFY(inh_type, p->inherit[i].type_mod);
+    if (!direct && (p->inherit[i].type_mod & DECL_PRIVATE)) {
+      t = (t & ~DECL_PRIVATE) | DECL_HIDDEN;
+    }
+    scan_prog_globals(p->inherit[i].prog, name, offset + p->inherit[i].variable_index_offset, t,
+                      false, visible_idx, hidden_idx);
+    if (visible_idx >= 0) {
+      return;
+    }
+  }
+}
+
+svalue_t* resolve_global(object_t* ob, const std::string& name, std::string& err,
+                       program_t* scope_prog = nullptr, int var_offset = 0) {
   if (!ob || (ob->flags & O_DESTRUCTED) || !ob->prog || !ob->variables) {
     err = "object is gone";
     return nullptr;
   }
-  int total = ob->prog->num_variables_total;
-  for (int i = 0; i < total; i++) {
-    char* vname = variable_name(ob->prog, i);
-    if (vname && name == vname) {
-      return &ob->variables[i];
+  int const total = ob->prog->num_variables_total;
+  if (scope_prog && scope_prog != ob->prog && var_offset >= 0 &&
+      var_offset + scope_prog->num_variables_total <= total) {
+    int vis = -1;
+    int hid = -1;
+    scan_prog_globals(scope_prog, name, var_offset, 0, true, vis, hid);
+    int const idx = (vis >= 0) ? vis : hid;
+    if (idx >= 0 && idx < total) {
+      return &ob->variables[idx];
     }
+  }
+  int vis = -1;
+  int hid = -1;
+  scan_prog_globals(ob->prog, name, 0, 0, true, vis, hid);
+  int const idx = (vis >= 0) ? vis : hid;
+  if (idx >= 0 && idx < total) {
+    return &ob->variables[idx];
   }
   err = "no such variable: " + name;
   return nullptr;
 }
 
-// Inverse of build_variables()'s array/class naming ("[3]" / "member [3]").
 bool parse_index_name(const std::string& name, bool is_class, int& out) {
-  std::string s = name;
-  const std::string prefix = is_class ? "member [" : "[";
-  if (s.compare(0, prefix.size(), prefix) != 0 || s.empty() || s.back() != ']') {
+  std::string_view sv(name);
+  std::string_view const prefix = is_class ? "member [" : "[";
+  if (sv.size() < prefix.size() + 2 || sv.compare(0, prefix.size(), prefix) != 0 ||
+      sv.back() != ']') {
     return false;
   }
-  s = s.substr(prefix.size(), s.size() - prefix.size() - 1);
-  if (s.empty()) {
+  sv.remove_prefix(prefix.size());
+  sv.remove_suffix(1);
+  if (sv.empty()) {
     return false;
   }
-  for (char c : s) {
+  for (char c : sv) {
     if (!isdigit(static_cast<unsigned char>(c))) {
       return false;
     }
   }
-  // Bounds-checked on purpose: std::stoi throws std::out_of_range for a
-  // digit run that overflows an int (e.g. "[99999999999]" or even
-  // "[3000000000]"). This runs inside the libevent C callback, where an
-  // exception unwinding through the C frame would abort the whole driver.
-  // An out-of-range subscript simply isn't a valid element, so reject it
-  // cleanly and let the caller return "no such element".
+  std::string const digits(sv);
   errno = 0;
   char* endp = nullptr;
-  long v = strtol(s.c_str(), &endp, 10);
-  if (errno != 0 || endp != s.c_str() + s.size() || v < 0 || v > INT_MAX) {
+  long long const v = strtoll(digits.c_str(), &endp, 10);
+  if (errno != 0 || endp != digits.c_str() + digits.size() || v < 0 || v > INT_MAX) {
     return false;
   }
   out = static_cast<int>(v);
   return true;
 }
 
-// Re-walks the same container cases build_variables() renders, returning a
-// pointer to the ONE child matching `name` instead of the whole page --
-// setVariable's DAP contract identifies the target by the exact `name` a
-// prior `variables` response rendered for this same variablesReference.
-// Only reachable while stopped (debug_server.cc gates the request), so
-// nothing can mutate the frozen world out from under this lookup.
 svalue_t* resolve_lvalue(int ref, const std::string& name, std::string& err) {
   auto& s = g_session;
-  int idx = ref - kHandleBase;
+  int const idx = ref - kHandleBase;
   if (idx < 0 || idx >= static_cast<int>(s.handles.size())) {
     err = "unknown variablesReference";
     return nullptr;
@@ -451,12 +669,12 @@ svalue_t* resolve_lvalue(int ref, const std::string& name, std::string& err) {
         err = "frame has no variables";
         return nullptr;
       }
-      bool args = (h.kind == VarHandle::kScopeArgs);
-      int n = slot_count(f, args, na, nl);
+      bool const args = (h.kind == VarHandle::kScopeArgs);
+      int const n = slot_count(f, args, na, nl);
       const char* prefix = args ? "arg" : "local";
       svalue_t* base = args ? f.fp_ : f.fp_ + na;
       for (int i = 0; i < n; i++) {
-        int slot = args ? i : (na + i);
+        int const slot = args ? i : (na + i);
         const char* real = local_name_for(f, slot);
         std::string candidate = real ? real : (prefix + std::to_string(i));
         if (candidate == name) {
@@ -472,7 +690,7 @@ svalue_t* resolve_lvalue(int ref, const std::string& name, std::string& err) {
         err = "stale frame";
         return nullptr;
       }
-      return resolve_global(f.ob, name, err);
+      return resolve_global(f.ob, name, err, f.prog, f.var_offset);
     }
     case VarHandle::kObject:
       return resolve_global(static_cast<object_t*>(h.ptr), name, err);
@@ -488,16 +706,10 @@ svalue_t* resolve_lvalue(int ref, const std::string& name, std::string& err) {
       return &arr->item[wanted];
     }
     case VarHandle::kMapping: {
-      // Keys are matched against the same (truncated) preview text
-      // build_variables() renders as the DAP `name` -- exact for typical
-      // int/string keys, but not a true identity: a preview collision
-      // (two keys rendering identically, or a >60-char key indistinguishable
-      // from its truncation) is rejected rather than risking a write to the
-      // wrong entry.
       auto* m = static_cast<mapping_t*>(h.ptr);
       svalue_t* found = nullptr;
       int matches = 0;
-      for (unsigned int b = 0; b < m->table_size; b++) {
+      for (unsigned int b = 0; b <= m->table_size; b++) {
         for (mapping_node_t* node = m->table[b]; node; node = node->next) {
           std::string key = preview(&node->values[0]);
           if (key.size() > 60) {
@@ -527,52 +739,59 @@ svalue_t* resolve_lvalue(int ref, const std::string& name, std::string& err) {
   }
 }
 
-// Deliberately minimal: integer, float, or a double-quoted string literal
-// (with the common \\ \" \n \t \r escapes) -- never arrays/mappings/objects/
-// function literals, which would need the compiler (phase 3's `evaluate`).
 bool parse_literal(const std::string& text, svalue_t& out, std::string& err) {
-  size_t b = text.find_first_not_of(" \t\r\n");
-  size_t e = text.find_last_not_of(" \t\r\n");
+  size_t const b = text.find_first_not_of(" \t\r\n");
+  size_t const e = text.find_last_not_of(" \t\r\n");
   if (b == std::string::npos) {
     err = "empty value";
     return false;
   }
-  std::string t = text.substr(b, e - b + 1);
+  std::string const t = text.substr(b, e - b + 1);
 
-  if (t.size() >= 2 && t.front() == '"' && t.back() == '"') {
+  if (t.front() == '"') {
     std::string decoded;
-    for (size_t i = 1; i + 1 < t.size(); i++) {
-      char c = t[i];
-      if (c == '\\' && i + 2 < t.size()) {
-        char n = t[i + 1];
+    size_t i = 1;
+    bool closed = false;
+    while (i < t.size()) {
+      char const c = t[i++];
+      if (c == '"') {
+        closed = true;
+        break;
+      }
+      if (c == '\\') {
+        if (i >= t.size()) {
+          err = "unterminated string literal";
+          return false;
+        }
+        char const n = t[i++];
         switch (n) {
           case 'n':
             decoded += '\n';
-            i++;
             break;
           case 't':
             decoded += '\t';
-            i++;
             break;
           case 'r':
             decoded += '\r';
-            i++;
             break;
           case '"':
             decoded += '"';
-            i++;
             break;
           case '\\':
             decoded += '\\';
-            i++;
             break;
           default:
-            decoded += c;
+            decoded += '\\';
+            decoded += n;
             break;
         }
       } else {
         decoded += c;
       }
+    }
+    if (!closed || i != t.size()) {
+      err = "malformed string literal";
+      return false;
     }
     out.type = T_STRING;
     out.subtype = STRING_MALLOC;
@@ -580,18 +799,20 @@ bool parse_literal(const std::string& text, svalue_t& out, std::string& err) {
     return true;
   }
 
+  errno = 0;
   char* endp = nullptr;
-  long long ival = strtoll(t.c_str(), &endp, 10);
-  if (endp == t.c_str() + t.size() && endp != t.c_str()) {
+  long long const ival = strtoll(t.c_str(), &endp, 10);
+  if (errno == 0 && endp == t.c_str() + t.size() && endp != t.c_str()) {
     out.type = T_NUMBER;
     out.subtype = 0;
     out.u.number = static_cast<LPC_INT>(ival);
     return true;
   }
 
+  errno = 0;
   endp = nullptr;
-  double fval = strtod(t.c_str(), &endp);
-  if (endp == t.c_str() + t.size() && endp != t.c_str()) {
+  double const fval = strtod(t.c_str(), &endp);
+  if (errno == 0 && endp == t.c_str() + t.size() && endp != t.c_str() && std::isfinite(fval)) {
     out.type = T_REAL;
     out.subtype = 0;
     out.u.real = fval;
@@ -609,7 +830,11 @@ bool sanitize_mudlib_path(const std::string& in, std::string& rel) {
   if (in.empty() || in[0] != '/') {
     return false;
   }
-  // Reject any ".." component; collapse duplicate slashes as we go.
+  for (char ch : in) {
+    if (ch == '\0' || ch == '\\' || ch == ':') {
+      return false;
+    }
+  }
   std::string cleaned;
   size_t i = 0;
   while (i < in.size()) {
@@ -620,7 +845,7 @@ bool sanitize_mudlib_path(const std::string& in, std::string& rel) {
     while (j < in.size() && in[j] != '/') {
       j++;
     }
-    std::string comp = in.substr(i, j - i);
+    std::string const comp = in.substr(i, j - i);
     if (comp == "..") {
       return false;
     }
@@ -636,20 +861,37 @@ bool sanitize_mudlib_path(const std::string& in, std::string& rel) {
   return true;
 }
 
-// The driver chdir()s into "mudlib directory" at boot (mainlib.cc), so the
-// mudlib root is the current directory -- exactly how the file efuns resolve
-// paths. (Prefixing the configured directory again broke a relative one such
-// as "../lib", which resolved to "../lib/../lib/...".)
-std::string mudlib_real_path(const std::string& rel) {
-  std::string real = ".";
-  if (!rel.empty()) {
-    real += "/";
-    real += rel;
-  }
-  return real;
-}
-
 }  // namespace
+
+std::string strip_client_root_prefix(const std::string& path) {
+  if (path.empty()) {
+    return path;
+  }
+  std::string norm = path;
+  for (char& ch : norm) {
+    if (ch == '\\') {
+      ch = '/';
+    }
+  }
+  std::string stripped;
+  if (!g_session.local_root.empty() &&
+      try_strip_dir_prefix(norm, g_session.local_root, stripped)) {
+    return stripped;
+  }
+  fs::path const mroot = mudlib_root_canonical();
+  if (!mroot.empty()) {
+    std::string mstr = mroot.u8string();
+    for (char& ch : mstr) {
+      if (ch == '\\') {
+        ch = '/';
+      }
+    }
+    if (try_strip_dir_prefix(norm, mstr, stripped)) {
+      return stripped;
+    }
+  }
+  return path;
+}
 
 int frame_count() {
   if (!current_prog || csp < &control_stack[0]) {
@@ -662,23 +904,23 @@ djson render_frame(int id, const FrameRegs& f) {
   std::string fname;
   int na, nl;
   frame_func(f, fname, na, nl);
-  const char* file;
-  int line;
+  const char* file = nullptr;
+  int line = 0;
   frame_line(f, &file, &line);
 
-  std::string path = std::string("/") + file;
-  std::string base = path.substr(path.rfind('/') + 1);
   djson frame = {{"id", id},
                  {"name", fname + " (/" + (f.ob ? f.ob->obname : "?") + ")"},
-                 {"source", {{"name", base}, {"path", path}}},
+                 {"source", source_json_for(file)},
                  {"line", line},
                  {"column", 1}};
-  // A caller's saved pc is its return address: point into the call instead.
-  std::string const ip = instruction_reference(f.prog, f.top ? f.pc_ : f.pc_ - 1);
-  if (!ip.empty()) {
-    frame["instructionPointerReference"] = ip;
+  short const kind = frame_kind(f.entry->framekind);
+  if (f.prog && f.prog != &fake_prog && kind != FRAME_FAKE && f.pc_ != nullptr) {
+    char* target_pc = f.pre_fetch ? f.pc_ : (f.pc_ > f.prog->program ? f.pc_ - 1 : f.pc_);
+    std::string const ip = instruction_reference(f.prog, target_pc);
+    if (!ip.empty()) {
+      frame["instructionPointerReference"] = ip;
+    }
   }
-  short kind = frame_kind(f.entry->framekind);
   if (kind == FRAME_CATCH || kind == FRAME_FAKE) {
     frame["presentationHint"] = "subtle";
   }
@@ -686,7 +928,7 @@ djson render_frame(int id, const FrameRegs& f) {
 }
 
 djson build_stack_trace(int start, int levels) {
-  int total = frame_count();
+  int const total = frame_count();
   if (levels <= 0) {
     levels = total;
   }
@@ -699,12 +941,9 @@ djson build_stack_trace(int start, int levels) {
     }
     frames.push_back(render_frame(i, f));
   }
-  return djson{{"stackFrames", frames}, {"totalFrames", total}};
+  return djson{{"stackFrames", std::move(frames)}, {"totalFrames", total}};
 }
 
-// Every parked async function is a DAP thread (DESIGN.md 18.4): thread 1 is
-// the VM, and each parked coroutine gets a stable thread id for as long as it
-// stays parked.
 djson build_threads() {
   auto& s = g_session;
   djson threads = djson::array({djson{{"id", 1}, {"name", "LPC"}}});
@@ -730,29 +969,31 @@ djson build_threads() {
         c->threads->push_back({{"id", tid}, {"name", "async " + fn + "() (/" + ob + ")"}});
       },
       &ctx);
-  s.coro_tids = seen;  // forget coroutines that resumed or went away
+  s.coro_tids = seen;
   s.tid_coros.clear();
   for (const auto& [id, tid] : seen) {
     s.tid_coros[tid] = id;
   }
-  return djson{{"threads", threads}};
+  return djson{{"threads", std::move(threads)}};
 }
 
-// stackTrace for a coroutine thread: its one parked frame.
-djson build_coroutine_stack(int tid) {
+djson build_coroutine_stack(int tid, int start, int levels) {
   djson frames = djson::array();
   FrameRegs f;
-  if (get_frame(kCoroFrameBase + tid, f)) {
+  bool const has_frame = get_frame(kCoroFrameBase + tid, f);
+  int const total = has_frame ? 1 : 0;
+  start = page_start(start);
+  if (has_frame && start == 0 && (levels <= 0 || levels >= 1)) {
     frames.push_back(render_frame(kCoroFrameBase + tid, f));
   }
-  return djson{{"stackFrames", frames}, {"totalFrames", static_cast<int>(frames.size())}};
+  return djson{{"stackFrames", std::move(frames)}, {"totalFrames", total}};
 }
 
 djson build_scopes(int frame_id) {
   FrameRegs f;
   djson scopes = djson::array();
   if (!get_frame(frame_id, f)) {
-    return djson{{"scopes", scopes}};
+    return djson{{"scopes", std::move(scopes)}};
   }
   std::string fname;
   int na, nl;
@@ -761,12 +1002,12 @@ djson build_scopes(int frame_id) {
     scopes.push_back({{"name", "Arguments"},
                       {"presentationHint", "arguments"},
                       {"variablesReference", make_handle({VarHandle::kScopeArgs, frame_id})},
-                      {"namedVariables", na},
+                      {"namedVariables", slot_count(f, true, na, nl)},
                       {"expensive", false}});
     scopes.push_back({{"name", "Locals"},
                       {"presentationHint", "locals"},
                       {"variablesReference", make_handle({VarHandle::kScopeLocals, frame_id})},
-                      {"namedVariables", nl < 0 ? 0 : nl},
+                      {"namedVariables", slot_count(f, false, na, nl)},
                       {"expensive", false}});
   }
   if (f.ob && !(f.ob->flags & O_DESTRUCTED) && f.ob->prog) {
@@ -775,21 +1016,23 @@ djson build_scopes(int frame_id) {
                       {"namedVariables", f.ob->prog->num_variables_total},
                       {"expensive", false}});
   }
-  return djson{{"scopes", scopes}};
+  return djson{{"scopes", std::move(scopes)}};
 }
 
 djson build_variables(int ref, int start, int count) {
   auto& s = g_session;
   djson vars = djson::array();
-  int idx = ref - kHandleBase;
+  int const idx = ref - kHandleBase;
   if (idx < 0 || idx >= static_cast<int>(s.handles.size())) {
-    return djson{{"variables", vars}};
+    return djson{{"variables", std::move(vars)}};
   }
   if (count <= 0) {
     count = kDefaultPage;
+  } else if (count > kMaxPage) {
+    count = kMaxPage;
   }
   start = page_start(start);
-  VarHandle h = s.handles[idx];
+  VarHandle const h = s.handles[idx];
 
   switch (h.kind) {
     case VarHandle::kScopeArgs:
@@ -804,13 +1047,13 @@ djson build_variables(int ref, int start, int count) {
       if (na < 0) {
         break;
       }
-      bool args = (h.kind == VarHandle::kScopeArgs);
-      int n = slot_count(f, args, na, nl);
+      bool const args = (h.kind == VarHandle::kScopeArgs);
+      int const n = slot_count(f, args, na, nl);
       const char* prefix = args ? "arg" : "local";
       svalue_t* base = args ? f.fp_ : f.fp_ + na;
-      int end = page_end(n, start, count);
+      int const end = page_end(n, start, count);
       for (int i = start; i < end; i++) {
-        int slot = args ? i : (na + i);
+        int const slot = args ? i : (na + i);
         const char* real = local_name_for(f, slot);
         std::string name = real ? real : (prefix + std::to_string(i));
         vars.push_back(render_var(name, &base[i]));
@@ -830,19 +1073,19 @@ djson build_variables(int ref, int start, int count) {
     case VarHandle::kArray:
     case VarHandle::kClass: {
       auto* arr = static_cast<array_t*>(h.ptr);
-      int end = page_end(arr->size, start, count);
+      int const end = page_end(arr->size, start, count);
+      char nbuf[32];
       for (int i = start; i < end; i++) {
-        const char* prefix = (h.kind == VarHandle::kClass) ? "member " : "";
-        vars.push_back(render_var(prefix + std::string("[") + std::to_string(i) + "]",
-                                  &arr->item[i]));
+        snprintf(nbuf, sizeof(nbuf), (h.kind == VarHandle::kClass) ? "member [%d]" : "[%d]", i);
+        vars.push_back(render_var(nbuf, &arr->item[i]));
       }
       break;
     }
     case VarHandle::kMapping: {
       auto* m = static_cast<mapping_t*>(h.ptr);
       int seen = 0;
-      long long end = static_cast<long long>(start) + count;
-      for (unsigned int b = 0; b < m->table_size && seen < end; b++) {
+      long long const end = static_cast<long long>(start) + count;
+      for (unsigned int b = 0; b <= m->table_size && seen < end; b++) {
         for (mapping_node_t* node = m->table[b]; node && seen < end; node = node->next) {
           if (seen >= start) {
             std::string key = preview(&node->values[0]);
@@ -859,27 +1102,36 @@ djson build_variables(int ref, int start, int count) {
     }
     case VarHandle::kBuffer: {
       auto* buf = static_cast<buffer_t*>(h.ptr);
-      int end = page_end(static_cast<int>(buf->size), start, count);
+      int const end = page_end(static_cast<int>(buf->size), start, count);
+      char nbuf[32];
       for (int i = start; i < end; i++) {
-        djson var = {{"name", "[" + std::to_string(i) + "]"},
-                     {"value", std::to_string(buf->item[i])},
-                     {"type", "int"},
-                     {"variablesReference", 0}};
-        vars.push_back(var);
+        snprintf(nbuf, sizeof(nbuf), "[%d]", i);
+        vars.push_back(djson{{"name", nbuf},
+                             {"value", std::to_string(buf->item[i])},
+                             {"type", "int"},
+                             {"variablesReference", 0}});
       }
       break;
     }
   }
-  return djson{{"variables", vars}};
+  return djson{{"variables", std::move(vars)}};
 }
 
-djson set_variable_request(const djson& args, std::string& err) {
-  int ref = json_arg_int(args, "variablesReference", 0);
-  std::string name = args.value("name", "");
-  std::string value_text = args.value("value", "");
+djson set_variable_request(const djson& args, std::string& err, bool* invalidated) {
+  if (invalidated) {
+    *invalidated = false;
+  }
+  int const ref = json_arg_int(args, "variablesReference", 0);
+  std::string const name = json_str(args, "name");
+  std::string const value_text = json_str(args, "value");
 
   svalue_t* target = resolve_lvalue(ref, name, err);
   if (!target) {
+    return djson();
+  }
+  if (!is_plain_lpc_value(target->type)) {
+    err = (target->type == T_REF) ? "reference variables cannot be overwritten directly"
+                                  : "internal VM slot cannot be overwritten";
     return djson();
   }
 
@@ -888,23 +1140,16 @@ djson set_variable_request(const djson& args, std::string& err) {
     return djson();
   }
 
-  // Whatever `target` holds right now is about to be freed by assign_svalue().
-  // If it owns heap storage (i.e. it's anything other than a plain int/float),
-  // freeing it can leave a dangling variablesReference: the handle table
-  // borrows raw pointers INTO live LPC values on the premise that "while
-  // stopped nothing mutates or frees LPC values" (see the file header), and a
-  // write is the one operation that breaks that premise. Example: the client
-  // expands a local array `a` (handle H borrows a->u.arr), then writes a scalar
-  // over `a` (or over a parent element that aliased it); assign_svalue() frees
-  // the array, and the next variables/setVariable on H reads array_t::size /
-  // mapping_t::table off freed storage -- a heap-use-after-free (memory
-  // disclosure or crash). A plain int/float owns nothing, so a scalar->scalar
-  // write can dangle nothing and must NOT disturb sibling handles (the common
-  // "edit several variables in one scope" workflow relies on them surviving).
-  bool old_owned_storage = (target->type != T_NUMBER && target->type != T_REAL);
+  bool const old_owned_storage = (target->type != T_NUMBER && target->type != T_REAL);
+  bool const old_is_container =
+      (target->type == T_ARRAY || target->type == T_CLASS || target->type == T_MAPPING ||
+       target->type == T_BUFFER || target->type == T_OBJECT);
   if (old_owned_storage) {
-    // Keep the displaced value alive until detach (Session::displaced): the
-    // paused VM may hold an lvalue into it.
+    if (g_session.displaced.size() >= kMaxDisplaced) {
+      free_svalue(&new_val, "dbg setVariable");
+      err = "too many displaced values pending; resume execution first";
+      return djson();
+    }
     svalue_t keep;
     assign_svalue_no_free(&keep, target);
     g_session.displaced.push_back(keep);
@@ -913,20 +1158,15 @@ djson set_variable_request(const djson& args, std::string& err) {
   assign_svalue(target, &new_val);
   free_svalue(&new_val, "dbg setVariable");
 
-  // Build the response before any handle invalidation -- `target` itself stays
-  // valid (a live slot in an array/frame/mapping/object we only wrote
-  // through); it now holds the new scalar.
   djson result{{"value", preview(target)}, {"type", type_name(target)}, {"variablesReference", 0}};
 
-  // Drop every handle if the overwrite freed heap storage. This is
-  // conservative -- it also invalidates handles that didn't alias the freed
-  // value -- but aliasing can't be determined cheaply, a stale ref then just
-  // fails the bounds check cleanly, and a DAP client re-fetches handles via
-  // scopes/variables after a structural change anyway. The new value is always
-  // a scalar (parse_literal only makes int/float/string), so the response
-  // needs no fresh handle of its own.
-  if (old_owned_storage) {
+  if (old_is_container) {
     g_session.handles.clear();
+    g_session.handle_dedup.clear();
+    release_stop_pinned();
+    if (invalidated) {
+      *invalidated = true;
+    }
   }
 
   return result;
@@ -940,18 +1180,19 @@ djson build_loaded_sources() {
     if (!p || !seen.insert(p).second) {
       continue;
     }
-    std::string path = std::string("/") + p->filename;
-    sources.push_back({{"name", path.substr(path.rfind('/') + 1)}, {"path", path}});
+    sources.push_back(source_json_for(p->filename));
   }
-  return djson{{"sources", sources}};
+  return djson{{"sources", std::move(sources)}};
 }
 
 djson build_objects_list(const std::string& filter, int start, int count) {
   if (count <= 0) {
     count = kDefaultPage;
+  } else if (count > kMaxPage) {
+    count = kMaxPage;
   }
   start = page_start(start);
-  long long hi = static_cast<long long>(start) + count;
+  long long const hi = static_cast<long long>(start) + count;
   djson objects = djson::array();
   int matched = 0;
   for (object_t* ob = obj_list; ob; ob = ob->next_all) {
@@ -967,8 +1208,12 @@ djson build_objects_list(const std::string& filter, int start, int count) {
                          {"clone", (ob->flags & O_CLONE) != 0}});
     }
     matched++;
+    if (filter.empty() && matched >= hi) {
+      return djson{{"objects", std::move(objects)},
+                   {"total", static_cast<int>(ObjectTable::instance().size())}};
+    }
   }
-  return djson{{"objects", objects}, {"total", matched}};
+  return djson{{"objects", std::move(objects)}, {"total", matched}};
 }
 
 djson build_object_info(const std::string& name) {
@@ -989,17 +1234,16 @@ djson build_object_info(const std::string& name) {
     for (int i = 0; i < ob->prog->num_inherited; i++) {
       inherits.push_back(std::string("/") + ob->prog->inherit[i].prog->filename);
     }
-    info["inherits"] = inherits;
+    info["inherits"] = std::move(inherits);
     info["functions"] = ob->prog->num_functions_defined;
     info["generation"] = ob->prog_generation;
     if (!(ob->flags & O_CLONE)) {
-      info["clones"] = static_cast<int>(ObjectTable::instance().children(ob->obname).size());
+      size_t const family = ObjectTable::instance().children_count(ob->obname);
+      info["clones"] = static_cast<int>(family > 0 ? family - 1 : 0);
     }
-    // Global values as previews only: this request is legal while the VM is
-    // RUNNING, so no handles (handles exist only while stopped).
     djson globals = djson::array();
     if (ob->variables) {
-      int total = ob->prog->num_variables_total;
+      int const total = ob->prog->num_variables_total;
       for (int i = 0; i < total; i++) {
         char* vname = variable_name(ob->prog, i);
         svalue_t* sv = &ob->variables[i];
@@ -1008,7 +1252,7 @@ djson build_object_info(const std::string& name) {
                            {"type", type_name(sv)}});
       }
     }
-    info["variables"] = globals;
+    info["variables"] = std::move(globals);
   }
   return info;
 }
@@ -1017,30 +1261,36 @@ djson build_file_list(const std::string& path) {
   std::string rel;
   djson entries = djson::array();
   if (!sanitize_mudlib_path(path, rel)) {
-    return djson{{"error", "invalid path"}, {"files", entries}};
+    return djson{{"error", "invalid path"}, {"files", std::move(entries)}};
   }
-  std::string real = mudlib_real_path(rel);
-  DIR* d = opendir(real.c_str());
-  if (!d) {
-    return djson{{"error", "cannot open directory"}, {"files", entries}};
+  fs::path const root = mudlib_root_canonical();
+  std::error_code ec;
+  fs::path const req = rel.empty() ? root : (root / fs::u8path(rel));
+  fs::path const canon_dir = fs::canonical(req, ec);
+  if (ec || !is_within_root(root, canon_dir) || !fs::is_directory(canon_dir, ec)) {
+    return djson{{"error", "cannot open directory"}, {"files", std::move(entries)}};
   }
-  struct dirent* de;
-  while ((de = readdir(d))) {
-    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) {
-      continue;
+  for (fs::directory_iterator it(canon_dir, ec); !ec && it != fs::directory_iterator();
+       it.increment(ec)) {
+    std::error_code cec;
+    fs::path const target = fs::canonical(it->path(), cec);
+    if (cec || !is_within_root(root, target)) {
+      continue;  // skip broken symlinks or symlinks escaping the mudlib root
     }
-    struct stat st;
-    std::string full = real + "/" + de->d_name;
-    bool is_dir = false;
+    std::error_code sec;
+    bool const is_dir = fs::is_directory(target, sec);
     int64_t size = 0;
-    if (stat(full.c_str(), &st) == 0) {
-      is_dir = S_ISDIR(st.st_mode);
-      size = st.st_size;
+    if (!is_dir && fs::is_regular_file(target, sec)) {
+      uintmax_t const fsz = fs::file_size(target, sec);
+      if (!sec && fsz <= static_cast<uintmax_t>(INT64_MAX)) {
+        size = static_cast<int64_t>(fsz);
+      }
     }
-    entries.push_back({{"name", de->d_name}, {"directory", is_dir}, {"size", size}});
+    entries.push_back({{"name", it->path().filename().u8string()},
+                       {"directory", is_dir},
+                       {"size", size}});
   }
-  closedir(d);
-  return djson{{"files", entries}};
+  return djson{{"files", std::move(entries)}};
 }
 
 bool read_mudlib_file(const std::string& path, std::string& out, std::string& err) {
@@ -1049,62 +1299,60 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
     err = "invalid path";
     return false;
   }
-  std::string const real = mudlib_real_path(rel);
-  // Size check BEFORE reading: this runs on the main thread, and reading a
-  // huge file just to reject it would stall the mud.
-  struct stat st;
-  if (stat(real.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+  fs::path const root = mudlib_root_canonical();
+  std::error_code ec;
+  fs::path const canon = fs::canonical(root / fs::u8path(rel), ec);
+  if (ec || !is_within_root(root, canon) || !fs::is_regular_file(canon, ec)) {
     err = "cannot open file";
     return false;
   }
-  if (static_cast<uint64_t>(st.st_size) > kMaxSourceBytes) {
+  uintmax_t const sz = fs::file_size(canon, ec);
+  if (ec) {
+    err = "cannot open file";
+    return false;
+  }
+  if (sz > kMaxSourceBytes) {
     err = "file too large";
     return false;
   }
-  std::ifstream f(real, std::ios::binary);
+  fs::ifstream f(canon, std::ios::binary);
   if (!f) {
     err = "cannot open file";
     return false;
   }
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  out = ss.str();
-  if (out.size() > kMaxSourceBytes) {  // grew between the stat and the read
-    err = "file too large";
-    return false;
+  out.clear();
+  out.reserve(static_cast<size_t>(sz));
+  char buf[65536];
+  while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
+    size_t const got = static_cast<size_t>(f.gcount());
+    if (out.size() + got > kMaxSourceBytes) {
+      out.clear();
+      err = "file too large";
+      return false;
+    }
+    out.append(buf, got);
+    if (!f) {
+      break;
+    }
   }
   return true;
 }
 
-
 // ---------------------------------------------------------------------------
-// Expression evaluation (DESIGN.md section 18.5): watch / debug console,
-// conditional breakpoints and logpoints.
-//
-// An expression is compiled into a throwaway PROGRAM (no object) that
-// inherits the stopped object's own program and defines
-//   mixed *__dbg_eval(<the frame's arguments and locals, by name>)
-//       { return ({ (EXPR), <the same names> }); }
-// and that function runs with current_object = the stopped object, the way a
-// functional closure runs its program's code against its owner. The object's
-// globals therefore resolve by name and live (no copies), its functions and
-// every efun/simul_efun are callable as in its own source, inherited private
-// names are usable (g_compile.debugger_eval), and the returned array carries
-// the locals' final values so `i = 5` writes back. When inheriting would not
-// reach the object's very program (a virtual object, replace_program(), a
-// master copy that is gone), the program inherits nothing: locals only.
+// Expression evaluation (DESIGN.md section 18.5)
 // ---------------------------------------------------------------------------
 
 namespace {
 
 constexpr size_t kEvalCacheMax = 128;
+constexpr size_t kEvalCacheExprCap = 65536;
 
 std::string trim_ascii(const std::string& s) {
-  size_t b = s.find_first_not_of(" \t\r\n");
+  size_t const b = s.find_first_not_of(" \t\r\n");
   if (b == std::string::npos) {
     return "";
   }
-  size_t e = s.find_last_not_of(" \t\r\n");
+  size_t const e = s.find_last_not_of(" \t\r\n");
   return s.substr(b, e - b + 1);
 }
 
@@ -1112,7 +1360,7 @@ std::string parse_ident_at(const std::string& s, size_t& pos) {
   if (pos >= s.size() || !(isalpha(static_cast<unsigned char>(s[pos])) || s[pos] == '_')) {
     return "";
   }
-  size_t start = pos++;
+  size_t const start = pos++;
   while (pos < s.size() && (isalnum(static_cast<unsigned char>(s[pos])) || s[pos] == '_')) {
     pos++;
   }
@@ -1203,51 +1451,52 @@ void pin_handles_for_eval() {
       case VarHandle::kArray:
       case VarHandle::kClass: {
         auto* arr = static_cast<array_t*>(h.ptr);
-        if (arr) {
+        if (arr && s.stop_pinned_ptrs.insert(arr).second) {
           arr->ref++;
           sv.type = (h.kind == VarHandle::kClass) ? T_CLASS : T_ARRAY;
           sv.u.arr = arr;
-          s.displaced.push_back(sv);
+          s.stop_pinned.push_back(sv);
         }
         break;
       }
       case VarHandle::kMapping: {
         auto* m = static_cast<mapping_t*>(h.ptr);
-        if (m) {
+        if (m && s.stop_pinned_ptrs.insert(m).second) {
           m->ref++;
           sv.type = T_MAPPING;
           sv.u.map = m;
-          s.displaced.push_back(sv);
+          s.stop_pinned.push_back(sv);
         }
         break;
       }
       case VarHandle::kBuffer: {
         auto* buf = static_cast<buffer_t*>(h.ptr);
-        if (buf) {
+        if (buf && s.stop_pinned_ptrs.insert(buf).second) {
           buf->ref++;
           sv.type = T_BUFFER;
           sv.u.buf = buf;
-          s.displaced.push_back(sv);
+          s.stop_pinned.push_back(sv);
         }
         break;
       }
       case VarHandle::kObject: {
         auto* ob = static_cast<object_t*>(h.ptr);
-        if (ob && !(ob->flags & O_DESTRUCTED)) {
+        if (ob && !(ob->flags & O_DESTRUCTED) && s.stop_pinned_ptrs.insert(ob).second) {
           sv.type = T_OBJECT;
           sv.u.ob = ob;
           add_ref(ob, "debugger eval pin");
-          s.displaced.push_back(sv);
+          s.stop_pinned.push_back(sv);
         }
         break;
       }
       case VarHandle::kScopeGlobals: {
         FrameRegs f;
-        if (get_frame(h.frame, f) && f.ob && !(f.ob->flags & O_DESTRUCTED)) {
+        if (get_frame(h.frame, f) && f.ob && !(f.ob->flags & O_DESTRUCTED) &&
+            s.stop_pinned_ptrs.insert(f.ob).second) {
           sv.type = T_OBJECT;
           sv.u.ob = f.ob;
           add_ref(f.ob, "debugger eval pin");
-          s.displaced.push_back(sv);
+          s.stop_pinned.push_back(sv);
         }
         break;
       }
@@ -1257,13 +1506,9 @@ void pin_handles_for_eval() {
   }
 }
 
-// Runs `fn` inside a catch frame, so an error is CAUGHT (its text comes back
-// in `err`) rather than reported to the mudlib's error handler, and the VM is
-// restored exactly. The caller owns the eval budget; outer error/budget flags
-// are preserved so evaluating inside an exception stop does not clobber them.
 template <typename Fn>
 bool run_caught(Fn&& fn, std::string& err) {
-  if (csp >= control_stack_last - 2 || sp + 16 >= end_of_stack) {
+  if (csp >= control_stack_last - 3 || sp + 16 >= end_of_stack) {
     err = "call stack too deep to evaluate";
     return false;
   }
@@ -1278,13 +1523,18 @@ bool run_caught(Fn&& fn, std::string& err) {
   max_eval_error = 0;
   svalue_t saved_catch = catch_value;
   catch_value = const1;
+  // Isolate FRAME_CATCH behind a FRAME_FAKE barrier so restore_context()'s
+  // `refp->csp >= econ.save_csp` sweep only kills refs created inside fn(),
+  // keeping the paused frame's own live ref_t and MAP_LOCKED intact.
+  push_control_stack(FRAME_FAKE);
+  csp->num_local_variables = csp > control_stack ? (csp - 1)->num_local_variables : 0;
   save_context(&econ);
   push_control_stack(FRAME_CATCH);
   csp->num_local_variables = csp > control_stack ? (csp - 1)->num_local_variables : 0;
   bool ok = true;
   try {
     fn();
-    pop_control_stack();  // the catch frame (fn's own frames are popped)
+    pop_control_stack();
   } catch (const char*) {
     restore_context(&econ);
 #ifdef DEBUG
@@ -1294,7 +1544,7 @@ bool run_caught(Fn&& fn, std::string& err) {
     if (catch_value.type == T_STRING) {
       err = catch_value.u.string;
       if (!err.empty() && err[0] == '*') {
-        err.erase(0, 1);  // the driver's "system error" marker
+        err.erase(0, 1);
       }
       while (!err.empty() && err.back() == '\n') {
         err.pop_back();
@@ -1304,12 +1554,22 @@ bool run_caught(Fn&& fn, std::string& err) {
     }
     free_svalue(&catch_value, "debugger eval");
     catch_value = const1;
+  } catch (...) {
+    restore_context(&econ);
+#ifdef DEBUG
+    stack_in_use_as_temporary = saved_temporaries;
+#endif
+    ok = false;
+    err = "internal error";
+    free_svalue(&catch_value, "debugger eval");
+    catch_value = const1;
   }
   pop_context(&econ);
+  pop_control_stack();  // pops the FRAME_FAKE barrier
   free_svalue(&catch_value, "debugger eval restore");
   catch_value = saved_catch;
   eval_note_caught_error();
-  eval_budget_reset();  // the debugger owns this budget
+  eval_budget_reset();
   if (saved_too_deep) {
     too_deep_error = saved_too_deep;
   }
@@ -1322,19 +1582,39 @@ bool run_caught(Fn&& fn, std::string& err) {
   return ok;
 }
 
-// "clone/dap_fixture.lpc" -> "clone/dap_fixture" (the object-table key).
-std::string object_key_for(const program_t* p) {
-  std::string n = p && p->filename ? p->filename : "";
+std::string_view object_key_view(const program_t* p) {
+  std::string_view n = (p && p->filename) ? p->filename : "";
   if (n.size() > 4 && n.compare(n.size() - 4, 4, ".lpc") == 0) {
-    n.erase(n.size() - 4);
+    n.remove_suffix(4);
   } else if (n.size() > 2 && n.compare(n.size() - 2, 2, ".c") == 0) {
-    n.erase(n.size() - 2);
+    n.remove_suffix(2);
   }
   return n;
 }
 
-// The frame's argument and local slots, with the names an expression uses for
-// them: the captured source name, else argN / localN (as `variables` shows).
+std::string object_key_for(const program_t* p) { return std::string(object_key_view(p)); }
+
+bool prog_inherits(const program_t* p, const program_t* target,
+                   std::unordered_map<const program_t*, bool>& memo) {
+  if (!p || !target) {
+    return false;
+  }
+  if (p == target) {
+    return true;
+  }
+  if (auto it = memo.find(p); it != memo.end()) {
+    return it->second;
+  }
+  memo[p] = false;
+  for (int i = 0; i < p->num_inherited; i++) {
+    if (prog_inherits(p->inherit[i].prog, target, memo)) {
+      memo[p] = true;
+      return true;
+    }
+  }
+  return false;
+}
+
 void frame_slots(const FrameRegs& f, std::vector<std::string>& names,
                  std::vector<svalue_t*>& slots) {
   std::string fname;
@@ -1343,18 +1623,30 @@ void frame_slots(const FrameRegs& f, std::vector<std::string>& names,
   if (na < 0 || !f.fp_) {
     return;
   }
+  const control_stack_t* eff = enclosing_func_entry(f);
+  const lpc_local_names_t* slot_names = nullptr;
+  if (eff && frame_kind(eff->framekind) == FRAME_FUNCTION && f.prog) {
+    int const findex = static_cast<int>(eff->fr.table_index);
+    if (findex >= 0 && findex < f.prog->num_functions_defined) {
+      lpc_local_names_t** table = lpc_debugger_local_names(f.prog);
+      slot_names = table ? table[findex] : nullptr;
+    }
+  }
   std::unordered_set<std::string> seen;
   for (int pass = 0; pass < 2; pass++) {
     bool const args = pass == 0;
     int const n = slot_count(f, args, na, nl);
     for (int i = 0; i < n; i++) {
       int const slot = args ? i : na + i;
-      const char* real = local_name_for(f, slot);
+      if (!is_plain_lpc_value(f.fp_[slot].type)) {
+        continue;  // raw T_REF / internal lvalue / error-handler slots cannot cross __dbg_eval
+      }
+      const char* real = slot_names ? slot_names->at(slot) : nullptr;
       std::string name = real ? real : ((args ? "arg" : "local") + std::to_string(i));
       if (!seen.insert(name).second) {
-        name = "__dbg_slot" + std::to_string(slot);  // a shadowed duplicate
+        name = "__dbg_slot" + std::to_string(slot);
       }
-      names.push_back(name);
+      names.push_back(std::move(name));
       slots.push_back(f.fp_ + slot);
     }
   }
@@ -1380,7 +1672,7 @@ bool resolve_hover_path(const FrameRegs& f, const std::string& raw_expr, const s
   }
   if (!cur) {
     std::string ignored;
-    cur = resolve_global(f.ob, base, ignored);
+    cur = resolve_global(f.ob, base, ignored, f.prog, f.var_offset);
   }
   if (!cur) {
     err = "not a variable here";
@@ -1419,11 +1711,11 @@ bool resolve_hover_path(const FrameRegs& f, const std::string& raw_expr, const s
         }
         cur = v;
       } else {
-        size_t num_start = pos;
+        size_t const num_start = pos;
         if (pos < expr.size() && expr[pos] == '-') {
           pos++;
         }
-        size_t digits = pos;
+        size_t const digits = pos;
         while (pos < expr.size() && isdigit(static_cast<unsigned char>(expr[pos]))) {
           pos++;
         }
@@ -1519,10 +1811,14 @@ bool resolve_hover_path(const FrameRegs& f, const std::string& raw_expr, const s
   return true;
 }
 
-// Compiles (or reuses) the eval program; *runtime_index is __dbg_eval's.
 program_t* compile_eval_program(object_t* ob, const program_t* ctx_prog, int ctx_idx,
                                 const std::vector<std::string>& names, const std::string& expr,
-                                int* runtime_index, std::string& err) {
+                                int* runtime_index, bool* cached, std::string& err) {
+  *cached = false;
+  if (current_file != nullptr) {
+    err = "cannot compile expression while LPC compilation is in progress";
+    return nullptr;
+  }
   if (trim_ascii(expr).empty()) {
     err = "empty expression";
     return nullptr;
@@ -1531,6 +1827,17 @@ program_t* compile_eval_program(object_t* ob, const program_t* ctx_prog, int ctx
   std::string const base = object_key_for(ob->prog);
   object_t* holder = base.empty() ? nullptr : ObjectTable::instance().find(base);
   bool const inherit = holder && !(holder->flags & O_DESTRUCTED) && holder->prog == ob->prog;
+
+  EvalCacheKey key{ob->prog, ctx_prog, ctx_idx, inherit, names, expr};
+  bool const cacheable = expr.size() <= kEvalCacheExprCap;
+  if (cacheable) {
+    auto hit = s.eval_cache.find(key);
+    if (hit != s.eval_cache.end()) {
+      *runtime_index = hit->second.runtime_index;
+      *cached = true;
+      return hit->second.prog;
+    }
+  }
 
   std::string src;
   if (inherit) {
@@ -1546,49 +1853,65 @@ program_t* compile_eval_program(object_t* ob, const program_t* ctx_prog, int ctx
   }
   src += " });\n}\n";
 
-  char keybuf[64];
-  snprintf(keybuf, sizeof(keybuf), "%p/%p/%d/", static_cast<const void*>(ob->prog),
-           static_cast<const void*>(ctx_prog), ctx_idx);
-  std::string const key = keybuf + src;
-  auto hit = s.eval_cache.find(key);
-  program_t* prog = hit != s.eval_cache.end() ? hit->second : nullptr;
+  if (cacheable && s.eval_cache.size() >= kEvalCacheMax) {
+    eval_cache_clear();
+  }
+  bool const prev_quiet = compiler_diags_quiet;
+  bool const prev_eval = g_compile.debugger_eval;
+  compiler_diags_quiet = true;
+  g_compile.debugger_eval = true;
+  DEFER {
+    compiler_diags_quiet = prev_quiet;
+    g_compile.debugger_eval = prev_eval;
+    if (inherit_file) {
+      FREE(inherit_file);
+      inherit_file = nullptr;
+    }
+    inherit_file_source.clear();
+  };
+  program_t* prog = nullptr;
+  std::string thrown;
+  bool const ran = run_caught([&] { prog = compile_file(src, "__debugger_eval"); }, thrown);
   if (!prog) {
-    if (s.eval_cache.size() >= kEvalCacheMax) {
-      eval_cache_clear();
-    }
-    bool const prev_quiet = compiler_diags_quiet;
-    bool const prev_eval = g_compile.debugger_eval;
-    compiler_diags_quiet = true;
-    g_compile.debugger_eval = true;
-    DEFER {
-      compiler_diags_quiet = prev_quiet;
-      g_compile.debugger_eval = prev_eval;
-    };
-    std::string thrown;
-    bool const ran = run_caught([&] { prog = compile_file(src, "__debugger_eval"); }, thrown);
-    if (!prog) {
-      for (const auto& d : compiler_diags) {
-        if (!d.is_warning) {
-          err = std::string(d.message.data(), d.message.size());
-          break;
-        }
+    for (const auto& d : compiler_diags) {
+      if (!d.is_warning) {
+        err = std::string(d.message.data(), d.message.size());
+        break;
       }
-      if (err.empty()) {
-        err = ran ? "the expression does not compile" : thrown;
+    }
+    if (err.empty()) {
+      err = ran ? "the expression does not compile" : thrown;
+    }
+    return nullptr;
+  }
+
+  int found_idx = -1;
+  int dbg_eval_count = 0;
+  int const expected_vars = inherit ? ob->prog->num_variables_total : 0;
+  bool valid_eval_prog =
+      (prog->num_variables_defined == 0 && prog->num_variables_total == expected_vars);
+  if (valid_eval_prog) {
+    for (int i = 0; i < prog->num_functions_defined; i++) {
+      const char* fname = prog->function_table[i].funcname;
+      if (fname && strcmp(fname, "__dbg_eval") == 0) {
+        found_idx = prog->last_inherited + i;
+        dbg_eval_count++;
       }
-      return nullptr;
     }
-    s.eval_cache[key] = prog;
+    valid_eval_prog = (dbg_eval_count == 1 && found_idx >= 0);
   }
-  for (int i = 0; i < prog->num_functions_defined; i++) {
-    if (prog->function_table[i].funcname &&
-        !strcmp(prog->function_table[i].funcname, "__dbg_eval")) {
-      *runtime_index = prog->last_inherited + i;
-      return prog;
-    }
+  if (!valid_eval_prog) {
+    free_prog(&prog);
+    err = "expression is not valid in debugger evaluation";
+    return nullptr;
   }
-  err = "internal: __dbg_eval not found";
-  return nullptr;
+
+  if (cacheable) {
+    s.eval_cache[std::move(key)] = {prog, found_idx};
+    *cached = true;
+  }
+  *runtime_index = found_idx;
+  return prog;
 }
 
 bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_idx,
@@ -1603,26 +1926,13 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
     err = "the target object is gone";
     return false;
   }
-  int runtime_index = -1;
-  program_t* prog = compile_eval_program(ob, ctx_prog, ctx_idx, names, expr, &runtime_index, err);
-  if (!prog) {
-    return false;
-  }
   if (sp + static_cast<ptrdiff_t>(slots.size()) + 16 >= end_of_stack) {
     err = "evaluation stack full";
     return false;
   }
 
-  // Pin prog and ob across evaluation: evaluated LPC may load/destruct objects,
-  // which clears eval_cache while __dbg_eval is still executing.
-  program_t* active_prog = prog;
-  reference_prog(active_prog, "debugger eval");
-  g_session.active_eval_progs.push_back(active_prog);
-  DEFER {
-    g_session.active_eval_progs.pop_back();
-    free_prog(&active_prog);
-  };
   vm::Value ob_pin = vm::Value::addref(ob);
+  program_t* const expected_prog = ob->prog;
 
   bool const prev_in_eval = g_session.in_eval;
   g_session.in_eval = true;
@@ -1631,11 +1941,68 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
   save_command_giver(command_giver);
   DEFER { restore_command_giver(); };
 
-  // Its own budget: the mud's evaluation limit. While stopped the VM's timer
-  // is disarmed; from a breakpoint condition it is the running evaluation's,
-  // whose remaining budget is put back afterwards; while idle it disarms.
+  DebugEvalVmState vm_state{};
+  debug_eval_save_vm_state(&vm_state);
+  g_session.saved_vm_values.push_back(vm_state.parked_owner);
+  vm_state.parked_owner = const0;
+  DEFER {
+    if (!g_session.saved_vm_values.empty()) {
+      vm_state.parked_owner = g_session.saved_vm_values.back();
+      g_session.saved_vm_values.pop_back();
+    }
+    debug_eval_restore_vm_state(&vm_state);
+  };
+
   int64_t const outer_budget = get_eval();
   set_eval(max_eval_cost > 0 ? max_eval_cost : 1000000);
+  DEFER {
+    uint64_t restore_budget = 0;
+    if (!g_session.stopped) {
+      if (g_session.in_hook) {
+        restore_budget = outer_budget > 0 ? static_cast<uint64_t>(outer_budget) : 1;
+      } else if (outer_budget > 0) {
+        restore_budget = static_cast<uint64_t>(outer_budget);
+      }
+    }
+    set_eval(restore_budget);
+  };
+
+  int runtime_index = -1;
+  bool cached = false;
+  program_t* prog =
+      compile_eval_program(ob, ctx_prog, ctx_idx, names, expr, &runtime_index, &cached, err);
+  if (!prog) {
+    return false;
+  }
+  if ((ob->flags & O_DESTRUCTED) || ob->prog != expected_prog) {
+    if (!cached) {
+      free_prog(&prog);
+    }
+    err = "the target object is gone";
+    return false;
+  }
+  if (!slots.empty() && orig_frame) {
+    FrameRegs fcheck;
+    if (!get_frame(frame_id, fcheck) || fcheck.fp_ != orig_frame->fp_ ||
+        fcheck.nslots < orig_frame->nslots) {
+      if (!cached) {
+        free_prog(&prog);
+      }
+      err = "frame is gone";
+      return false;
+    }
+  }
+
+  program_t* active_prog = prog;
+  if (cached) {
+    reference_prog(active_prog, "debugger eval");
+  }
+  g_session.active_eval_progs.push_back(active_prog);
+  DEFER {
+    g_session.active_eval_progs.pop_back();
+    free_prog(&active_prog);
+  };
+
   svalue_t result{};
   result.type = T_NUMBER;
   bool const ok = run_caught(
@@ -1651,18 +2018,9 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
         current_object = ob;
         function_t* fn = setup_new_frame(runtime_index);
         call_program(current_prog, fn->address);
-        result = *sp--;  // take the returned array
+        result = *sp--;
       },
       err);
-  uint64_t restore_budget = 0;
-  if (!g_session.stopped) {
-    if (g_session.in_hook) {
-      restore_budget = outer_budget > 0 ? static_cast<uint64_t>(outer_budget) : 1;
-    } else if (outer_budget > 0) {
-      restore_budget = static_cast<uint64_t>(outer_budget);
-    }
-  }
-  set_eval(restore_budget);
   if (!ok) {
     return false;
   }
@@ -1675,17 +2033,18 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
 
   if (!slots.empty() && orig_frame) {
     FrameRegs f2;
-    if (get_frame(frame_id, f2) && f2.fp_ == orig_frame->fp_ && f2.ob &&
-        !(f2.ob->flags & O_DESTRUCTED)) {
-      // Write back the locals the expression changed (`i = 5`). A displaced
-      // compound value is kept alive like setVariable's (Session::displaced).
+    if (get_frame(frame_id, f2) && f2.fp_ == orig_frame->fp_ && f2.nslots >= orig_frame->nslots &&
+        f2.ob && !(f2.ob->flags & O_DESTRUCTED)) {
       for (size_t i = 0; i < slots.size(); i++) {
         svalue_t* now = &result.u.arr->item[i + 1];
         svalue_t* slot = slots[i];
-        if (svalue_same_slot(now, slot)) {
+        if (!is_plain_lpc_value(slot->type) || svalue_same_slot(now, slot)) {
           continue;
         }
         if (slot->type != T_NUMBER && slot->type != T_REAL) {
+          if (g_session.displaced.size() >= kMaxDisplaced) {
+            continue;
+          }
           svalue_t keep;
           assign_svalue_no_free(&keep, slot);
           g_session.displaced.push_back(keep);
@@ -1702,20 +2061,50 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
 }
 
 djson format_eval_response(svalue_t&& value, bool allow_handles) {
-  if (allow_handles) {
-    g_session.displaced.push_back(value);
-    djson var = render_var("", &g_session.displaced.back());
-    djson body = {{"result", var["value"]},
-                  {"type", var["type"]},
-                  {"variablesReference", var["variablesReference"]}};
-    if (var.contains("indexedVariables")) {
-      body["indexedVariables"] = var["indexedVariables"];
+  bool const is_compound =
+      value.type == T_ARRAY || value.type == T_CLASS || value.type == T_MAPPING ||
+      value.type == T_BUFFER || value.type == T_OBJECT;
+  if (allow_handles && is_compound && g_session.stop_pinned.size() < kMaxHandles) {
+    djson var = render_var("", &value);
+    int const ref = var.contains("variablesReference") ? var["variablesReference"].get<int>() : 0;
+    if (ref != 0) {
+      g_session.stop_pinned.push_back(value);
+      int const hidx = ref - kHandleBase;
+      if (hidx >= 0 && hidx < static_cast<int>(g_session.handles.size())) {
+        g_session.handles[hidx].pinned = true;
+      }
+      void* pinned_ptr = nullptr;
+      switch (value.type) {
+        case T_ARRAY:
+        case T_CLASS:
+          pinned_ptr = value.u.arr;
+          break;
+        case T_MAPPING:
+          pinned_ptr = value.u.map;
+          break;
+        case T_BUFFER:
+          pinned_ptr = value.u.buf;
+          break;
+        case T_OBJECT:
+          pinned_ptr = value.u.ob;
+          break;
+        default:
+          break;
+      }
+      if (pinned_ptr) {
+        g_session.stop_pinned_ptrs.insert(pinned_ptr);
+      }
+      djson body = {{"result", var["value"]},
+                    {"type", var["type"]},
+                    {"variablesReference", ref}};
+      if (var.contains("indexedVariables")) {
+        body["indexedVariables"] = var["indexedVariables"];
+      }
+      if (var.contains("namedVariables")) {
+        body["namedVariables"] = var["namedVariables"];
+      }
+      return body;
     }
-    if (var.contains("namedVariables")) {
-      body["namedVariables"] = var["namedVariables"];
-    }
-    send_event("invalidated", {{"areas", djson::array({"variables"})}});
-    return body;
   }
   djson body = {{"result", preview(&value)},
                 {"type", type_name(&value)},
@@ -1724,13 +2113,88 @@ djson format_eval_response(svalue_t&& value, bool allow_handles) {
   return body;
 }
 
+bool prog_inherits_key(const program_t* p, std::string_view key,
+                       std::unordered_map<const program_t*, bool>& memo) {
+  if (!p || key.empty()) {
+    return false;
+  }
+  if (auto it = memo.find(p); it != memo.end()) {
+    return it->second;
+  }
+  memo[p] = false;
+  for (int i = 0; i < p->num_inherited; i++) {
+    const program_t* inh = p->inherit[i].prog;
+    if (inh && (object_key_view(inh) == key || prog_inherits_key(inh, key, memo))) {
+      memo[p] = true;
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 void eval_cache_clear() {
-  std::map<std::string, program_t*> dying;
+  std::map<EvalCacheKey, EvalCacheEntry> dying;
   dying.swap(g_session.eval_cache);
-  for (auto& [key, prog] : dying) {
-    program_t* p = prog;
+  for (auto& [key, entry] : dying) {
+    program_t* p = entry.prog;
+    free_prog(&p);
+  }
+}
+
+void eval_cache_evict_program(const program_t* target) {
+  if (!target || g_session.eval_cache.empty()) {
+    return;
+  }
+  std::unordered_map<const program_t*, bool> memo;
+  std::vector<program_t*> dying;
+  for (auto it = g_session.eval_cache.begin(); it != g_session.eval_cache.end();) {
+    if (it->first.ob_prog == target || it->first.ctx_prog == target ||
+        prog_inherits(it->second.prog, target, memo)) {
+      dying.push_back(it->second.prog);
+      it = g_session.eval_cache.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (program_t* p : dying) {
+    free_prog(&p);
+  }
+}
+
+void eval_cache_on_program_loaded(const program_t* prog) {
+  if (!prog || g_session.eval_cache.empty()) {
+    return;
+  }
+  std::string_view const loaded_key = object_key_view(prog);
+  if (simul_efun_ob && simul_efun_ob->prog &&
+      (simul_efun_ob->prog == prog ||
+       (!loaded_key.empty() && object_key_view(simul_efun_ob->prog) == loaded_key))) {
+    eval_cache_clear();
+    return;
+  }
+  if (loaded_key.empty()) {
+    return;
+  }
+  std::unordered_map<const program_t*, bool> memo;
+  std::vector<program_t*> dying;
+  for (auto it = g_session.eval_cache.begin(); it != g_session.eval_cache.end();) {
+    bool const match_ob =
+        (it->first.ob_prog != prog && object_key_view(it->first.ob_prog) == loaded_key);
+    bool const match_ctx =
+        (it->first.ctx_prog && it->first.ctx_prog != prog &&
+         object_key_view(it->first.ctx_prog) == loaded_key);
+    bool const match_inh =
+        (it->first.ob_prog != prog && prog_inherits_key(it->second.prog, loaded_key, memo));
+    if (match_ob || match_ctx || match_inh) {
+      dying.push_back(it->second.prog);
+      it = g_session.eval_cache.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (program_t* p : dying) {
     free_prog(&p);
   }
 }
@@ -1745,22 +2209,36 @@ bool evaluate_in_frame(int frame_id, const std::string& expr, svalue_t* out, std
     err = "no such frame";
     return false;
   }
+  const control_stack_t* eff = enclosing_func_entry(f);
+  int const ctx_idx = (eff && frame_kind(eff->framekind) == FRAME_FUNCTION)
+                          ? static_cast<int>(eff->fr.table_index)
+                          : -1;
   std::vector<std::string> names;
   std::vector<svalue_t*> slots;
   frame_slots(f, names, slots);
-  return eval_compiled_in_object(f.ob, f.prog, static_cast<int>(f.entry->fr.table_index), names,
-                                 slots, frame_id, &f, expr, out, err, wrote_back);
+  return eval_compiled_in_object(f.ob, f.prog, ctx_idx, names, slots, frame_id, &f, expr, out, err,
+                                 wrote_back);
 }
 
-bool lpc_value_is_true(const svalue_t* v) { return !(v->type == T_NUMBER && v->u.number == 0); }
+bool lpc_value_is_true(const svalue_t* v) {
+  if (!v) {
+    return false;
+  }
+  if (v->type == T_NUMBER && v->u.number == 0) {
+    return false;
+  }
+  if (v->type == T_REAL && v->u.real == 0.0) {
+    return false;
+  }
+  return true;
+}
 
-djson evaluate_request(const djson& args, std::string& err) {
-  std::string const expr = args.contains("expression") && args["expression"].is_string()
-                               ? args["expression"].get<std::string>()
-                               : "";
-  std::string const context =
-      args.contains("context") && args["context"].is_string() ? args["context"].get<std::string>()
-                                                              : "";
+djson evaluate_request(const djson& args, std::string& err, bool* invalidated) {
+  if (invalidated) {
+    *invalidated = false;
+  }
+  std::string const expr = json_str(args, "expression");
+  std::string const context = json_str(args, "context");
   int const frame_id = json_arg_int(args, "frameId", 0);
 
   if (context == "hover") {
@@ -1786,23 +2264,27 @@ djson evaluate_request(const djson& args, std::string& err) {
   }
   pin_handles_for_eval();
   svalue_t value{};
-  if (!evaluate_in_frame(frame_id, expr, &value, err)) {
+  bool wrote_back = false;
+  if (!evaluate_in_frame(frame_id, expr, &value, err, &wrote_back)) {
     return djson();
+  }
+  if (invalidated) {
+    *invalidated = wrote_back || (context == "repl");
   }
   return format_eval_response(std::move(value), g_session.stopped);
 }
 
-djson evaluate_object_request(const djson& args, std::string& err) {
+djson evaluate_object_request(const djson& args, std::string& err, bool* invalidated) {
+  if (invalidated) {
+    *invalidated = false;
+  }
   if (!CONFIG_INT(__RC_DEBUGGER_EVAL__)) {
     err = "expression evaluation is disabled ('debugger eval : 0')";
     return djson();
   }
-  std::string const expr = args.contains("expression") && args["expression"].is_string()
-                               ? args["expression"].get<std::string>()
-                               : "";
-  std::string const obj_name = args.contains("object") && args["object"].is_string()
-                                   ? args["object"].get<std::string>()
-                                   : "";
+  std::string const expr = json_str(args, "expression");
+  std::string const obj_name = json_str(args, "object");
+  std::string const context = json_str(args, "context");
   object_t* ob = obj_name.empty() ? master_ob : find_object2(obj_name.c_str());
   if (!ob || (ob->flags & O_DESTRUCTED) || !ob->prog) {
     err = "target object not found";
@@ -1814,6 +2296,9 @@ djson evaluate_object_request(const djson& args, std::string& err) {
   svalue_t value{};
   if (!eval_compiled_in_object(ob, ob->prog, -1, {}, {}, 0, nullptr, expr, &value, err, nullptr)) {
     return djson();
+  }
+  if (invalidated && g_session.stopped && context != "watch") {
+    *invalidated = true;
   }
   return format_eval_response(std::move(value), g_session.stopped);
 }
@@ -1850,23 +2335,27 @@ std::string instruction_reference(program_t* prog, const char* addr) {
   if (!prog || !addr || addr < prog->program || addr >= prog->program + prog->program_size) {
     return std::string();
   }
-  return hex_address(program_base(prog) + static_cast<uint64_t>(addr - prog->program));
+  return hex_address(program_base(prog) + kDisasmOffsetBias +
+                     static_cast<uint64_t>(addr - prog->program));
 }
 
 void program_ids_forget(const program_t* prog) {
   auto& s = g_session;
-  auto it = s.prog_ids.find(prog);
-  if (it != s.prog_ids.end()) {
-    s.id_progs.erase(it->second);
-    s.prog_ids.erase(it);
+  if (!s.disasm_cache.empty()) {
+    s.disasm_cache.erase(prog);
+  }
+  if (!s.prog_ids.empty()) {
+    auto it = s.prog_ids.find(prog);
+    if (it != s.prog_ids.end()) {
+      s.id_progs.erase(it->second);
+      s.prog_ids.erase(it);
+    }
   }
 }
 
 djson disassemble_request(const djson& args, std::string& err) {
   auto& s = g_session;
-  std::string const ref = args.contains("memoryReference") && args["memoryReference"].is_string()
-                              ? args["memoryReference"].get<std::string>()
-                              : std::string();
+  std::string const ref = json_str(args, "memoryReference");
   char* end = nullptr;
   errno = 0;
   unsigned long long const base = strtoull(ref.c_str(), &end, 16);
@@ -1874,12 +2363,12 @@ djson disassemble_request(const djson& args, std::string& err) {
     err = "bad memoryReference";
     return nullptr;
   }
-  // Decompose before applying the signed byte offset so an offset past 0 or
-  // near INT64_MAX cannot carry into the program-id bits or trigger signed UB.
   uint32_t const pid = static_cast<uint32_t>(base >> 32);
-  int64_t const aoff =
-      static_cast<int64_t>(base & 0xffffffffull) + static_cast<int64_t>(json_arg_int(args, "offset", 0));
-  int const ioff = json_arg_int(args, "instructionOffset", 0);
+  int64_t const aoff = static_cast<int64_t>(base & 0xffffffffull) -
+                       static_cast<int64_t>(kDisasmOffsetBias) +
+                       static_cast<int64_t>(json_arg_int(args, "offset", 0));
+  int const raw_ioff = json_arg_int(args, "instructionOffset", 0);
+  int const ioff = std::max(-0x20000000, std::min(raw_ioff, 0x20000000));
   int const count = std::max(0, std::min(json_arg_int(args, "instructionCount", 0), 10000));
   auto it = s.id_progs.find(pid);
   if (it == s.id_progs.end()) {
@@ -1889,61 +2378,70 @@ djson disassemble_request(const djson& args, std::string& err) {
   program_t* prog = it->second;
   uint64_t const pbase = static_cast<uint64_t>(pid) << 32;
 
-  djson const rows = disassemble_program_rows(prog);
-  int64_t const nrows = static_cast<int64_t>(rows.size());
-  // The row containing the anchor: the last one starting at or before it.
-  int64_t at = 0;
-  for (int64_t i = 0; i < nrows; i++) {
-    if (rows[i].value("a", static_cast<int64_t>(0)) > aoff) {
-      break;
+  auto it_cache = s.disasm_cache.find(prog);
+  if (it_cache == s.disasm_cache.end()) {
+    if (s.disasm_cache.size() >= kDisasmCacheMaxProgs) {
+      s.disasm_cache.clear();
     }
-    at = i;
+    it_cache = s.disasm_cache.emplace(prog, disassemble_program_rows_vec(prog)).first;
+  }
+  const std::vector<DisasmRow>& rows = it_cache->second;
+  int64_t const nrows = static_cast<int64_t>(rows.size());
+  int64_t at = 0;
+  if (nrows > 0 && aoff > 0) {
+    auto uit = std::upper_bound(
+        rows.begin(), rows.end(), static_cast<size_t>(aoff),
+        [](size_t val, const DisasmRow& row) { return val < row.addr; });
+    if (uit != rows.begin()) {
+      at = static_cast<int64_t>((uit - 1) - rows.begin());
+    }
   }
 
   djson out = djson::array();
-  std::string last_file;
+  const char* last_file = nullptr;
   int last_line = -1;
   for (int64_t k = 0; k < count; k++) {
     int64_t const i = at + ioff + k;
-    if (i < 0 || i >= nrows) {
-      // DAP: always return instructionCount entries; fill outside the
-      // program with invalid ones at unique, ordered addresses.
-      uint64_t const a = i < 0 ? pbase - static_cast<uint64_t>(-i)
-                               : pbase + prog->program_size + static_cast<uint64_t>(i - nrows);
-      out.push_back({{"address", hex_address(a)}, {"instruction", ""},
+    if (i < 0) {
+      uint64_t const pre = (-i < static_cast<int64_t>(kDisasmOffsetBias))
+                               ? (kDisasmOffsetBias - static_cast<uint64_t>(-i))
+                               : static_cast<uint64_t>(k);
+      out.push_back({{"address", hex_address(pbase + pre)},
+                     {"instruction", ""},
                      {"presentationHint", "invalid"}});
       continue;
     }
-    const djson& r = rows[i];
-    std::string text = r.value("m", "");
-    std::string const ops = r.value("o", "");
-    if (!ops.empty()) {
-      text += " " + ops;
+    if (i >= nrows) {
+      uint64_t const post = kDisasmOffsetBias + static_cast<uint64_t>(prog->program_size) +
+                            static_cast<uint64_t>(i - nrows);
+      out.push_back({{"address", hex_address(pbase + post)},
+                     {"instruction", ""},
+                     {"presentationHint", "invalid"}});
+      continue;
     }
-    std::string bytes = r.value("x", "");
-    while (!bytes.empty() && bytes.back() == ' ') {
-      bytes.pop_back();
+    const DisasmRow& r = rows[static_cast<size_t>(i)];
+    std::string text = r.mnemonic;
+    if (!r.operands.empty()) {
+      text += ' ';
+      text += r.operands;
     }
-    djson ins = {{"address", hex_address(pbase + r.value("a", static_cast<uint64_t>(0)))},
-                 {"instructionBytes", bytes},
-                 {"instruction", text}};
-    if (r.contains("sym")) {
-      ins["symbol"] = r["sym"];
+    djson ins = {{"address", hex_address(pbase + kDisasmOffsetBias + r.addr)},
+                 {"instructionBytes", r.bytes},
+                 {"instruction", std::move(text)}};
+    if (r.sym && *r.sym) {
+      ins["symbol"] = r.sym;
     }
-    if (r.contains("f") && r.contains("l")) {
-      std::string const file = r["f"].get<std::string>();
-      int const line = r["l"].get<int>();
-      if (file != last_file || line != last_line) {
-        std::string path = "/" + file;
-        ins["location"] = {{"name", path.substr(path.rfind('/') + 1)}, {"path", path}};
-        ins["line"] = line;
-        last_file = file;
-        last_line = line;
+    if (r.file && r.line > 0) {
+      if (r.file != last_file || r.line != last_line) {
+        ins["location"] = source_json_for(r.file);
+        ins["line"] = r.line;
+        last_file = r.file;
+        last_line = r.line;
       }
     }
     out.push_back(std::move(ins));
   }
-  return djson{{"instructions", out}};
+  return djson{{"instructions", std::move(out)}};
 }
 
 }  // namespace dbg

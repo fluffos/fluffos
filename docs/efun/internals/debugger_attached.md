@@ -13,12 +13,12 @@ title: internals / debugger_attached
 
 ### DESCRIPTION
 
-    Returns 1 if a WebSocket LPC debugger client is currently attached to
+    Returns 1 if an LPC debugger client is currently attached to
     the driver, 0 otherwise. Cheap to call, so it can guard debugger-only
     diagnostics (e.g. before calling `debug_break()`, or before building an
     expensive debug value) without cost when no debugger is attached.
 
-    See the [WebSocket LPC Debugger](/concepts/general/debugger)
+    See the [LPC Debugger](/concepts/general/debugger)
     guide for how to enable the debugger (`debugger port` in the config
     file).
 

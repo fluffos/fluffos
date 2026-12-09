@@ -1,15 +1,7 @@
-# FluffOS WebSocket LPC Debugger — Design & Implementation Plan
+# FluffOS LPC Debugger — Design & Implementation Plan
 
-Status: **Phases 0-2 IMPLEMENTED; completion plan in [§18](#18-completion-plan-2026-12).**
-Listener, breakpoints (incl. pending-until-loaded), stepping, stack/scope/variable inspection with
-real local/argument names, `setVariable`, object and file browsing, exception filters, and the
-`debug_break()`/`debugger_attached()` efuns all ship today. §18 is the plan to finish the debugger:
-correctness gaps found when the branch was merged onto a driver that had since gained async/await
-and hot reload, then evaluate/conditions/logpoints, function breakpoints, async visibility, and the
-editor/transport extras. This document is kept as the planning/rationale record — resolved open
-questions are struck through in [§17](#17-open-questions--clarifying-questions) rather than
-deleted, and phase/status markers are added inline at the sections they affect, but for exact
-current behavior the code is the source of truth.
+Status: **Implemented (plain-TCP DAP debug server; [§18](#18-completion-plan-2026-12) complete).**
+Plain-TCP DAP listener (`Content-Length` framing over `libevent`), breakpoints (incl. pending-until-loaded, `#include`d headers, `hitCondition`, conditions, logpoints, function breakpoints), stepping (including `next` over `await` and instruction granularity), stack/scope/variable inspection with real local/argument names, `setVariable`, `evaluate`/watch/REPL/hover, disassembly, async coroutine threads, object and file browsing, exception filters, `master::valid_debugger()` default-deny gate, and the `debug_break()`/`debugger_attached()` efuns all ship today. The initial design explored a dedicated WebSocket/TLS transport (`transport_lws.cc`) and companion VS Code extension (`tools/vscode-lpc-debug/`, `tools/dap-ws-bridge.js`); those were dropped before merge in favor of a single plain-TCP DAP debug server (`transport_tcp.cc`) that works directly with VS Code `debugServer`, `nvim-dap`, and any standard DAP client. For exact current behavior, the code is the source of truth.
 
 ---
 
@@ -221,10 +213,7 @@ Each decision is **Proposed** until reviewed; §17 carries the matching open que
                    └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-The **session core is transport-agnostic**: `DebugTransport` is a small interface (send message /
-poll for messages / close), mirroring how `Transport` (src/net/transport.h) abstracts user byte
-streams. Phase 1 ships one implementation (`transport_lws.cc`); raw-TCP DAP or a WASM/jsbridge
-transport can be added without touching the session core.
+The **session core is transport-agnostic**: `transport_tcp.cc` provides the plain-TCP `Content-Length` listener/bufferevent transport on a private `event_base` (with no `libwebsockets` dependency); a WASM/`jsbridge` transport can still be added later without touching the session core.
 
 ---
 
@@ -238,15 +227,13 @@ ranges; regenerate `docs/driver/config.md` with `docs/gen_config_docs.py`; add t
 
 | Option | Type/slot | Default | Meaning |
 |---|---|---|---|
-| `debugger port` | `CFG_INT(76)`, 0–65535 | `0` | 0 = feature fully disabled; otherwise ws listen port |
+| `debugger port` | `CFG_INT(76)`, 0–65535 | `0` | 0 = feature fully disabled; otherwise plain-TCP DAP listen port |
+| `debugger eval` | `CFG_INT(77)`, 0–1 | `1` | 1 = enable stopped/object expression evaluation, conditions, logpoints; 0 = inspect-only |
 | `debugger address` | `CFG_STR(19)` | `127.0.0.1` | bind address for the listener |
 | `debugger password` | `CFG_STR(20)` | empty | shared secret checked at attach; **required if `debugger address` is non-loopback** (driver refuses to boot the listener otherwise) |
 
 Local/argument name capture (§9) has no separate rc option: it's always on whenever `debugger port`
 ≠ 0, so there's exactly one knob to remember instead of two.
-
-TLS (`debugger tls : cert=… key=…`, mirroring `external_port_N_tls`) is phase 2; primary use is
-loopback/SSH-tunneled.
 
 ### 5.2 Listener and connection lifecycle
 
@@ -478,15 +465,17 @@ Value tree:
   nothing runs; after any state-mutating request (`setVariable`, phase-3 `evaluate`) an
   `invalidated` event is sent.
 - Compound expansion: arrays (indexed children, paged with `start`/`count`,
-  `supportsVariablePaging`), mappings (key preview → value child), classes (member names are
-  available in the program), objects (name + expandable globals), functions (`funptr` kind +
-  owner), buffers (hex preview page).
-- Previews via `svalue_to_string` into a **capped** outbuffer (it has a recursion cap but no
-  length cap — the debugger supplies e.g. 256-char truncation with `… (+N more)`).
+  `supportsVariablePaging`), mappings (key preview → value child), classes (rendered as
+  indexed `member [i]` slots, since `T_CLASS` values are untagged `array_t`s), objects
+  (name + expandable globals), functions (`funptr` kind + owner), buffers (hex preview page).
+- Previews via `svalue_to_string` into a capped buffer (`kStringPreviewCap` = 200 chars).
 - Cycles are safe by construction (children are enumerated lazily one level at a time).
-- The inspector holds **no LPC references across resume** — everything is borrowed while stopped.
-  This deliberately keeps the debugger invisible to the Debug-build ref-count checker (AGENTS §3):
-  no `*_mark` machinery needed until phase 3's evaluate results (which are freed before resume).
+- Variable handles hold no LPC references across resume. Compound values pinned during `evaluate`
+  (`stop_pinned`) are freed on resume; displaced values overwritten by `setVariable`/eval writeback
+  (`displaced`) are held only for in-flight VM stack lvalues and freed as soon as execution is
+  idle (`release_displaced()`), and both plus cached `eval_cache` programs are marked for the
+  Debug ref-count checker via `lpc_debugger_mark_values()` and `lpc_debugger_mark_programs()` in
+  `checkmemory.cc`.
 
 `setVariable` (phase 2 -- IMPLEMENTED): re-walks the same container cases `variables` renders to
 resolve the target `svalue_t*` by the exact `name` a prior `variables` response gave it (frame
@@ -505,9 +494,7 @@ those). Assignment goes through `assign_svalue()` for correct ref handling, exac
 Standard DAP:
 - `loadedSources`: unique `prog->filename` over an `obj_list` walk (one entry per program, master
   path normalized).
-- `source`: return file content by mudlib path (driver-level read, same file layer as
-  `read_file`) so a remote client can display sources and set breakpoints without a shared
-  filesystem. Optional `checksums` for client-side staleness display.
+- `source`: return file content by mudlib path or `sourceReference` (driver-level read using canonical containment within the mudlib root, so symlinks/backslashes/drive prefixes cannot escape) so a remote client can display sources and set breakpoints without a shared filesystem. Optional `localRoot` in `attach` maps outbound/inbound paths directly to a local checkout.
 
 Custom (`fluffos/*`, surfaced in VS Code via `customRequest` + a TreeView):
 - `fluffos/objects` `{filter?, cursor?, limit}` → page of `{name, program, flags:
@@ -536,85 +523,47 @@ its own config/attach capability because it is arbitrary code execution by desig
 
 ---
 
-## 9. Compiler addition: local variable name tables (phase 2 -- IMPLEMENTED)
+## 9. Compiler addition: local variable name tables (IMPLEMENTED; revised in §18.2 M3)
 
-Problem: names die at `free_all_local_names()` (compiler.cc:380). Shipped design (simpler than the
-original sketch below the line):
+Problem: names die at `free_all_local_names()` (`compiler.cc`). Shipped design (`§18.2 M3` revision for zero disabled cost):
 
-- `rule_func()` (`compiler/internal/grammar_rules.cc`), right at the top of its `fun != -1` branch
-  (before any early-return in the default-argument-closure loop can skip it, and well before
-  `free_all_local_names()` fires later in the same function), snapshots `locals_ptr[]` into a plain
-  `short* function_t::local_names` array sized `num_arg + num_local`, indexed by
-  `locals_ptr[i].runtime_index` (NOT array position -- see "Scoping honesty" below), one
-  `store_prog_string()`-interned string-pool index per slot, `-1` for an uncaptured slot. Gated on
-  `lpc_debugger_wants_local_names()` (`debug_hook.h`) alone, which is `debugger port ≠ 0` -- no
-  separate rc option (open question 8 resolved: always-on, not opt-in).
-- **Not a new `A_LOCAL_NAMES` program section.** Unlike line numbers/classes/etc., functions get
-  *sorted* between compile-time and final program order (`func_index_map[]` in `epilog()`), so a
-  section needing that same reordering is more naturally carried as a field directly on
-  `function_t` -- it rides through `prog->function_table[i] = *FUNC(func_index_map[i]);`'s
-  struct-copy for free, exactly like `funcname` already does. The array itself is its own
-  heap block (`TAG_LOCAL_NAMES`, `src/base/internal/debugmalloc.h`), freed in
-  `deallocate_program()` and in `epilog()`'s superseded-entry cleanup, marked in
-  `checkmemory.cc`'s `TAG_PROGRAM` case (Debug builds) so it doesn't show up as an orphan block.
+- `rule_func()` (`compiler/internal/grammar_rules.cc`) snapshots `locals_ptr[]` into an `lpc_local_names_t*` block (`TAG_LOCAL_NAMES`) stored in compiler area `A_LOCAL_NAMES`, indexed by `locals_ptr[i].runtime_index`, holding one `make_shared_string()` pointer per slot (`nullptr` for an uncaptured slot) so the program's own string table is untouched. Gated on `lpc_debugger_wants_local_names()` (`debug_hook.h`), which is `debugger port > 0` -- no separate rc option.
+- `epilog()` reorders entries alongside functions and hands the `lpc_local_names_t**` table over to the debugger's side map `g_local_names` via `lpc_debugger_adopt_local_names()`, leaving zero extra fields on `program_t` or `function_t`. Freed via `lpc_debugger_on_program_freed()`, `epilog()`, and `clean_parser()`, and marked in `checkmemory.cc` via `lpc_debugger_local_names(prog)`.
 - **Scoping honesty**: a local declared inside a `for()`/`switch()` block calls `pop_n_locals()`
-  when that block closes, which drops it from `locals_ptr[]` (unrecoverable by the time
-  `rule_func()` captures) *without* giving its runtime slot back (`max_num_locals` only grows) --
-  so the table can have real gaps (`-1`) in the middle for slots later locals never reuse. No
-  pc-range refinement was needed to make this tolerable in practice; the debugger just falls back
-  to `argN`/`localN` for a gapped slot. `src/tests/test_debugger.cc`'s
+  when that block closes, which drops it from `locals_ptr[]` without giving its runtime slot back,
+  so the table can have gaps falling back to `argN`/`localN`. `src/tests/test_debugger.cc`'s
   `LocalNamesLeaveGapForScopedOutLoopVariable` pins this shape.
 - Programs compiled with `debugger port` unset simply show index names — the debugger degrades
-  gracefully per-program. `functions()`-style reflection is untouched. Anonymous/lambda functions
-  (`rule_primary_expr_anon_func()`) are not instrumented -- `rule_func()` is the only capture
-  site -- so funptr frames always show index names, a known v1 gap.
+  gracefully per-program. Anonymous/lambda functions (`rule_primary_expr_anon_func()`) are not
+  instrumented (`rule_func()` is the only capture site), so funptr frames always show index names.
 
 ---
 
-## 10. VS Code extension (`tools/vscode-lpc-debug/`)
+## 10. Editor integration (revised in §18.6)
 
-Thin by design — the driver speaks DAP, so the extension is mostly plumbing:
-
-- `package.json` contributes debugger type `fluffos` with an **attach** configuration:
-  `{host, port, token, remoteRoot (mudlib path, default "/"), localRoot (workspace folder),
-  stopOnEntry?: false}` and breakpoint enablement for LPC files (`.c`, `.lpc`, `.h`).
-- `DebugAdapterDescriptorFactory` → `DebugAdapterInlineImplementation` that opens the WebSocket
-  (subprotocol `dap`), forwards DAP messages 1:1, and performs **path mapping** both ways
-  (mudlib-absolute `/std/room.c` ⇄ `${localRoot}/std/room.c`); falls back to the DAP `source`
-  request (sourceReference) when a file has no local counterpart.
-- An **"LPC Objects" TreeView** backed by `fluffos/objects` / `fluffos/object`, with a "pin
-  object" → live-refresh affordance, and a command palette entry for `fluffos/files` browsing.
-- Works alongside (not inside) `tools/lpc-syntax/vscode`; merging later is a packaging decision.
-- Because the driver speaks standard DAP, **nvim-dap / other DAP clients work too** with a
-  ~10-line ws↔stdio shim (worth shipping as `tools/dap-ws-bridge.js` — it doubles as the e2e
-  test's transport and gives non-VS-Code users a path on day one).
+The earlier plan included an in-repo VS Code extension (`tools/vscode-lpc-debug/`) and WebSocket bridge (`tools/dap-ws-bridge.js`). Because the driver now serves standard DAP `Content-Length` framing directly over plain TCP (`debugger port`), VS Code (`debugServer`), `nvim-dap`, and other DAP-capable editors attach natively without any extension or external bridge; both scripts were removed.
 
 ## 11. Security model
 
-The debugger is **root on the mudlib**: it reads any object's variables (passwords included),
-phase 2 writes them, phase 3 executes arbitrary code. Therefore:
+The debugger is **root on the mudlib**: it reads any object's variables (passwords included), writes them via `setVariable`, and executes arbitrary LPC via `evaluate`/conditions/logpoints (`debugger eval : 0` disables execution). Therefore:
 
 1. Feature is dead code unless `debugger port` is configured (default 0). No LPC or network
    surface exists when disabled.
 2. Default bind `127.0.0.1`. Non-loopback bind **refuses to start** without `debugger password`.
-   TLS optional in phase 2 for non-tunneled remote use.
-3. Shared-secret check inside the DAP `attach` request; failures close the socket (rate-limited
-   logging, no oracle).
-4. Optional master apply veto: `valid_debugger(remote_ip)` (`docs/apply/master/valid_debugger.md`)
-   consulted at attach, after the password check succeeds but before the session is marked
-   attached — mudlibs can layer policy (IP allowlisting, logging, rate-limiting) without driver
-   rebuilds. Permissive when undefined (same convention as `valid_object`'s
-   `if (mret && !MASTER_APPROVED(mret, "valid_object"))` guard, not the restrictive `valid_socket`-style bare
-   check): a mudlib that already configured `debugger port`/`debugger password` without knowing
-   about this apply is never silently locked out by a driver upgrade. `remote_ip` comes from
-   `lws_get_peer_simple()` (no reverse DNS), captured once at `LWS_CALLBACK_ESTABLISHED` into
-   `Session::client_addr` — there is no per-connection address anywhere else in the transport.
-   Gated on `!s.attached` in `handle_request()` (`debug_server.cc`) so a redundant second
-   `attach` on an already-attached session — reachable from inside the stop loop, since DAP
-   requests are still serviced while stopped — never double-invokes the apply.
-5. Single client (D7); attach/detach events logged via `debug_message` and a `debug_level`
-   channel (`DBG_debugger` bit) for auditability.
-6. The debugger deliberately bypasses `valid_read`/`valid_write` (§8.3) — documented, not hidden.
+   Because plain-TCP DAP is never encrypted, prefer loopback binding plus an SSH tunnel for remote use.
+3. Shared-secret check inside the DAP `attach` request; failures close the socket and throttle
+   retries per peer IP for 1 second (`bad_token_by_ip`), and unauthenticated connections are closed after
+   `kMaxPreAuthMsgs` messages, `kMaxPreAuthMsgBytes` frame size, or `kAuthTimeoutSecs` seconds.
+4. Strict `Content-Length` (and optional `application/vscode-jsonrpc` `Content-Type`) header parsing on the TCP port (`raw_frame_feed()`): HTTP requests (such as
+   a browser's cross-origin `fetch()`) are rejected on the request line before any body is read.
+5. Plaintext `debugger password` is blocked from `get_config()` and `debugger port`/`debugger eval` are blocked from `set_config()` (`packages/core/rc.cc`).
+6. **Default-deny master apply**: `valid_debugger(remote_ip)` (`docs/apply/master/valid_debugger.md`)
+   is required (`CallResult::kNotFound` denies with an instruction message). Consulted once at attach
+   after any password check succeeds; errors, promises, or falsy returns deny. `remote_ip` comes from
+   `evutil_inet_ntop` on accept (`format_peer_ip()`, no reverse DNS) captured into `Session::client_addr`.
+   Gated on `!s.attached` so a redundant second `attach` never double-invokes the apply.
+7. Single client (D7); attach/detach/security events logged via `debug_message`.
+8. The debugger deliberately bypasses `valid_read`/`valid_write` (§8.3) — documented, not hidden.
 
 ## 12. Performance budget
 
@@ -679,12 +628,12 @@ a blocker by definition.
 
 ## 15. Phasing
 
-| Phase | Contents | Exit criterion |
-|---|---|---|
-| **0 — Foundation** | rc options, listener + standalone lws context + `dap` subprotocol, DAP handshake/capabilities, session state machine, instruction hook + flags word, pause/continue, eval-timer suspend/restore, `debug_break()` + `debugger_attached()` efuns, auto-detach safety | VS Code attaches, `debug_break()` stops the mud, continue resumes it, killing the client un-freezes the mud |
-| **1 — Core debugging (MVP)** | breakpoint store + resolution + pending + rebinding, stepping engine, stackTrace/scopes/variables (index-named locals, named globals), `source`/`loadedSources`, dap-smoke e2e in CI | set a breakpoint in VS Code, hit it from a player command, step through a heart_beat, inspect values |
-| **2 — Quality** | ~~compiler local-name tables~~, ~~`setVariable`~~, ~~exception filters (uncaught/all)~~, ~~object explorer + file browsing custom requests~~, ~~hit-count conditions~~, ~~header-file breakpoints~~, ~~master `valid_debugger` veto~~ (all IMPLEMENTED) -- remaining: TreeView (extension-side UI), TLS option | daily-driver debugging UX |
-| **3 — Advanced** | `evaluate`/watch/hover/REPL (lpcshell-derived), conditional breakpoints, logpoints, `disassemble` view (dump_prog), edit-and-continue flow with the hot-reload daemon (breakpoints re-verify after `recompile_object`), raw-TCP DAP listener, wasm/jsbridge transport exploration | power-user parity |
+| Phase | Contents | Exit criterion | Status |
+|---|---|---|---|
+| **0 — Foundation** | rc options, private-base transport listener (`transport_tcp.cc`), DAP handshake/capabilities, session state machine, instruction hook + flags word, pause/continue, eval-timer suspend/restore, `debug_break()` + `debugger_attached()` efuns, auto-detach safety | DAP client attaches, `debug_break()` stops the mud, continue resumes it, killing the client un-freezes the mud | DONE |
+| **1 — Core debugging (MVP)** | breakpoint store + resolution + pending + rebinding, stepping engine, stackTrace/scopes/variables, `source`/`loadedSources`, `dap-smoke.js` e2e in CI | set a breakpoint, hit it from a player command, step, inspect values | DONE |
+| **2 — Quality** | compiler local-name tables (`A_LOCAL_NAMES` + `g_local_names`), `setVariable`, exception filters (`uncaught`/`all`), object explorer + file browsing custom requests, hit-count conditions, header-file breakpoints, default-deny `master::valid_debugger()` | daily-driver debugging UX | DONE |
+| **3 — Advanced & §18** | `evaluate`/watch/hover/REPL, conditional breakpoints, logpoints, `disassemble` view + instruction stepping, async coroutine threads + `await`-aware stepping, hot-reload re-verification, zero-cost disabled interpreter loop (`eval_instruction_impl<false>`), plain-TCP transport simplification | power-user parity | DONE |
 
 Rough shape: each phase is a reviewable PR series; phase 0+1 are the meaningful MVP.
 
@@ -724,19 +673,15 @@ case) in `test_debugger.cc`; both were confirmed to fail on the pre-fix binary.
 
 | Path | Change |
 |---|---|
-| `src/debugger/` (new) | `debug_server.{h,cc}` (session, DAP dispatch), `transport_lws.{h,cc}` (standalone context, framing), `breakpoints.{h,cc}` (resolution/inversion), `stepping.{h,cc}`, `inspect.{h,cc}` (frames/scopes/variables/objects/files), `hook.h` (inline fast path + `g_lpc_debug_flags`) |
+| `src/debugger/` (new) | `debug_server.cc`, `transport_tcp.cc` (private-base libevent TCP listener & framing), `breakpoints.cc` (resolution/inversion/conditions), `inspect.cc` (frames/scopes/variables/eval/disassembly/objects/files), `debugger.h`, `debug_hook.h` (`eval_instruction_impl<bool>` + `g_lpc_debug_flags`), `debugger_stub.cc` |
 | `src/vm/internal/base/interpret.cc` | ~6 lines: hook at loop top; expose a tiny frame-walk helper if `trace.cc` internals need factoring |
 | `src/vm/internal/simulate.cc` | `error_handler()` intercept; program-load/`recompile_object` notifications |
 | `src/vm/internal/base/program.cc` (or allocator site) | program-free notification for breakpoint invalidation |
-| `src/vm/internal/eval_limit.cc` | `debugger_suspend_eval()` / `debugger_resume_eval()` (save/disarm/restore) |
-| `src/net/transport_libevent.cc` (or `mainlib.cc` boot path) | create debugger listener alongside `init_user_conn()` |
-| `src/base/internal/rc.cc`, `src/include/runtime_config.h` | new options (§5.1); `docs/driver/config.md` regen |
-| `src/base/internal/log.h/.cc` | `DBG_debugger` level bit |
+| `src/base/internal/rc.cc`, `src/include/runtime_config.h` | config options (`debugger port`/`address`/`password`/`eval`); `docs/driver/config.md` regen |
 | `src/packages/debugger/` (new) | `debugger.spec` (`debug_break`, `debugger_attached`), thin `debugger.cc`, `CMakeLists.txt` |
 | `src/CMakeLists.txt` | add `src/debugger/` sources (native targets only; wasm gets the stub) |
 | `src/tests/test_debugger.cc` (new) | unit tests (§14) |
-| `tools/dap-smoke.js`, `tools/dap-ws-bridge.js` (new) | e2e + generic DAP-client shim |
-| `tools/vscode-lpc-debug/` (new) | extension (§10) |
+| `tools/dap-smoke.js` (new) | plain-TCP DAP end-to-end smoke suite (81 checks) |
 | `.github/workflows/ci.yml` | dap-smoke step next to ws-smoke |
 | `testsuite/single/tests/efuns/debug_break.lpc` (new) | detached no-op pin |
 | `docs/` | concepts page `docs/concepts/general/debugger.md` + sidebar regen (docs phase, end of phase 1) |
@@ -817,10 +762,9 @@ LPC suite 2x, GTest, `dap-smoke.js`) before the next.
 
 - Ported to master's APIs: typed efuns (`vm::EfunArgs&`), `vm::Call(...).safe_apply_master()` +
   `master_approved()` for `valid_debugger()`, `frame_kind()` for frame tests (#1486).
-- **`valid_debugger()` no longer fails open on error.** The old raw-pointer API could not tell "not
-  defined" from "threw", and both allowed the attach. Now only `CallResult::kNotFound` is
-  permissive (the documented upgrade-safety rule, §11); an apply that errors denies, like every
-  other master gate.
+- **`valid_debugger()` fails closed on error.** The old raw-pointer API could not tell "not
+  defined" from "threw", and both allowed the attach. Now `CallResult::kNotFound` is default-deny
+  with an explanatory message (§11), and errors/promises/falsy returns also deny, matching `master_approved()`.
 
 ### 18.2 Must-fix before "finished"
 
@@ -829,7 +773,7 @@ LPC suite 2x, GTest, `dap-smoke.js`) before the next.
 | M1 | **Hot reload re-verification** -- DONE | `recompile_object()` already re-bound after the swap, but the client only heard about breakpoints that went unverified→verified. Now every rebind emits a `breakpoint` `changed` event when a breakpoint's `(verified, line)` changes, and the new program is also bound *before* the swap (it is passed in explicitly, since no object runs it yet) so a breakpoint in a global initializer can stop the reload's `__INIT`. The post-swap bind stays: once the old program is freed it recomputes lines that may have come from the old code. GTest `HotReloadReportsABreakpointWhoseLineMoved`. |
 | M2 | **Async/await-aware stepping** -- DONE | `await` parks the frame off the control stack (`coroutine_await_pending()`), so a `next` over an `await` used to see the depth drop and stop in the caller that received the promise. `promise.cc` now tells the debugger when a coroutine parks, resumes and is freed (all gated on `g_lpc_debug_flags`). A step that started inside the parking body (its baseline at or above the async frame) is suspended with the coroutine id; nothing stops meanwhile. On resume the same step continues from the restored frame, re-based on its depth but keeping the await line as its baseline, so it stops on the next line of that body. If the coroutine is freed instead (cancelled, owner destructed or recompiled), the step is dropped and the client gets a console `output` explaining why. A step that started in a caller keeps its normal rule; `stepOut` keeps today's rule. dap-smoke: `next over an await stops after it, in the same async body`; GTest `StepWaitingOnACoroutineEndsWhenItIsFreed`. |
 | M3 | **Measured disabled cost** -- DONE | Measured, it was a real regression: an LPC hot loop ran 9-28% slower with `debugger port : 0`. Bisected to (a) the `local_names` pointer in `function_t`, which every call reads (~3%); (b) the never-taken hook test reshaping the whole dispatch loop (~2% under forced alignment, more in some layouts); (c) code placement (an unused 8-byte field at the end of `program_t` moved master ~10%). Fixed structurally: the debugger owns the local-name tables in a side map keyed by program (no VM struct changes), and `eval_instruction()` is instantiated twice -- `<false>` is master's loop exactly, `<true>` adds the hook, chosen once per entry (a client can only attach while no LPC runs). Result on `/command/speed` (97 ops, 3 alternating runs, RelWithDebInfo): geometric mean 1.019x master, with individual ops swinging -16%..+43% both ways -- placement noise, not added work. Method note: a single tight loop is dominated by code placement; judge with a broad benchmark, and with `-falign-functions=64 -falign-loops=64` builds to cancel placement when isolating a change. |
-| M4 | **Code-review findings** | Fix every blocker/should-fix from the independent review of the merged branch (tracked in the PR). |
+| M4 | **Code-review findings** -- DONE | Fixed every blocker/should-fix from independent review (non-reentrant `transport_kill_client` close, `stepOut` at top frame, `in_eval` stop suppression, `run_caught` stack guards and `catch_value` save/restore, `eval_cache` clearing & `lpc_debugger_mark_programs()` for `check_memory()`, `VarHandle` pinning during `evaluate`, `hover` member/index path inspection without execution, `hitCondition` `ERANGE`/`%<=0` guards, escaped/quoted braces in logpoints, signed overflow checks in `disassemble`, `lpc_debugger_on_error` `num_error` guard) and cleaned up all Codacy findings. |
 
 ### 18.3 Function breakpoints (new) -- DONE
 
@@ -872,25 +816,21 @@ its program's code against its owner. Consequences:
   are callable exactly as in its own source;
 - locals are parameters; the returned array carries their final values, and changed ones are
   written back to the frame slots, so `i = 5` in the debug console works;
-- private globals/functions of the object's own program need a compile-time flag that keeps
-  inherited `private` names visible for this one compile (`g_compile` member, set only by the
-  debugger). If inheriting would resolve to a different program than the object's (virtual objects,
-  `replace_program()`), fall back to locals-only mode and say so in the result.
+- private globals/functions of the object's own program need `copy_variables(..., direct=true)` so the target object's own `private` names stay non-hidden (while indirect inherited `private` names remain `DECL_HIDDEN` and cannot shadow visible inherited globals). If inheriting would resolve to a different program than the object's (virtual objects, `replace_program()`), fall back to locals-only mode and say so in the result. All preprocessor directives are rejected inside debugger expressions once `__dbg_eval` begins.
 
-Execution: nested in the stop loop (the VM is re-entrant, §2.1), inside a catch boundary with its
-own eval budget (`debugger eval cost`, default 100 ms), `this_player()`/`command_giver` preserved,
+Execution: nested in the stop loop (the VM is re-entrant, §2.1), inside a `run_caught()` catch barrier
+with the driver's evaluation cost limit (`maximum evaluation cost`), `this_player()`/`command_giver` preserved,
 debugger stops suppressed while evaluating, `invalidated` event after any write. Compiled programs
-are cached per (frame program, function, expression) and freed on program free, hot reload and
-detach.
+are cached per `(ob_prog, ctx_prog, ctx_idx, inherited, names, expr)` and evicted on program load/replace/destruct/free and detach.
 
 Contexts: `hover` evaluates only plain identifiers/member paths through the inspector (no
 compilation, no side effects); `watch`, `repl` and `clipboard` compile. Results render through the
 existing variable tree (`variablesReference` for compounds).
 
-**Conditional breakpoints** (`condition`): compiled once per (breakpoint, program) through the same
-path; truthy = stop. A condition that fails to compile marks the breakpoint unverified with the
-diagnostic as its `message`; one that errors at run time stops with reason `exception` and the
-error text (DAP practice: a broken condition should not silently skip or silently stop).
+**Conditional breakpoints** (`condition`): compiled once per `(breakpoint, program)` through the same
+path on first hit; truthy = stop. A condition that fails to compile or errors at run time stops
+with reason `exception` and the diagnostic/error text (DAP practice: a broken condition should not
+silently skip or silently stop).
 **Logpoints** (`logMessage`): `{expr}` segments become an LPC template literal and the result is sent
 as a DAP `output` event (category `console`); no stop.
 
@@ -899,26 +839,9 @@ the attach is already root-equivalent (`setVariable`, unrestricted file reads, �
 `debugger eval : 0` option disables `evaluate`, conditions and logpoints outright for deployments
 that want inspection without code execution.
 
-### 18.6 Editor and transport extras
+### 18.6 Disassembly & plain-TCP transport simplification
 
-**Status.** All four items are DONE. The Objects view is `tools/vscode-lpc-debug/objects_view.js`,
-written against an injected `vscode` so `dap-smoke.js` drives the real provider against a running
-driver. Disassembly is DONE: memory references are `(program id << 32) | offset`, with ids
-handed out on first use and dropped when the program is freed (a stale reference is refused, never
-resolved against a reused address); the rows come from the disassembler's JSON backend
-(`disassemble_program_rows()`), so there is still one decoder. `next`/`stepIn` with
-`granularity: "instruction"` stop on the next opcode. Raw-TCP DAP and TLS are DONE (`debugger tcp port`, `debugger tls`). The TCP
-framing is strict -- every header line must be `Content-Length` -- so an HTTP request from a web
-page is refused on its request line; TLS covers the websocket listener only. Pinned by
-`tools/dap-smoke.js` (TCP attach/stop/stack, an HTTP request refused, the single-client rule across
-transports, a wss:// attach on a second boot) and the `RawFraming*` GTests.
-
-| Item | Plan |
-|---|---|
-| Disassembly | `supportsDisassembleRequest`; stack frames carry `instructionPointerReference` (`prog#offset`); `disassemble` renders instructions through the existing disassembler (refactored to emit per-instruction records instead of only writing a file). Instruction-granularity `stepIn` (`granularity: "instruction"`) comes for free from the hook. |
-| Objects TreeView | The VS Code extension gains the "LPC Objects" view (§10) over the existing `fluffos_objects`/`fluffos_object` requests, with filter and pin-to-refresh. |
-| Raw-TCP DAP | `debugger tcp port`: the same session core behind a second transport speaking standard `Content-Length` framing, so VS Code (`debugServer`), nvim-dap and others attach with no extension. Single-client rule spans both transports. |
-| TLS | `debugger tls : cert=... key=...` (mirrors `external_port_N_tls`) for the websocket listener; makes a non-loopback bind usable without an SSH tunnel. |
+**Status.** DONE. Disassembly uses `(program id << 32) | (kDisasmOffsetBias + offset)` memory references handed out on first use and invalidated on program free (`disassemble_program_rows_vec()` with cached $O(I+L)$ `DisasmLineCursor`); `next`/`stepIn` with `granularity: "instruction"` stop on the next opcode. After reviewing the WebSocket/TLS (`transport_lws.cc`), WS bridge (`tools/dap-ws-bridge.js`), and VS Code extension (`tools/vscode-lpc-debug/`) surface, the debugger was simplified to plain-TCP DAP (`Content-Length` framing) on `debugger port` via pure-libevent `src/debugger/transport_tcp.cc` (zero `libwebsockets` dependency in `src/debugger/`, removed `debugger tcp port`, `debugger tls`, WS bridge, and VS Code extension). Any DAP client (VS Code `debugServer`, `nvim-dap`, etc.) connects directly over plain TCP with optional `localRoot` mapping and `sourceReference` fallback. Strict header parsing rejects HTTP requests on their first line, and `master::valid_debugger()` is default-deny. Pinned by `tools/dap-smoke.js` and `src/tests/test_debugger.cc`.
 
 ### 18.7 Testing additions
 

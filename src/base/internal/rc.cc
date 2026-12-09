@@ -608,6 +608,7 @@ std::string template_str_value(const std::string& key) {
   if (key == "debug log file") return "debug.log";
   if (key == "simulated efun file") return "/single/simul_efun";
   if (key == "mud ip") return "127.0.0.1";
+  if (key == "debugger address") return "127.0.0.1";
   return "";
 }
 }  // namespace
@@ -618,6 +619,7 @@ void print_config_template() {
       "Error Handling",     "Timing & Lifecycle",  "Limits",           "Hash Tables",
       "Reset Behavior",     "Language Behavior",   "Type Checking",    "Player I/O",
       "Diagnostics",        "Performance",         "Protocol Support",
+      "Debugger",
   };
 
   printf(

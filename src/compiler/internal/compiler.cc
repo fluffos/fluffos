@@ -703,26 +703,26 @@ static void fix_class_type(int* t, const program_t* from) {
  * It is very important that they are stored in the same order with the
  * same index.
  */
-void copy_variables(program_t* from, int type) {
+void copy_variables(program_t* from, int type, bool direct) {
   int i;
 
   for (i = 0; i < from->num_inherited; i++) {
     int t = DECL_MODIFY(type, from->inherit[i].type_mod);
 
     /* 'private' vars become 'hidden' */
-    if (from->inherit[i].type_mod & DECL_PRIVATE) {
+    if (!direct && (from->inherit[i].type_mod & DECL_PRIVATE)) {
       t = (t & ~DECL_PRIVATE) | DECL_HIDDEN;
     }
 
     t &= ~FUNC_VARARGS; /* for 'varargs inherit' */
 
-    copy_variables(from->inherit[i].prog, t);
+    copy_variables(from->inherit[i].prog, t, false);
   }
   for (i = 0; i < from->num_variables_defined; i++) {
     int t = DECL_MODIFY(from->variable_types[i], type);
 
     /* 'private' vars become 'hidden' */
-    if (from->variable_types[i] & DECL_PRIVATE) {
+    if (!direct && (from->variable_types[i] & DECL_PRIVATE)) {
       t = (t & ~DECL_PRIVATE) | DECL_HIDDEN;
     }
 
@@ -1876,9 +1876,11 @@ int define_new_function(const char* name, int num_arg, int num_local, int flags,
     funp = reinterpret_cast<function_t*>(allocate_in_mem_block(A_FUNCTIONS, sizeof(function_t)));
     memset(funp->default_args_findex, 0, sizeof(funp->default_args_findex));
     funp->funcname = make_shared_string(name);
-    lpc_local_names_t* no_local_names = nullptr;  // A_LOCAL_NAMES stays parallel to A_FUNCTIONS
-    add_to_mem_block(A_LOCAL_NAMES, reinterpret_cast<char*>(&no_local_names),
-                     sizeof no_local_names);
+    if (mem_block[A_LOCAL_NAMES].block) {
+      lpc_local_names_t* no_local_names = nullptr;  // A_LOCAL_NAMES stays parallel to A_FUNCTIONS
+      add_to_mem_block(A_LOCAL_NAMES, reinterpret_cast<char*>(&no_local_names),
+                       sizeof no_local_names);
+    }
     argument_start_index = INDEX_START_NONE;
     add_to_mem_block(A_ARGUMENT_INDEX, (char*)&argument_start_index, sizeof argument_start_index);
   }
@@ -3601,7 +3603,7 @@ static program_t* epilog(void) {
   // Debugger local-name tables follow the same reordering; each captured
   // table moves to the debugger's per-program store (and its area slot is
   // cleared, so the superseded-entry loop below frees only the leftovers).
-  {
+  if (mem_block[A_LOCAL_NAMES].block) {
     lpc_local_names_t** table = nullptr;
     for (i = 0; i < num_func; i++) {
       lpc_local_names_t*& names = FUNC_LOCAL_NAMES(func_index_map[i]);
@@ -3636,8 +3638,10 @@ static program_t* epilog(void) {
         free_string(dead->funcname);
         dead->funcname = nullptr;
       }
-      lpc_local_names_free(FUNC_LOCAL_NAMES(func_index_map[i]));
-      FUNC_LOCAL_NAMES(func_index_map[i]) = nullptr;
+      if (mem_block[A_LOCAL_NAMES].block) {
+        lpc_local_names_free(FUNC_LOCAL_NAMES(func_index_map[i]));
+        FUNC_LOCAL_NAMES(func_index_map[i]) = nullptr;
+      }
     }
   }
 
@@ -3760,7 +3764,10 @@ static program_t* epilog(void) {
   lpc_lex_teardown_active();
 
   for (i = 0; i < NUMAREAS; i++) {
-    FREE((char*)mem_block[i].block);
+    if (mem_block[i].block) {
+      FREE((char*)mem_block[i].block);
+      mem_block[i].block = nullptr;
+    }
   }
   if (comp_def_index_map) {
     FREE((char*)comp_def_index_map);
@@ -3783,6 +3790,7 @@ static program_t* epilog(void) {
   clean_up_locals();
   free_unused_identifiers();
   end_new_file();
+  g_compile.debugger_eval_started = false;
 
   return prog;
 }
@@ -3793,6 +3801,7 @@ static program_t* epilog(void) {
 static bool prolog(std::string_view source, const char* name, void* scanner) {
   int i;
 
+  g_compile.debugger_eval_started = false;
   function_context.num_parameters = -1;
   num_parse_error = 0;
   num_parse_warn = 0;
@@ -3800,9 +3809,17 @@ static bool prolog(std::string_view source, const char* name, void* scanner) {
   var_defined = 0;
 
   /* Initialize memory blocks where the result of the compilation
-   * will be stored.
+   * will be stored. A_LOCAL_NAMES is allocated only when debugger name
+   * capture is active so normal compiles pay zero for it.
    */
+  bool const capture_local_names = lpc_debugger_wants_local_names() && !g_compile.debugger_eval;
   for (i = 0; i < NUMAREAS; i++) {
+    if (i == A_LOCAL_NAMES && !capture_local_names) {
+      mem_block[i].block = nullptr;
+      mem_block[i].current_size = 0;
+      mem_block[i].max_size = 0;
+      continue;
+    }
     mem_block[i].block =
         reinterpret_cast<char*>(DMALLOC(START_BLOCK_SIZE, TAG_COMPILER, "prolog: 2"));
     mem_block[i].current_size = 0;
@@ -3824,6 +3841,14 @@ static bool prolog(std::string_view source, const char* name, void* scanner) {
   current_file = make_shared_string(name);
   current_file_id = add_program_file(name, 1);
 
+  // Consume-and-clear the fd BEFORE init_include_path(): a mid-compile
+  // master apply (e.g. debugger eval inside get_include_path()) could
+  // otherwise clear prolog_source_is_fd before prolog() consumes it.
+  bool const use_fd = prolog_source_is_fd;
+  int const fd = prolog_source_fd;
+  prolog_source_is_fd = false;
+  prolog_source_fd = -1;
+
   init_include_path();
 
   /*
@@ -3834,12 +3859,6 @@ static bool prolog(std::string_view source, const char* name, void* scanner) {
     copy_structures(simul_efun_ob->prog);
   }
 
-  // Consume-and-clear the fd BEFORE loading: an exception unwind from the
-  // load must never leave a stale fd flag poisoning the next compile.
-  bool use_fd = prolog_source_is_fd;
-  int fd = prolog_source_fd;
-  prolog_source_is_fd = false;
-  prolog_source_fd = -1;
   if (use_fd) {
     if (!start_new_file_fd(fd, scanner)) {
       yyerror(scanner, "could not read source file");
@@ -3879,10 +3898,13 @@ static void clean_parser() {
     }
   }
   // An aborted compile still owns every captured debugger local-name table.
-  for (i = 0; i < static_cast<int>(mem_block[A_LOCAL_NAMES].current_size / sizeof(lpc_local_names_t*));
-       i++) {
-    lpc_local_names_free(FUNC_LOCAL_NAMES(i));
-    FUNC_LOCAL_NAMES(i) = nullptr;
+  if (mem_block[A_LOCAL_NAMES].block) {
+    for (i = 0;
+         i < static_cast<int>(mem_block[A_LOCAL_NAMES].current_size / sizeof(lpc_local_names_t*));
+         i++) {
+      lpc_local_names_free(FUNC_LOCAL_NAMES(i));
+      FUNC_LOCAL_NAMES(i) = nullptr;
+    }
   }
 
   for (i = 0; i < mem_block[A_FUNCTION_DEFS].current_size / sizeof(compiler_temp_t); i++) {
@@ -3905,7 +3927,10 @@ static void clean_parser() {
 
   prog = nullptr;
   for (i = 0; i < NUMAREAS; i++) {
-    FREE(mem_block[i].block);
+    if (mem_block[i].block) {
+      FREE(mem_block[i].block);
+      mem_block[i].block = nullptr;
+    }
   }
   if (comp_def_index_map) {
     FREE((char*)comp_def_index_map);
@@ -3926,6 +3951,7 @@ static void clean_parser() {
   uninitialize_parser();
   clean_up_locals();
   free_unused_identifiers();
+  g_compile.debugger_eval_started = false;
 }
 
 char* the_file_name(const char* name) {

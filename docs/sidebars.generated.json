@@ -3947,7 +3947,7 @@
             "type": "doc",
             "id": "concepts/general/debugger",
             "key": "concepts/general/debugger",
-            "label": "WebSocket LPC Debugger"
+            "label": "LPC Debugger"
           }
         ]
       }

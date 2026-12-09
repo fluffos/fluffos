@@ -185,6 +185,21 @@ extern refed_t* lv_parent;
  * only safe when no store is in flight, e.g. from check_memory(). */
 void release_parked_lvalue_owner();
 
+/* Saved VM transient state around debugger expression evaluation (so stopping
+ * between opcodes -- e.g. F_EXPAND_VARARGS or F_MEMBER_LVALUE -- and running
+ * an eval doesn't corrupt the paused frame's registers). */
+struct DebugEvalVmState {
+  int num_varargs;
+  int lv_owner_type;
+  refed_t* lv_owner;
+  const char* lv_owner_str;
+  int lv_parent_type;
+  refed_t* lv_parent;
+  svalue_t parked_owner;
+};
+void debug_eval_save_vm_state(DebugEvalVmState* out);
+void debug_eval_restore_vm_state(DebugEvalVmState* in);
+
 void kill_ref(ref_t*);
 ref_t* make_ref(void);
 

@@ -4,6 +4,7 @@
 
 // findstring() arrives via package_api.h -> base/std.h; AGENTS.md section 12
 // forbids including base/internal headers directly.
+#include "debugger/debug_hook.h"
 #include "vm/internal/base/apply_cache.h"  // for apply_cache_lookup()
 
 /*
@@ -108,6 +109,7 @@ void replace_programs() {
 
     reference_prog(r_ob->new_prog, "replace_programs");
     old_prog = r_ob->ob->prog;
+    lpc_debugger_on_program_replaced(old_prog);
     r_ob->ob->prog = r_ob->new_prog;
     r_next = r_ob->next;
     free_prog(&old_prog);

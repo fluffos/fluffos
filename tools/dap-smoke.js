@@ -258,7 +258,7 @@ function tryResolveWaiter(w, msg) {
 
 class DapClient {
   constructor(transport) {
-    this.ws = transport;
+    this.transport = transport;
     this.seq = 1;
     this.waiters = [];
     this.msgs = [];
@@ -269,7 +269,7 @@ class DapClient {
     let msg = null;
     try {
       msg = JSON.parse(payload.toString("utf8"));
-    } catch (e) {
+    } catch {
       return;
     }
     this.msgs.push(msg);
@@ -278,7 +278,7 @@ class DapClient {
 
   send(command, args) {
     const msg = { seq: this.seq++, type: "request", command: command, arguments: args || {} };
-    this.ws.sendText(JSON.stringify(msg));
+    this.transport.sendText(JSON.stringify(msg));
     return msg.seq;
   }
 
@@ -387,7 +387,7 @@ async function testTcpSecurity(port) {
   check("an HTTP request to the DAP port is closed unanswered", post.closed && post.got === "", JSON.stringify(post));
 
   const flood = new DapClient(await connectTCP(port));
-  const floodClosed = waitClosed(flood.ws, 5000);
+  const floodClosed = waitClosed(flood.transport, 5000);
   for (let i = 0; i < 40; i++) {
     flood.send("initialize", {});
   }
@@ -395,7 +395,7 @@ async function testTcpSecurity(port) {
 
   const bad = new DapClient(await connectTCP(port));
   await bad.request("initialize", {});
-  const badClosed = waitClosed(bad.ws, 5000);
+  const badClosed = waitClosed(bad.transport, 5000);
   const resp = await bad.request("attach", { token: "wrong-token" });
   check("bad attach token is rejected", resp.success === false);
   check("rejected client connection is closed", await badClosed);
@@ -406,7 +406,7 @@ async function testTcpSecurity(port) {
 }
 
 function isMasterTopFrame(top, bpLine) {
-  return top.line === bpLine && Boolean(top.source) && top.source.path === "/single/master.lpc";
+  return top.line === bpLine && Boolean(top.source) && top.source.path === "/single/master.lpc" && top.source.sourceReference > 0;
 }
 
 function hasExpectedScopeNames(scopeList) {
@@ -429,6 +429,8 @@ async function verifyMasterBreakVars(c, bpLine) {
   const st = await c.request("stackTrace", {});
   const top = extractTopFrameSync(st);
   check("stackTrace shows the stopped frame at the breakpoint line", isMasterTopFrame(top, bpLine), JSON.stringify(top));
+  const srcByRef = await c.request("source", { sourceReference: top.source.sourceReference });
+  check("source fetches file content via sourceReference", hasSourceText(srcByRef, "object connect()"));
 
   const scopes = await c.request("scopes", { frameId: 0 });
   const scopeList = scopes.body.scopes || [];
@@ -522,7 +524,7 @@ async function testInitialSession(port, tPort, bpLine) {
 
   const sources = await c.request("loadedSources", {});
   check("loadedSources lists at least one program", sources.body.sources.length > 0);
-  return { c: c, telnet: telnet, masterBpId: bp0.id };
+  return { c: c, telnet: telnet };
 }
 
 function hasMasterObjectInfo(info) {
@@ -976,7 +978,7 @@ async function testDisconnectSafety(ctx, drvState, port) {
   const pausedEvt = await waitEvent(c, "stopped", 10000);
   check("pause stops the VM", Boolean(pausedEvt));
 
-  c.ws.close();
+  c.transport.close();
   await sleep(1000);
   check("driver notices the killed client", drvState.log.includes("Debugger: client connection closed."));
 
@@ -987,7 +989,7 @@ async function testDisconnectSafety(ctx, drvState, port) {
   check("mud is not frozen after client death", init2.success && attach2.success && drvState.log.includes("Initializations complete"));
 
   await c2.request("disconnect", {});
-  c2.ws.close();
+  c2.transport.close();
 }
 
 async function bootAndWaitDriver(tPort) {

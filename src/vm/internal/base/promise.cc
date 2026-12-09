@@ -2371,7 +2371,7 @@ void coroutine_await_pending(promise_t* awaited) {
   /* A debugger step inside this body follows it across the await. Told
    * before promise_add_coroutine(), which can abandon (free) the coroutine
    * at once, and while the async frame is still on the control stack. */
-  if (g_lpc_debug_flags) {
+  if (g_lpc_debug_flags & LPC_DEBUG_STEPPING) {
     lpc_debugger_on_coroutine_parked(coro->id, async_frame - control_stack);
   }
 

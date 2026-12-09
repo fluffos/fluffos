@@ -14,12 +14,15 @@
 
 #include <cstdint>
 
+struct object_t;
 struct program_t;
+struct svalue_t;
 
 // Bitmask of pending debugger work.  0 whenever no client is attached, so the
 // per-instruction cost in eval_instruction() is a single load+test+branch
 // (same class as the existing DBG_LPC / TRACE_CODE checks).
 extern uint32_t g_lpc_debug_flags;
+extern int g_lpc_debug_poll_countdown;
 
 enum : uint32_t {
   LPC_DEBUG_ATTACHED = 1u << 0,     // a client is attached: service transport periodically
@@ -47,15 +50,17 @@ void lpc_debugger_on_error(const char* err, int caught);
 // breakpoint-address invalidation.
 void lpc_debugger_on_program_loaded(program_t* prog);
 void lpc_debugger_on_program_freed(program_t* prog);
+void lpc_debugger_on_program_replaced(program_t* old_prog);
+void lpc_debugger_on_eval_exit();
 
 // Values the debugger holds references to outside the object graph (the
-// compound values setVariable displaced; see Session::displaced), for the
+// compound values setVariable displaced and eval-result pins), for the
 // Debug-build ref-count checker's mark phase (packages/develop/checkmemory.cc).
-// Returns how many; *out points at them.
-struct svalue_t;
-int lpc_debugger_held_values(struct svalue_t** out);
+void lpc_debugger_mark_values(void (*mark)(struct svalue_t*));
 // Mark any program_t* held by the debugger (e.g. eval_cache) for check_memory().
 void lpc_debugger_mark_programs(void (*mark)(program_t*));
+// Notify debugger when an object is destructed so stale eval_cache entries can be evicted.
+void lpc_debugger_on_object_destructed(struct object_t* ob);
 
 // async/await (DESIGN.md section 18.2, M2). `await` parks the running async
 // body off the control stack and resumes it later, so a step over an await
@@ -90,7 +95,7 @@ int lpc_debugger_wants_local_names();
 // configured. One DMALLOC block, tagged TAG_LOCAL_NAMES.
 struct lpc_local_names_t {
   int count;
-  const char* names[];
+  const char* names[1];
   const char* at(int i) const { return (i >= 0 && i < count) ? names[i] : nullptr; }
 };
 // Releases the names' references and the block (nullptr is a no-op).

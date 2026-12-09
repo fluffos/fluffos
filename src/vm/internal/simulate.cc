@@ -1623,6 +1623,7 @@ void destruct_object(object_t* ob, const char* cause) {
   if (g_hook_mask) {
     hooks_owner_destructed(ob);  // any re-attached by the prepare phase's LPC
   }
+  lpc_debugger_on_object_destructed(ob);
   remove_object_from_stack(ob);
 #ifndef NO_SHADOWS
   /*

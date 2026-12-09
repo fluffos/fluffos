@@ -2,6 +2,8 @@
 #define COMPILER_INTERNAL_DISASSEMBLER_H
 
 #include <cstdio>  // for FILE
+#include <string>
+#include <vector>
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -24,5 +26,19 @@ nlohmann::json dump_prog_json(struct program_t* prog, int flags);
 // function, with `sym` (the function name) on a function's first row. Reads
 // the program only; safe on a live program (the debugger's disassemble).
 nlohmann::json disassemble_program_rows(struct program_t* prog);
+
+struct DisasmRow {
+  size_t addr = 0;
+  std::string bytes;
+  std::string mnemonic;
+  std::string operands;
+  const char* file = nullptr;  // borrowed from prog->strings / prog->filename
+  int line = 0;
+  const char* sym = nullptr;   // borrowed from prog->function_table[i].funcname
+};
+
+// Same instruction rows as disassemble_program_rows(), without building
+// intermediate nlohmann::json objects (used and cached by the debugger).
+std::vector<DisasmRow> disassemble_program_rows_vec(struct program_t* prog);
 
 #endif  // COMPILER_INTERNAL_DISASSEMBLER_H

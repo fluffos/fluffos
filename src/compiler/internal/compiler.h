@@ -59,8 +59,8 @@ struct mem_block_t {
 #define A_FUNCTIONALS 17
 #define A_FUNCTION_DEFS 18
 #define A_VAR_TEMP 19 /* table of variables */
-/* Debugger local-name tables (DESIGN.md section 9): one short* per A_FUNCTIONS
- * entry, kept in step with it. Handed to the debugger by epilog().
+/* Debugger local-name tables (DESIGN.md section 9): one lpc_local_names_t* per
+ * A_FUNCTIONS entry, kept in step with it. Handed to the debugger by epilog().
  * Kept out of function_t so the per-call record stays small (section 18.2). */
 #define A_LOCAL_NAMES 20
 #define NUMAREAS 21
@@ -503,6 +503,7 @@ struct CompileState {
   // (hidden) variables and functions are usable by name, so an expression can
   // read anything the object's own code can. Cleared by the same caller.
   bool debugger_eval = false;
+  bool debugger_eval_started = false;
   // Arena-backed like the Diagnostic they are moved into, so staging a
   // note costs no allocation. These are members of a global that outlives
   // any one compile, so they follow the documented stale-object rule:
@@ -661,7 +662,7 @@ program_t* compile_file(std::string_view source, const char*,
                         ScratchArena* arena = nullptr);
 
 void reset_function_blocks(void);
-void copy_variables(program_t*, int);
+void copy_variables(program_t*, int, bool direct = false);
 void copy_structures(const program_t*);
 int copy_functions(program_t*, int);
 void type_error(const char*, int);

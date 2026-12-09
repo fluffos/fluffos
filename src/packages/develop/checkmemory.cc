@@ -742,11 +742,7 @@ vm::Value check_all_blocks(int flag) {
     mark_dns_requests();
     mark_promise_queue();
     {
-      svalue_t* held = nullptr;
-      int const n = lpc_debugger_held_values(&held);
-      for (int k = 0; k < n; k++) {
-        mark_svalue(&held[k]);
-      }
+      lpc_debugger_mark_values([](svalue_t* sv) { mark_svalue(sv); });
       lpc_debugger_mark_programs([](program_t* p) {
         if (p) {
           p->extra_ref++;

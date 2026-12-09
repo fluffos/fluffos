@@ -82,6 +82,10 @@ ScratchString* rule_new_local_name_redefine(ident_hash_elem_t* ihe) {
 }
 
 void rule_new_name(LPC_INT star_modifier, const ScratchString* identifier) {
+  if (g_compile.debugger_eval && g_compile.debugger_eval_started) {
+    yyerror("Illegal to declare global variables inside debugger expression.");
+    return;
+  }
   if (current_type & PACK_TYPE_MODS(FUNC_VARARGS)) {
     yyerror("Illegal to declare varargs variable.");
     current_type &= ~PACK_TYPE_MODS(FUNC_VARARGS);
@@ -115,6 +119,10 @@ void rule_new_name_with_init(LPC_INT star_modifier, const ScratchString* identif
   parse_node_t *expr_node, *newnode;
   int type;
 
+  if (g_compile.debugger_eval && g_compile.debugger_eval_started) {
+    yyerror("Illegal to declare global variables inside debugger expression.");
+    return;
+  }
   if (current_type & PACK_TYPE_MODS(FUNC_VARARGS)) {
     yyerror("Illegal to declare varargs variable.");
     current_type &= ~PACK_TYPE_MODS(FUNC_VARARGS);

@@ -781,6 +781,36 @@ void release_parked_lvalue_owner() {
   parked_lvalue_owner = const0;
 }
 
+void debug_eval_save_vm_state(DebugEvalVmState* out) {
+  out->num_varargs = num_varargs;
+  out->lv_owner_type = lv_owner_type;
+  out->lv_owner = lv_owner;
+  out->lv_owner_str = lv_owner_str;
+  out->lv_parent_type = lv_parent_type;
+  out->lv_parent = lv_parent;
+  out->parked_owner = parked_lvalue_owner;
+
+  num_varargs = 0;
+  lv_owner_type = 0;
+  lv_owner = nullptr;
+  lv_owner_str = nullptr;
+  lv_parent_type = 0;
+  lv_parent = nullptr;
+  parked_lvalue_owner = const0;
+}
+
+void debug_eval_restore_vm_state(DebugEvalVmState* in) {
+  release_parked_lvalue_owner();
+  parked_lvalue_owner = in->parked_owner;
+  in->parked_owner = const0;
+  num_varargs = in->num_varargs;
+  lv_owner_type = in->lv_owner_type;
+  lv_owner = in->lv_owner;
+  lv_owner_str = in->lv_owner_str;
+  lv_parent_type = in->lv_parent_type;
+  lv_parent = in->lv_parent;
+}
+
 /* ||=, &&= and ??= keep their lvalue on the stack while the right-hand side
  * -- arbitrary LPC -- runs, and only then store through it. If that LPC drops
  * the last reference to the container the lvalue points into (`ga[0] ||=
@@ -1928,8 +1958,8 @@ int fill_default_args(program_t* progp, function_t* funcp, int funflags, int num
       error("Driver Bug: Illegal default argument function name %s in %s\n",
             default_funcp->funcname, progp->filename);
     }
-    fp = sp + 1; /* the helper takes zero args */
     push_control_stack(FRAME_FUNCTION);
+    fp = sp + 1; /* the helper takes zero args */
     caller_type = ORIGIN_LOCAL;
     csp->pc = pc;
     csp->num_local_variables = 0;
@@ -2912,8 +2942,15 @@ static void eval_instruction_impl(char* p) {
     // Compiled only into the debugger-capable instantiation (see
     // eval_instruction() below), so the ordinary loop carries no trace of it.
     if constexpr (kDebugger) {
-      if (g_lpc_debug_flags) {
-        lpc_debugger_instruction_hook();
+      uint32_t const dflags = g_lpc_debug_flags;
+      if (dflags) {
+        if (dflags == LPC_DEBUG_ATTACHED) {
+          if (--g_lpc_debug_poll_countdown <= 0) {
+            lpc_debugger_instruction_hook();
+          }
+        } else {
+          lpc_debugger_instruction_hook();
+        }
       }
     }
     instruction = EXTRACT_UCHAR(pc++);
@@ -5399,9 +5436,21 @@ static void eval_instruction_impl(char* p) {
  * starts in the debugger-capable loop. One that is running when the client
  * detaches just finishes there with the hook idle (g_lpc_debug_flags == 0).
  */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void eval_instruction_debug(char* p) {
+  DEFER { lpc_debugger_on_eval_exit(); };
+  eval_instruction_impl<true>(p);
+}
+
 void eval_instruction(char* p) {
+#if defined(__GNUC__) || defined(__clang__)
+  if (__builtin_expect(!!(g_lpc_debug_flags), 0)) {
+#else
   if (g_lpc_debug_flags) {
-    eval_instruction_impl<true>(p);
+#endif
+    eval_instruction_debug(p);
   } else {
     eval_instruction_impl<false>(p);
   }
@@ -6455,6 +6504,9 @@ void restore_context(error_context_t* econ) {
 
   while (csp > econ->save_csp) {
     pop_control_stack();
+  }
+  if (g_lpc_debug_flags & LPC_DEBUG_STEPPING) {
+    lpc_debugger_on_eval_exit();
   }
 
   while (cgsp != econ->save_cgsp) {

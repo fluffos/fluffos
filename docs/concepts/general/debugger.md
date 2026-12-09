@@ -1,13 +1,14 @@
 ---
-title: WebSocket LPC Debugger
+title: LPC Debugger
 ---
-# WebSocket LPC Debugger
+# LPC Debugger
 
-FluffOS can expose a source-level LPC debugger over a dedicated WebSocket
-port, speaking the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/)
-(DAP) — the same protocol VS Code, and many other editors, use for native
-language debuggers. When enabled, a debugger client can attach to a running
-driver, set breakpoints in mudlib source files, single-step LPC execution,
+FluffOS can expose a source-level LPC debugger over a dedicated TCP port,
+speaking the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/)
+(DAP) with standard `Content-Length` framing — the same protocol VS Code,
+`nvim-dap`, and many other editors use natively. When enabled, a debugger
+client can attach to a running driver, set breakpoints in mudlib source
+files, single-step LPC execution, evaluate expressions, inspect disassembly,
 and inspect (and edit) the call stack, local variables, and any loaded
 object.
 
@@ -16,11 +17,10 @@ design rationale.
 
 ## Enabling the debugger
 
-The debugger is disabled unless `debugger port` (websocket) or
-`debugger tcp port` (plain TCP) is set in your config file.
-Disabled, it costs nothing: no listener, no session, and the interpreter runs
-exactly the same loop and data structures as a driver without it (it switches
-to a debugger-aware copy of the loop only while a client is attached).
+The debugger is disabled unless `debugger port` is set in your config file.
+Disabled, it costs nothing: no listener, no session, no local-name tables,
+and the interpreter runs the unmodified instruction loop (it switches to a
+debugger-aware instantiation only while a client is attached).
 
 Two things turn it on: the port, and your master object agreeing to it.
 
@@ -47,30 +47,18 @@ debugger address : 0.0.0.0
 debugger password : change-me
 ```
 
-To serve the websocket port as `wss://` instead, add `debugger tls` with the
-same syntax as `external_port_N_tls` (paths relative to the mudlib):
-
-```
-debugger tls : cert=etc/cert.pem key=etc/key.pem
-```
-
-Editors that speak DAP natively (VS Code's `debugServer`, nvim-dap, ...)
-can skip the websocket and connect to `debugger tcp port`, which uses the
-standard `Content-Length` framing. It shares `debugger address`,
-`debugger password` and the one-client-at-a-time rule with the websocket
-port, and is never encrypted: keep it on loopback or behind an SSH tunnel.
-
-```
-debugger tcp port : 4712
-```
+The plain-TCP DAP transport is never encrypted: keep it on `127.0.0.1` and
+use an SSH tunnel (`ssh -L 4711:127.0.0.1:4711 mudhost`) for remote
+debugging.
 
 See [Configuration](/driver/config) for the full option reference
 (category "Debugger").
 
 ## How it works
 
-- The debugger listens on its own `libwebsockets` context, independent from
-  the player-facing telnet/websocket ports, using the `dap` subprotocol.
+- The debugger listens on a plain TCP socket using a private `libevent`
+  event loop, independent from the player-facing telnet/websocket ports,
+  speaking standard DAP `Content-Length` framing.
 - While the VM is paused at a breakpoint, the entire driver is paused with
   it (no `heart_beat`, `call_out`, or player command is processed) — this is
   a stop-the-world debugger, intended for development servers. If the
@@ -87,23 +75,31 @@ See [Configuration](/driver/config) for the full option reference
   follow their code when a file is hot-reloaded with `recompile_object()`.
 - A breakpoint can carry an LPC **condition** (stop only when it is true)
   or be a **logpoint** (`sum is {a + b}` prints to the debug console without
-  stopping). Both are evaluated in the hitting frame; a condition that does
-  not compile or errors stops with reason "exception" and says why.
+  stopping). Both are evaluated in the hitting frame on first hit (since a
+  pending breakpoint's program may not be loaded yet); if a condition or
+  logpoint fails to compile or errors at run time, the VM stops with reason
+  "exception" and reports the diagnostic.
 - **Function breakpoints** stop at the first line of a named function:
   `create` (every program that defines it) or `/std/room::create` (that
   program only). They bind to files loaded later, too.
 - **Evaluate** (watch expressions, the debug console, hover) runs an LPC
   expression in the stopped frame: the object's globals (private ones
   included), its functions, efuns and simul_efuns, and the frame's arguments
-  and locals, which an assignment writes back (`i = 5`). Hover only reads
-  plain variables. Errors come back as the result's message; the stop is
-  not disturbed.
+  and locals, which an assignment writes back (`i = 5`). Hover resolves
+  plain variables and side-effect-free member/index paths (`arr[0]`,
+  `m["k"]`, `m.k`, `ob->var`) without executing code (works even with
+  `debugger eval : 0`). `fluffos/eval` (and `evaluate` without a
+  `frameId`) also evaluates expressions against loaded objects while running.
+- **Disassembly**: stack frames carry `instructionPointerReference`; DAP
+  `disassemble` renders bytecode windows around an address, and `next` /
+  `stepIn` with `granularity: "instruction"` step one opcode at a time.
 - **Async functions** appear as extra threads while they are parked on an
   `await`, with their stack and variables. Stepping over an `await` stops
   where that function resumes, not in whatever ran in the meantime.
-- Object and file browsing (`fluffos/objects`, `fluffos/object`,
-  `fluffos/files` custom DAP requests) work while the VM is **running** —
-  you don't need to pause the mud to inspect what's loaded.
+- Object and file browsing (`fluffos/objects` / `fluffos_objects`,
+  `fluffos/object` / `fluffos_object`, `fluffos/files` / `fluffos_files`)
+  work while the VM is **running** — you don't need to pause the mud to
+  inspect what's loaded.
 - Function arguments and locals show their real source names, not `arg0`/
   `local0` placeholders — the compiler captures them automatically whenever
   `debugger port` is set. (A local declared inside a `for`/`switch` block
@@ -115,21 +111,28 @@ See [Configuration](/driver/config) for the full option reference
   new integer, float, or double-quoted string literal. For anything else,
   assign through evaluate (`m["key"] = ({ 1, 2 })`).
 
-## Connecting from VS Code
+## Connecting from an editor
 
-See `tools/vscode-lpc-debug/` in the repository for the companion extension.
-A minimal `launch.json` attach configuration looks like:
+Any editor that speaks plain-TCP DAP can connect directly with no extension
+or wrapper script. In VS Code, add a `launch.json` configuration with
+`debugServer` (or configure your DAP client to connect to host/port `4711`):
 
 ```json
 {
-  "type": "fluffos",
+  "type": "node",
   "request": "attach",
   "name": "Attach to FluffOS",
-  "host": "127.0.0.1",
-  "port": 4711,
-  "token": "change-me"
+  "debugServer": 4711,
+  "token": "change-me",
+  "localRoot": "${workspaceFolder}"
 }
 ```
+
+Set `localRoot` (or `mudlibRoot`) when your editor holds a local checkout of
+the mudlib so stack traces and `setBreakpoints` map directly to your local files.
+When `localRoot` is omitted, the driver emits mudlib-absolute paths (such as
+`/single/master.lpc`) along with positive `sourceReference` ids so remote DAP
+clients can fetch source content over DAP `source` without a local copy.
 
 ## LPC-facing efuns
 
@@ -162,21 +165,19 @@ on the mudlib:
   directly, even with a password set.
 - Rotate `debugger password` like any other credential.
 - `debugger eval : 0` turns off evaluate, conditions and logpoints, for
-  inspection without code execution.
+  inspection without code execution (hover still inspects plain variables
+  and member/index paths).
 - Your master object decides who may attach:
   [valid_debugger](/apply/master/valid_debugger) is required, and is the
   place for an IP allowlist, logging or rate-limiting on top of the password
   check. Without it, nobody can attach.
-- Web pages cannot attach: the debugger refuses any websocket handshake that
-  carries an `Origin` header, which browsers always send and DAP clients never
-  do. Without this, any page open in your browser could reach a loopback
-  debugger port. The TCP port refuses anything that does not start with a
-  DAP `Content-Length` header, so a page's cross-origin HTTP request is
-  closed unread.
+- Browsers cannot talk to the debugger port: the transport enforces strict
+  DAP `Content-Length` headers and immediately closes any connection that
+  begins with an HTTP request line (such as a cross-origin `fetch()`).
 
 ## See Also
 
-- [Configuration](/driver/config) — the `debugger port` /
+- [Configuration](/driver/config) — the `debugger port` / `debugger eval` /
   `debugger address` / `debugger password` options
 - [valid_debugger](/apply/master/valid_debugger) — the master's say over who
   may attach

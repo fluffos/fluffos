@@ -15,12 +15,115 @@
 // nlohmann::json model (lpcc --json bytecode envelope). There is no second
 // decoder to drift; the text output is a rendering of the same emissions.
 // --------------------------------------------------------------------------
+// Monotonic forward line-number lookup over prog->line_info/file_info:
+// disassemble() advances in increasing address order, so keeping one cursor
+// avoids re-scanning prog->line_info from 0 on every opcode (O(I + L) total
+// instead of O(I * L)). Falls back to get_explicit_line_number_info() outside
+// normal forward progression or when line tables are absent.
+struct DisasmLineCursor {
+  const program_t* prog = nullptr;
+  const unsigned char* li = nullptr;
+  const unsigned char* li_end = nullptr;
+  const lpc_file_info_t* fi_begin = nullptr;
+  const lpc_file_info_t* fi_end = nullptr;
+  int run_start = 0;
+  int run_end = 0;
+  ADDRESS_TYPE cur_abs = 0;
+  ADDRESS_TYPE last_abs = 0;
+  const char* cur_file = nullptr;
+  int cur_line = 0;
+  bool initialized = false;
+  bool valid = false;
+  bool have_run = false;
+  bool have_translated = false;
+
+  void init(const program_t* p) {
+    initialized = true;
+    prog = p;
+    have_run = false;
+    have_translated = false;
+    valid = (p && p->line_info && p->file_info && p->program);
+    if (!valid) {
+      return;
+    }
+    const lpc_file_info_t* fi = p->file_info;
+    li = p->line_info;
+    li_end = reinterpret_cast<const unsigned char*>(reinterpret_cast<const char*>(fi) + fi[0]);
+    fi_begin = fi + 2;
+    fi_end = fi + fi[1];
+    run_start = 0;
+    run_end = 0;
+    advance_run();
+  }
+
+  bool advance_run() {
+    if (!valid || li >= li_end) {
+      have_run = false;
+      return false;
+    }
+    int const sz = *li++;
+    if (li + sizeof(ADDRESS_TYPE) > li_end) {
+      have_run = false;
+      return false;
+    }
+    ADDRESS_TYPE abs_line;
+#if !defined(USE_32BIT_ADDRESSES)
+    COPY_SHORT(&abs_line, li);
+#else
+    COPY4(&abs_line, li);
+#endif
+    li += sizeof(ADDRESS_TYPE);
+    run_start = run_end;
+    run_end = run_start + sz;
+    cur_abs = abs_line;
+    have_run = true;
+    return true;
+  }
+
+  void lookup(char* p, program_t* target_prog, const char** ret_file, int* ret_line) {
+    if (!valid || target_prog != prog || !p) {
+      get_explicit_line_number_info(p, target_prog, ret_file, ret_line);
+      return;
+    }
+    ptrdiff_t const off = p - prog->program;
+    if (off < 0 || off > prog->program_size || (off < run_start && off > 0)) {
+      get_explicit_line_number_info(p, prog, ret_file, ret_line);
+      return;
+    }
+    while (have_run && off > run_end) {
+      if (!advance_run()) {
+        break;
+      }
+    }
+    if (!have_run) {
+      get_explicit_line_number_info(p, prog, ret_file, ret_line);
+      return;
+    }
+    if (!have_translated || cur_abs != last_abs) {
+      int file_idx = 0;
+      translate_absolute_line(cur_abs, const_cast<lpc_file_info_t*>(fi_begin), &file_idx,
+                              &cur_line, const_cast<lpc_file_info_t*>(fi_end));
+      const char* f = (file_idx >= 1 && file_idx <= prog->num_strings)
+                          ? prog->strings[file_idx - 1]
+                          : nullptr;
+      cur_file = f ? f : prog->filename;
+      last_abs = cur_abs;
+      have_translated = true;
+    }
+    *ret_file = cur_file;
+    *ret_line = cur_line;
+  }
+};
+
 struct DisSink {
   FILE* f = nullptr;             // text backend (legacy format) when non-null
   nlohmann::json* fns = nullptr; // json backend: array of function objects
   nlohmann::json* cur = nullptr; // current function's "instructions" array
-  const char* src_file = nullptr;  // current source position (json rows
+  std::vector<DisasmRow>* flat_rows = nullptr;  // flat C++ backend for debugger
+  const char* pending_sym = nullptr;            // first-row function symbol for flat_rows
+  const char* src_file = nullptr;  // current source position (json/flat rows
   int src_line = 0;                // carry it natively, no trailing annots)
+  DisasmLineCursor line_cursor;
 };
 
 static void disassemble(DisSink& sink, char* code /*code*/, int /*start*/ start, int /*end*/ end,
@@ -341,6 +444,9 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
   }
 
   pc = code + start;
+  if (!sink.line_cursor.initialized && start == 0) {
+    sink.line_cursor.init(prog);
+  }
 
   const char* last_file = nullptr;
   int last_line = 0;
@@ -355,15 +461,21 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         last_line = 0;
       }
       auto func_idx = offsets[next_func + 1];
-      std::string sig = function_sig_string(prog, func_idx);
-      if (sink.f) {
-        fprintf(sink.f, "\n;; Function: %s\n", sig.c_str());
+      const char* func_name = prog->function_table[func_idx].funcname;
+      if (sink.flat_rows) {
+        sink.pending_sym = func_name;
       }
-      if (sink.fns) {
-        sink.fns->push_back({{"sig", sig},
-                             {"name", prog->function_table[func_idx].funcname},
-                             {"instructions", nlohmann::json::array()}});
-        sink.cur = &sink.fns->back()["instructions"];
+      if (sink.f || sink.fns) {
+        std::string sig = function_sig_string(prog, func_idx);
+        if (sink.f) {
+          fprintf(sink.f, "\n;; Function: %s\n", sig.c_str());
+        }
+        if (sink.fns) {
+          sink.fns->push_back({{"sig", sig},
+                               {"name", func_name},
+                               {"instructions", nlohmann::json::array()}});
+          sink.cur = &sink.fns->back()["instructions"];
+        }
       }
 
       next_func += 2;
@@ -384,7 +496,7 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
     {
       const char* new_file = nullptr;
       int new_line = 0;
-      get_explicit_line_number_info(pc, prog, &new_file, &new_line);
+      sink.line_cursor.lookup(pc, prog, &new_file, &new_line);
       if (last_file != new_file || last_line != new_line) {
         if (sink.f && last_file && last_line > 0) {
           fprintf(sink.f, "; %s:%d\n", last_file, last_line);
@@ -816,6 +928,20 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
           swrow["deflt"] = addr + def;
           sink.cur->push_back(swrow);
         }
+        if (sink.flat_rows) {
+          DisasmRow row;
+          row.addr = iaddr;
+          row.mnemonic = "switch";
+          if (sink.src_line > 0 && sink.src_file != nullptr) {
+            row.file = sink.src_file;
+            row.line = sink.src_line;
+          }
+          if (sink.pending_sym && *sink.pending_sym) {
+            row.sym = sink.pending_sym;
+          }
+          sink.pending_sym = nullptr;
+          sink.flat_rows->push_back(std::move(row));
+        }
         // Body instructions between the header and the table go to the SAME
         // sink (json rows land in the current function like any other).
         /* recursively disassemble stuff in switch */
@@ -914,6 +1040,16 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         if (sink.fns && sink.cur != nullptr) {
           sink.cur->push_back({{"a", iaddr}, {"m", "*** zero opcode ***"}});
         }
+        if (sink.flat_rows) {
+          DisasmRow row;
+          row.addr = iaddr;
+          row.mnemonic = "*** zero opcode ***";
+          if (sink.pending_sym && *sink.pending_sym) {
+            row.sym = sink.pending_sym;
+          }
+          sink.pending_sym = nullptr;
+          sink.flat_rows->push_back(std::move(row));
+        }
         continue;
       default:
         // fprintf(f, "*** %s (%d) ***\n", query_instr_name(instr), instr);
@@ -953,6 +1089,26 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
           row["l"] = sink.src_line;
         }
         sink.cur->push_back(row);
+      }
+      if (sink.flat_rows) {
+        while (p > tmp && *(p - 1) == ' ') {
+          p--;
+        }
+        *p = '\0';
+        DisasmRow row;
+        row.addr = iaddr;
+        row.bytes = tmp;
+        row.mnemonic = query_instr_name(instr);
+        row.operands = buff;
+        if (sink.src_line > 0 && sink.src_file != nullptr) {
+          row.file = sink.src_file;
+          row.line = sink.src_line;
+        }
+        if (sink.pending_sym && *sink.pending_sym) {
+          row.sym = sink.pending_sym;
+        }
+        sink.pending_sym = nullptr;
+        sink.flat_rows->push_back(std::move(row));
       }
     }
   }
@@ -1111,6 +1267,18 @@ nlohmann::json disassemble_program_rows(program_t* prog) {
       rows.push_back(std::move(row));
     }
   }
+  return rows;
+}
+
+std::vector<DisasmRow> disassemble_program_rows_vec(program_t* prog) {
+  std::vector<DisasmRow> rows;
+  if (!prog) {
+    return rows;
+  }
+  rows.reserve(static_cast<size_t>(prog->program_size) / 2);
+  DisSink sink;
+  sink.flat_rows = &rows;
+  disassemble(sink, prog->program, 0, prog->program_size, prog);
   return rows;
 }
 

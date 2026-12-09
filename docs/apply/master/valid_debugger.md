@@ -5,7 +5,7 @@ title: master / valid_debugger
 
 ### NAME
 
-    valid_debugger - allow or deny a WebSocket LPC debugger attach
+    valid_debugger - allow or deny an LPC debugger attach
 
 ### SYNOPSIS
 
@@ -38,10 +38,10 @@ title: master / valid_debugger
     The debugger operates at driver level, bypassing normal mudlib
     `valid_read`/`valid_write` policy once attached (see
     [Configuration](/driver/config) and the
-    [WebSocket LPC Debugger](/concepts/general/debugger) guide) --
+    [LPC Debugger](/concepts/general/debugger) guide) --
     `valid_debugger` is the only mudlib-side checkpoint before that access
     is granted.
 
 ### SEE ALSO
 
-    [WebSocket LPC Debugger](/concepts/general/debugger), valid_ffi(4), valid_socket(4)
+    [LPC Debugger](/concepts/general/debugger), valid_ffi(4), valid_socket(4)

@@ -321,7 +321,6 @@ retry_for_shadow:
         // fill in the arguments
         if (num_arg != funcp->num_arg) {
           auto* saved_fp = fp;
-          fp = sp;  // leave the already pushed args on the stack
           // fp is manually repointed per iteration below; restore it
           // unconditionally, including if a default-argument closure error()s
           // and unwinds out of here (AGENTS.md section 4).
@@ -342,11 +341,12 @@ retry_for_shadow:
             }
             // notice we don't change current_object here, so the default arguments closure
             // will be called in the context of the caller
-            fp = sp + 1;  // zero args
             push_control_stack(FRAME_FUNCTION);
+            fp = sp + 1;  // zero args
             caller_type = ORIGIN_LOCAL;
             csp->pc = pc;
             csp->num_local_variables = 0;
+            csp->fr.table_index = funcp->default_args_findex[i];
             current_prog = progp;
             call_program(progp, default_funcp->address);
 
