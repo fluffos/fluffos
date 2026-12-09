@@ -2691,6 +2691,10 @@
     "message": "lpcshell — interactive LPC shell",
     "description": "The label for the doc item 'lpcshell — interactive LPC shell' in sidebar 'docs', linking to the doc cli/lpcshell"
   },
+  "sidebar.docs.doc.cli/lpcdbg": {
+    "message": "lpcdbg — interactive LPC debugger",
+    "description": "The label for the doc item 'lpcdbg — interactive LPC debugger' in sidebar 'docs', linking to the doc cli/lpcdbg"
+  },
   "sidebar.docs.doc.cli/symbol": {
     "message": "symbol — LPC inspector",
     "description": "The label for the doc item 'symbol — LPC inspector' in sidebar 'docs', linking to the doc cli/symbol"

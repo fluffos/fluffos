@@ -168,6 +168,8 @@ Command-line tools included with FluffOS.
 **Tools to Document:**
 - `driver` - Main server executable
 - `lpcc` - LPC compiler
+- `lpcshell` - Interactive LPC shell
+- `lpcdbg` - Interactive LPC debugger
 - `symbol` - Symbol/object loader
 - `portbind` - Privileged port binding utility
 - `o2json` / `json2o` - Object serialization tools

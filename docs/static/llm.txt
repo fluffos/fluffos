@@ -57,6 +57,7 @@ Full English & Chinese collection (285+ browser-playable; pick a slug under libs
 - https://www.fluffos.info/concepts/general/async/
 - https://www.fluffos.info/concepts/general/objects/
 - https://www.fluffos.info/concepts/general/hot_reload/
+- https://www.fluffos.info/concepts/general/debugger/
 - https://www.fluffos.info/concepts/general/websocket/
 - https://www.fluffos.info/concepts/general/tls/
 
@@ -67,6 +68,8 @@ Full English & Chinese collection (285+ browser-playable; pick a slug under libs
 - https://www.fluffos.info/stdlib/
 - https://www.fluffos.info/driver/config/
 - https://www.fluffos.info/cli/driver/
+- https://www.fluffos.info/cli/lpcshell/
+- https://www.fluffos.info/cli/lpcdbg/
 - https://www.fluffos.info/driver/wasm/
 - https://www.fluffos.info/build-wasm/
 - https://www.fluffos.info/license/
