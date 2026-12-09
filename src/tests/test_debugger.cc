@@ -5095,9 +5095,13 @@ TEST_F(DebuggerTest, BreakpointConditionErrorAndSingleBpTimeoutStillReportStopEr
 TEST_F(DebuggerTest, NonStoppingBpHardDeadlineDefeatsCatchAndDeferReset) {
   auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
   auto saved_meh = CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__);
+  auto saved_hooks = CONFIG_INT(__RC_HOOKS_ENABLED__);
+  uint64_t const saved_max_eval_cost = max_eval_cost;
   DEFER {
     CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval;
     CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__) = saved_meh;
+    CONFIG_INT(__RC_HOOKS_ENABLED__) = saved_hooks;
+    max_eval_cost = saved_max_eval_cost;
     eval_limit_set_hard_deadline_ns(0);
     set_eval(0);
     eval_budget_reset();
@@ -5106,11 +5110,45 @@ TEST_F(DebuggerTest, NonStoppingBpHardDeadlineDefeatsCatchAndDeferReset) {
   CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
 
   object_t* ob = LoadFixture(
+      "int hook_id;\n"
       "int work() {\n"
       "  return 1;\n"
+      "}\n"
+      "mixed spin_hook(int id, object actor, object caller, object target, string fn,\n"
+      "                mixed *args) {\n"
+      "  int i;\n"
+      "  while (1) i++;\n"
+      "  return 0;\n"
+      "}\n"
+      "void attach_spin_hook() {\n"
+      "  hook_id = hook_attach(\"efun:time\", (: spin_hook :), ([]), 0);\n"
+      "}\n"
+      "void detach_spin_hook() {\n"
+      "  if (hook_id) {\n"
+      "    catch(hook_detach(hook_id));\n"
+      "    hook_id = 0;\n"
+      "  }\n"
+      "}\n"
+      "void arm_error_probe() {\n"
+      "  \"/single/master\"->set_error_probe(function() { int i; while (1) i++; });\n"
+      "}\n"
+      "void clear_error_probe() {\n"
+      "  \"/single/master\"->set_error_probe(0);\n"
       "}\n",
       "dbgtest_bp_hard_deadline");
   ASSERT_NE(ob, nullptr);
+
+  auto call_void = [&](const char* fn) {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      vm::Call().apply(fn, ob, ORIGIN_DRIVER);
+    } catch (...) {
+      restore_context(&econ);
+      ADD_FAILURE() << "call_void(" << fn << ") threw";
+    }
+    pop_context(&econ);
+  };
 
   auto& s = dbg::g_session;
   s.attached = true;
@@ -5141,6 +5179,7 @@ TEST_F(DebuggerTest, NonStoppingBpHardDeadlineDefeatsCatchAndDeferReset) {
     int64_t const elapsed_ms = (dbg::steady_now_ns() - t0_ns) / 1000000LL;
     int const expired = outoftime;
     std::string const err_text = s.last_error;
+    max_eval_cost = saved_max_eval_cost;
     set_eval(0);
     eval_budget_reset();
 
@@ -5161,5 +5200,70 @@ TEST_F(DebuggerTest, NonStoppingBpHardDeadlineDefeatsCatchAndDeferReset) {
   run_cond("defer_reset",
            "evaluate(function() { int k; for (k = 0; k < 5; k++) "
            "defer(function() { int i; while (1) i++; }); while (1) k++; })");
+
+  // Subtest C: normal-return defer() hitting the hard deadline cannot wipe outoftime back to 0.
+  CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__) = 0;
+  run_cond("normal_return_defer_bypass",
+           "evaluate(function() { evaluate(function() { "
+           "defer(function() { int i; while (1) i++; }); return 1; }); "
+           "int j; while (1) j++; return 1; })");
+
+  // Subtest D: outermost hook handler hitting hard deadline cannot wipe outoftime via eval_budget_reset().
+  {
+    CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__) = 0;
+    CONFIG_INT(__RC_HOOKS_ENABLED__) = 1;
+    DEFER {
+      max_eval_cost = saved_max_eval_cost;
+      set_eval(0);
+      eval_budget_reset();
+      call_void("detach_spin_hook");
+    };
+    call_void("attach_spin_hook");
+    run_cond("hook_handler_bypass",
+             "evaluate(function() { time(); int j; while (1) j++; return 1; })");
+  }
+
+  // Subtest E: uncaught mudlib_error_handler() inside defer() cannot clear outoftime with timer disarmed.
+  {
+    CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__) = 1;
+    DEFER {
+      max_eval_cost = saved_max_eval_cost;
+      set_eval(0);
+      eval_budget_reset();
+      call_void("clear_error_probe");
+    };
+    call_void("arm_error_probe");
+
+    dbg::djson fbp = dbg::set_function_breakpoints_request(
+        {{"breakpoints",
+          dbg::djson::array(
+              {{{"name", "work"},
+                {"condition",
+                 "evaluate(function() { evaluate(function() { "
+                 "defer(function() { int i; set_eval_limit(2); set_eval_limit(0); "
+                 "while (1) i++; }); return 1; }); int j; while (1) j++; return 1; })"}}})}});
+    ASSERT_EQ(fbp["breakpoints"].size(), 1u);
+    ASSERT_TRUE(fbp["breakpoints"][0]["verified"].get<bool>());
+    dbg::update_flags();
+
+    s.last_error.clear();
+    int64_t const t0_ns = dbg::steady_now_ns();
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      set_eval(15000);
+      vm::Call().apply("work", ob, ORIGIN_DRIVER);
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+    int64_t const elapsed_ms = (dbg::steady_now_ns() - t0_ns) / 1000000LL;
+    max_eval_cost = saved_max_eval_cost;
+    set_eval(0);
+    eval_budget_reset();
+
+    EXPECT_LT(elapsed_ms, 500);
+    EXPECT_NE(s.last_error.find("Too long evaluation"), std::string::npos) << s.last_error;
+  }
 }
 #endif

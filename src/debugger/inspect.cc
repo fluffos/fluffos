@@ -1656,7 +1656,7 @@ bool run_caught(Fn&& fn, std::string& err, bool* eval_timed_out = nullptr) {
   pop_context(&econ);
   pop_control_stack();  // pops the FRAME_FAKE barrier
   if (!ok) {
-    if (eval_timed_out && (max_eval_error || outoftime)) {
+    if (eval_timed_out && (max_eval_error || outoftime || eval_limit_hard_deadline_expired())) {
       *eval_timed_out = true;
     }
     eval_note_caught_error();
@@ -2190,8 +2190,9 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
   if (!prog) {
     return false;
   }
-  if (outoftime || (non_stopping_hook && g_session.bp_hit_deadline_ns > 0 &&
-                    steady_now_ns() >= g_session.bp_hit_deadline_ns)) {
+  if (outoftime || eval_limit_hard_deadline_expired() ||
+      (non_stopping_hook && g_session.bp_hit_deadline_ns > 0 &&
+       steady_now_ns() >= g_session.bp_hit_deadline_ns)) {
     if (!cached) {
       free_prog(&prog);
     }

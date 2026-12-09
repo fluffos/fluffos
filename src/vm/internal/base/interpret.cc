@@ -1709,25 +1709,29 @@ void pop_control_stack() {
       if (outoftime) {
         set_eval(max_eval_cost);
       }
-      save_command_giver(stuff->tp.u.ob);
-      playerchanged = 0;
-      safe_call_efun_callback(&ftc, 0);
-      object_t* cgo = command_giver;
-      /* Hold cgo across restore_command_giver(): the restore frees the
-       * command_giver ref, which could be cgo's last -- set_command_giver()
-       * below would then add_ref freed memory. */
-      if (playerchanged && cgo) {
-        add_ref(cgo, "pop_control_stack: playerchanged");
-      }
-      restore_command_giver();
-      if (playerchanged) {
-        set_command_giver(cgo);
-        if (cgo) {
-          free_object(&cgo, "pop_control_stack: playerchanged");
+      if (!outoftime) {
+        save_command_giver(stuff->tp.u.ob);
+        playerchanged = 0;
+        safe_call_efun_callback(&ftc, 0);
+        object_t* cgo = command_giver;
+        /* Hold cgo across restore_command_giver(): the restore frees the
+         * command_giver ref, which could be cgo's last -- set_command_giver()
+         * below would then add_ref freed memory. */
+        if (playerchanged && cgo) {
+          add_ref(cgo, "pop_control_stack: playerchanged");
+        }
+        restore_command_giver();
+        if (playerchanged) {
+          set_command_giver(cgo);
+          if (cgo) {
+            free_object(&cgo, "pop_control_stack: playerchanged");
+          }
         }
       }
     }
-    outoftime = s;
+    if (s || eval_limit_hard_deadline_expired()) {
+      outoftime = 1;
+    }
     free_svalue(&(stuff->func), "pop_stack");
     free_svalue(&(stuff->tp), "pop_stack");
 

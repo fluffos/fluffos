@@ -8,10 +8,9 @@
 
 volatile sig_atomic_t outoftime = 0;
 uint64_t max_eval_cost;
+int64_t g_eval_hard_deadline_ns = 0;
 
 namespace {
-
-int64_t g_eval_hard_deadline_ns = 0;
 
 int64_t eval_steady_now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -35,8 +34,8 @@ int64_t eval_limit_set_hard_deadline_ns(int64_t deadline_ns) {
   return prev;
 }
 
-bool eval_limit_hard_deadline_expired() {
-  return g_eval_hard_deadline_ns > 0 && eval_steady_now_ns() >= g_eval_hard_deadline_ns;
+bool eval_limit_hard_deadline_expired_slow() {
+  return eval_steady_now_ns() >= g_eval_hard_deadline_ns;
 }
 
 bool eval_limit_clamp_timer_ns(uint64_t requested_ns, uint64_t* out_ns) {

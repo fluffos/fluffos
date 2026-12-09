@@ -1097,15 +1097,18 @@ int external_start(int which, svalue_t* args, svalue_t* arg1, svalue_t* arg2, sv
 #endif
   std::thread([=]() {
     int status = 0;
-    do {
-      const int s = waitpid(pid, &status, WUNTRACED | WCONTINUED);
+    for (;;) {
+      const pid_t s = waitpid(pid, &status, WUNTRACED | WCONTINUED);
       if (s == -1) {
         if (errno == EINTR) {
           continue;
         }
         return;
       }
-    } while (!WIFEXITED(status) && !WIFSIGNALED(status));
+      if (WIFEXITED(status) || WIFSIGNALED(status)) {
+        return;
+      }
+    }
   }).detach();
 
   return fd;

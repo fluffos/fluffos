@@ -40,7 +40,11 @@ void eval_limit_restore(const EvalLimitSnapshot& snap);
 // window and force outoftime = 1 once expired so inner catch()/defer()/hooks
 // cannot extend a bounded evaluation (e.g., non-stopping BP conditions).
 int64_t eval_limit_set_hard_deadline_ns(int64_t deadline_ns);
-bool eval_limit_hard_deadline_expired();
+extern int64_t g_eval_hard_deadline_ns;
+bool eval_limit_hard_deadline_expired_slow();
+inline bool eval_limit_hard_deadline_expired() {
+  return g_eval_hard_deadline_ns > 0 && eval_limit_hard_deadline_expired_slow();
+}
 bool eval_limit_clamp_timer_ns(uint64_t requested_ns, uint64_t* out_ns);
 
 #endif

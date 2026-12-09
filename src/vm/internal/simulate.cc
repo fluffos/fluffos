@@ -2595,7 +2595,8 @@ void _error_handler(char* err) {
             set_eval(max_eval_cost);
           }
 
-          if (!too_deep_error && !eval_limit_hard_deadline_expired()) {
+          if (!too_deep_error && !eval_limit_hard_deadline_expired() &&
+              !(max_eval_error && outoftime)) {
             num_mudlib_error++;
             mudlib_error_handler(err, 1);
             num_mudlib_error--;
@@ -2605,7 +2606,7 @@ void _error_handler(char* err) {
       }
     }
 
-    if (max_eval_error) {
+    if (max_eval_error || eval_limit_hard_deadline_expired()) {
       outoftime = 1;
     }
     free_svalue(&catch_value, "caught error");
@@ -2642,9 +2643,13 @@ void _error_handler(char* err) {
     } else {
       num_mudlib_error++;
       num_error--;
-      outoftime = 0;
-      mudlib_error_handler(err, 0);
-      if (max_eval_error) {
+      if (outoftime) {
+        set_eval(max_eval_cost);
+      }
+      if (!outoftime) {
+        mudlib_error_handler(err, 0);
+      }
+      if (max_eval_error || eval_limit_hard_deadline_expired()) {
         outoftime = 1;
       }
       num_mudlib_error--;
@@ -2672,7 +2677,7 @@ exit:
    * enclosing handler; see hook_call()). interpret.cc's set_eval() before
    * error() cleared it, and only the mudlib-handler route above restored
    * it. The owner of the budget clears it (eval_budget_reset()). */
-  if (max_eval_error) {
+  if (max_eval_error || eval_limit_hard_deadline_expired()) {
     outoftime = 1;
   }
   if (num_error || num_mudlib_error) {

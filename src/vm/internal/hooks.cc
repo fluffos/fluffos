@@ -1053,7 +1053,11 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
    * auto-detach limit, though it ran nothing. Skip it instead; the
    * exhaustion stays set and stops the enclosing handler at its next opcode.
    * (The same test the interpreter makes before each opcode.) */
-  if (g_hook_depth > 0 && outoftime && !hooks_eval_may_continue()) {
+  if (eval_limit_hard_deadline_expired() ||
+      (g_hook_depth > 0 && outoftime && !hooks_eval_may_continue())) {
+    if (eval_limit_hard_deadline_expired()) {
+      outoftime = 1;
+    }
     a->skipped++;
     pop_args();
     return HookRun::Skipped;
@@ -1137,6 +1141,7 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
    * enclosing handler at its next opcode, and that error unwinds to the
    * enclosing handler's own hook_call(), which contains it. A depth error is
    * catchable everywhere (do_catch()). */
+  bool const had_outoftime = (outoftime != 0);
   if (!ret) {
     eval_note_caught_error();
     if (exempt) {
@@ -1152,7 +1157,10 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
     int64_t const left = budget - g_hook_allow_used;
     uncharged = left > 0 ? (h < left ? h : left) : 0;
     g_hook_allow_used += uncharged;
-    if (g_hook_caller_R >= 0) {
+    if (eval_limit_hard_deadline_expired()) {
+      outoftime = 1;
+      refresh_eval_active();
+    } else if (g_hook_caller_R >= 0) {
       int64_t const remaining = g_hook_caller_R - (h - uncharged);
       if (remaining > 0) {
         raw_timer_set(remaining);
@@ -1162,6 +1170,9 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
       refresh_eval_active();
     } else {
       g_hook_eval_credit += uncharged;
+      if (had_outoftime) {
+        outoftime = 1;
+      }
       refresh_eval_active();
     }
   }
