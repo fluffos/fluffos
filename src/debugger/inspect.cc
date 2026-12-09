@@ -34,6 +34,7 @@
 #include "compiler/internal/compiler.h"
 #include "compiler/internal/disassembler.h"
 #include "compiler/internal/lexer.h"
+#include "base/internal/scratchpad.h"
 #include "packages/core/heartbeat.h"
 #include "applies_table.autogen.h"
 
@@ -1256,6 +1257,9 @@ djson build_loaded_sources() {
 }
 
 djson build_objects_list(const std::string& filter, int start, int count) {
+  if (filter.size() > MAX_OBJECT_NAME_SIZE + 32) {
+    return djson{{"objects", djson::array()}, {"total", 0}};
+  }
   if (count <= 0) {
     count = kDefaultPage;
   } else if (count > kMaxPage) {
@@ -1269,7 +1273,7 @@ djson build_objects_list(const std::string& filter, int start, int count) {
     if (!ob->obname) {
       continue;
     }
-    if (!filter.empty() && !strstr(ob->obname, filter.c_str())) {
+    if (!filter.empty() && std::string_view(ob->obname).find(filter) == std::string_view::npos) {
       continue;
     }
     if (matched >= start && matched < hi) {
@@ -1415,7 +1419,7 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
 namespace {
 
 constexpr size_t kEvalCacheMax = 128;
-constexpr size_t kEvalCacheExprCap = 65536;
+constexpr size_t kEvalCacheExprCap = kMaxEvalExprBytes;
 
 std::string trim_ascii(const std::string& s) {
   size_t const b = s.find_first_not_of(" \t\r\n");
@@ -1927,6 +1931,10 @@ program_t* compile_eval_program(object_t* ob, program_t* expected_prog, const pr
     err = "empty expression";
     return nullptr;
   }
+  if (expr.size() > kMaxEvalExprBytes) {
+    err = "expression exceeds maximum length";
+    return nullptr;
+  }
   auto& s = g_session;
   std::string const base = object_key_for(expected_prog);
   bool base_safe = !base.empty();
@@ -1972,6 +1980,8 @@ program_t* compile_eval_program(object_t* ob, program_t* expected_prog, const pr
   compiler_diags_quiet = true;
   g_compile.debugger_eval = true;
   DEFER {
+    compiler_drop_arena_state();
+    scratch_default_arena().reset();
     compiler_diags_quiet = prev_quiet;
     g_compile.debugger_eval = prev_eval;
     if (inherit_file) {

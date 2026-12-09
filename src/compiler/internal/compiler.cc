@@ -443,8 +443,10 @@ static const Diagnostic& capture_diagnostic(bool is_warning, const char* message
     } else if (void* scanner = lpc_lex_active_scanner()) {
       d.column = yyget_extra(scanner)->token_start_column + 1;
     }
-    auto src_line = lpc_lex_current_source_line();
-    d.snippet.assign(src_line.data(), src_line.size());
+    if (!g_compile.debugger_eval) {
+      auto src_line = lpc_lex_current_source_line();
+      d.snippet.assign(src_line.data(), src_line.size());
+    }
   }
   d.notes = std::move(compiler_pending_notes);
   compiler_pending_notes.clear();

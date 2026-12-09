@@ -417,6 +417,13 @@ void handle_request(const djson& msg) try {
       send_response(msg, false, nullptr, "localRoot exceeds maximum length");
       return;
     }
+    for (char ch : root) {
+      unsigned char const uc = static_cast<unsigned char>(ch);
+      if (uc < 0x20 || uc == 0x7f) {
+        send_response(msg, false, nullptr, "localRoot contains invalid control characters");
+        return;
+      }
+    }
     for (char& ch : root) {
       if (ch == '\\') {
         ch = '/';

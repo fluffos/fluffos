@@ -218,6 +218,9 @@ constexpr size_t kMaxBpExprBytes = 8192;
 constexpr size_t kMaxHitConditionBytes = 64;
 constexpr size_t kMaxFuncBpNameBytes = 512;
 constexpr size_t kMaxSourcePathBytes = 4096;
+constexpr size_t kMaxEvalExprBytes = 65536;
+constexpr size_t kMaxBpsPerAddr = 64;
+constexpr size_t kMaxTotalBpBindings = 131072;
 constexpr int64_t kPendingCloseTimeoutMs = 2000;
 constexpr size_t kBpCacheSize = 64;
 constexpr uint64_t kMaxNonStoppingBpEvalUs = 500000;  // 0.5s total non-stopping BP eval cap per hit
@@ -347,6 +350,7 @@ struct Session {
   std::unordered_map<const program_t*, std::vector<DisasmRow>> disasm_cache;
   uint32_t next_prog_id = 1;
   std::unordered_map<char*, std::vector<int>> bp_addrs;  // live code address -> bp ids
+  size_t total_bp_bindings = 0;
   std::unordered_map<char*, BpAddrMeta> bp_addr_meta;
   std::unordered_map<char*, std::unordered_map<int, size_t>> bp_addr_pos;
   std::unordered_map<int, std::vector<char*>> bp_bound_addrs;

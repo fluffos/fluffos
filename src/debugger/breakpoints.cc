@@ -147,11 +147,39 @@ bool parse_hit_condition(const std::string& cond, HitOp& op, int64_t& n, std::st
 
 constexpr size_t kBpAddrSetThreshold = 16;
 
-void register_addr(program_t* p, int offset, int bp_id) {
+bool register_addr(program_t* p, int offset, int bp_id) {
   auto& s = g_session;
   char* addr = p->program + offset;
-  auto [it, inserted] = s.bp_addrs.try_emplace(addr);
-  if (inserted) {
+  auto it = s.bp_addrs.find(addr);
+  if (it != s.bp_addrs.end()) {
+    auto& ids = it->second;
+    auto pit = s.bp_addr_pos.find(addr);
+    if (pit != s.bp_addr_pos.end()) {
+      if (pit->second.count(bp_id) > 0) {
+        return true;
+      }
+    } else if (std::find(ids.begin(), ids.end(), bp_id) != ids.end()) {
+      return true;
+    }
+    if (ids.size() >= kMaxBpsPerAddr || s.total_bp_bindings >= kMaxTotalBpBindings) {
+      return false;
+    }
+    if (pit != s.bp_addr_pos.end()) {
+      pit->second.emplace(bp_id, ids.size());
+    } else if (ids.size() + 1 >= kBpAddrSetThreshold) {
+      auto& id_pos = s.bp_addr_pos[addr];
+      id_pos.reserve(ids.size() + 1);
+      for (size_t k = 0; k < ids.size(); k++) {
+        id_pos.emplace(ids[k], k);
+      }
+      id_pos.emplace(bp_id, ids.size());
+    }
+    ids.push_back(bp_id);
+  } else {
+    if (s.total_bp_bindings >= kMaxTotalBpBindings) {
+      return false;
+    }
+    auto [ins_it, _] = s.bp_addrs.try_emplace(addr);
     ProgBpEntry& entry = s.bp_by_prog[p];
     if (entry.addrs.empty()) {
       entry.lo = addr;
@@ -164,55 +192,40 @@ void register_addr(program_t* p, int offset, int bp_id) {
     size_t const pidx = entry.addrs.size();
     entry.addrs.push_back(addr);
     s.bp_addr_meta[addr] = {p, pidx};
+    ins_it->second.push_back(bp_id);
   }
-  auto& ids = it->second;
-  auto pit = s.bp_addr_pos.find(addr);
-  bool added = false;
-  if (pit != s.bp_addr_pos.end()) {
-    added = pit->second.emplace(bp_id, ids.size()).second;
-  } else if (std::find(ids.begin(), ids.end(), bp_id) == ids.end()) {
-    added = true;
-    if (ids.size() + 1 >= kBpAddrSetThreshold) {
-      auto& id_pos = s.bp_addr_pos[addr];
-      id_pos.reserve(ids.size() + 1);
-      for (size_t k = 0; k < ids.size(); k++) {
-        id_pos.emplace(ids[k], k);
+
+  s.total_bp_bindings++;
+  int cur_bound = 1;
+  auto bpit = s.bp_by_id.find(bp_id);
+  if (bpit != s.bp_by_id.end() && bpit->second) {
+    bpit->second->bound_count++;
+    cur_bound = bpit->second->bound_count;
+  }
+  auto& bound = s.bp_bound_addrs[bp_id];
+  bound.push_back(addr);
+  if (bound.size() > static_cast<size_t>(cur_bound) * 2 + 64) {
+    std::unordered_set<char*> seen;
+    seen.reserve(static_cast<size_t>(cur_bound) + 4);
+    size_t write_idx = 0;
+    for (char* a : bound) {
+      auto ait = s.bp_addrs.find(a);
+      if (ait == s.bp_addrs.end()) {
+        continue;
       }
-      id_pos.emplace(bp_id, ids.size());
-    }
-  }
-  if (added) {
-    ids.push_back(bp_id);
-    int cur_bound = 1;
-    auto bpit = s.bp_by_id.find(bp_id);
-    if (bpit != s.bp_by_id.end() && bpit->second) {
-      bpit->second->bound_count++;
-      cur_bound = bpit->second->bound_count;
-    }
-    auto& bound = s.bp_bound_addrs[bp_id];
-    bound.push_back(addr);
-    if (bound.size() > static_cast<size_t>(cur_bound) * 2 + 64) {
-      std::unordered_set<char*> seen;
-      seen.reserve(static_cast<size_t>(cur_bound) + 4);
-      size_t write_idx = 0;
-      for (char* a : bound) {
-        auto ait = s.bp_addrs.find(a);
-        if (ait == s.bp_addrs.end()) {
-          continue;
-        }
-        bool has_id = false;
-        if (auto apit = s.bp_addr_pos.find(a); apit != s.bp_addr_pos.end()) {
-          has_id = apit->second.count(bp_id) > 0;
-        } else {
-          has_id = std::find(ait->second.begin(), ait->second.end(), bp_id) != ait->second.end();
-        }
-        if (has_id && seen.insert(a).second) {
-          bound[write_idx++] = a;
-        }
+      bool has_id = false;
+      if (auto apit = s.bp_addr_pos.find(a); apit != s.bp_addr_pos.end()) {
+        has_id = apit->second.count(bp_id) > 0;
+      } else {
+        has_id = std::find(ait->second.begin(), ait->second.end(), bp_id) != ait->second.end();
       }
-      bound.resize(write_idx);
+      if (has_id && seen.insert(a).second) {
+        bound[write_idx++] = a;
+      }
     }
+    bound.resize(write_idx);
   }
+  return true;
 }
 
 void unbind_ids(const std::unordered_set<int>& remove_ids) {
@@ -263,6 +276,9 @@ void unbind_ids(const std::unordered_set<int>& remove_ids) {
       if (!removed) {
         continue;
       }
+      if (s.total_bp_bindings > 0) {
+        s.total_bp_bindings--;
+      }
       auto bpit = s.bp_by_id.find(rid);
       if (bpit != s.bp_by_id.end() && bpit->second && bpit->second->bound_count > 0) {
         bpit->second->bound_count--;
@@ -271,7 +287,9 @@ void unbind_ids(const std::unordered_set<int>& remove_ids) {
         s.bp_addr_pos.erase(pit);
       }
       if (ids.empty()) {
-        s.bp_addrs.erase(ait);
+        size_t const n = ait->second.size();
+    s.total_bp_bindings = (s.total_bp_bindings > n) ? (s.total_bp_bindings - n) : 0;
+    s.bp_addrs.erase(ait);
         s.bp_addr_pos.erase(addr);
         auto mit = s.bp_addr_meta.find(addr);
         if (mit != s.bp_addr_meta.end()) {
@@ -347,11 +365,12 @@ void bind_fbps_in_program(program_t* p, std::vector<djson>* changed_events) {
         continue;
       }
       bool const was_verified = fb.bp.verified;
-      register_addr(p, f.address, fb.bp.id);
-      fb.bp.verified = true;
-      if (changed_events && !was_verified && s.attached) {
-        changed_events->push_back(
-            {{"reason", "changed"}, {"breakpoint", {{"id", fb.bp.id}, {"verified", true}}}});
+      if (register_addr(p, f.address, fb.bp.id)) {
+        fb.bp.verified = true;
+        if (changed_events && !was_verified && s.attached) {
+          changed_events->push_back(
+              {{"reason", "changed"}, {"breakpoint", {{"id", fb.bp.id}, {"verified", true}}}});
+        }
       }
     }
   }
@@ -512,15 +531,20 @@ void bind_source_files(const std::unordered_set<std::string>& canons,
             continue;
           }
           int const best_p = it->line;
+          bool prog_bound = false;
           for (; it != pruns.end() && it->line == best_p; ++it) {
-            register_addr(it->prog, it->addr, bp.id);
+            if (register_addr(it->prog, it->addr, bp.id)) {
+              prog_bound = true;
+            }
           }
-          bound_primary = true;
-          if (prog_p == live_primary) {
-            live_line = best_p;
-          }
-          if (min_primary_line < 0 || best_p < min_primary_line) {
-            min_primary_line = best_p;
+          if (prog_bound) {
+            bound_primary = true;
+            if (prog_p == live_primary) {
+              live_line = best_p;
+            }
+            if (min_primary_line < 0 || best_p < min_primary_line) {
+              min_primary_line = best_p;
+            }
           }
         }
       }
@@ -532,10 +556,15 @@ void bind_source_files(const std::unordered_set<std::string>& canons,
                                    [](const RunRef& r, int line) { return r.line < line; });
         if (it != inc_runs.end()) {
           int const best_inc = it->line;
+          bool inc_bound = false;
           for (; it != inc_runs.end() && it->line == best_inc; ++it) {
-            register_addr(it->prog, it->addr, bp.id);
+            if (register_addr(it->prog, it->addr, bp.id)) {
+              inc_bound = true;
+            }
           }
-          inc_line = best_inc;
+          if (inc_bound) {
+            inc_line = best_inc;
+          }
         }
       }
 
@@ -1189,15 +1218,20 @@ void breakpoints_on_program_loaded(program_t* prog) {
       }
       bool const was_verified = bp.verified;
       int const prev_line = was_verified ? bp.actual_line : bp.req_line;
-      bp.verified = true;
-      bp.actual_line = best;
+      bool bound_any = false;
       for (; it != pruns.end() && it->line == best; ++it) {
-        register_addr(prog, it->addr, bp.id);
+        if (register_addr(prog, it->addr, bp.id)) {
+          bound_any = true;
+        }
       }
-      if ((!was_verified || prev_line != best) && s.attached) {
-        changed_events.push_back(
-            {{"reason", "changed"},
-             {"breakpoint", {{"id", bp.id}, {"verified", true}, {"line", bp.actual_line}}}});
+      if (bound_any) {
+        bp.verified = true;
+        bp.actual_line = best;
+        if ((!was_verified || prev_line != best) && s.attached) {
+          changed_events.push_back(
+              {{"reason", "changed"},
+               {"breakpoint", {{"id", bp.id}, {"verified", true}, {"line", bp.actual_line}}}});
+        }
       }
     }
   }
@@ -1238,6 +1272,8 @@ void breakpoints_on_program_freed(program_t* prog) {
         }
       }
     }
+    size_t const n = ait->second.size();
+    s.total_bp_bindings = (s.total_bp_bindings > n) ? (s.total_bp_bindings - n) : 0;
     s.bp_addrs.erase(ait);
     s.bp_addr_pos.erase(addr);
     s.bp_addr_meta.erase(addr);
@@ -1306,6 +1342,7 @@ void breakpoints_clear_all() {
   s.bp_bound_addrs.clear();
   s.bp_by_prog.clear();
   s.bp_by_id.clear();
+  s.total_bp_bindings = 0;
   invalidate_bp_cache();
   update_flags();
 }

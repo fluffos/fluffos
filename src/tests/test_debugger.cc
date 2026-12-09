@@ -3552,6 +3552,35 @@ TEST_F(DebuggerTest, BreakpointExpressionCapsAndLinearLogpoint) {
     dbg::dispatch_message(attach_req.dump());
     EXPECT_EQ(s.local_root, "/mudlib") << key;
   }
+
+  for (const std::string& bad_ctrl :
+       {std::string("/mud\x01lib"), std::string("/mud\0lib", 8), std::string("/mud\x7flib")}) {
+    dbg::djson attach_req = {{"seq", 100},
+                             {"type", "request"},
+                             {"command", "attach"},
+                             {"arguments", dbg::djson{{"localRoot", bad_ctrl}}}};
+    dbg::dispatch_message(attach_req.dump());
+    EXPECT_EQ(s.local_root, "/mudlib");
+  }
+
+  {
+    auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+    DEFER { CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval; };
+    CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+    std::string eval_err;
+    std::string const too_long_eval(dbg::kMaxEvalExprBytes + 1, '1');
+    dbg::djson eval_res =
+        dbg::evaluate_object_request({{"expression", too_long_eval}}, eval_err);
+    EXPECT_TRUE(eval_res.is_null());
+    EXPECT_NE(eval_err.find("expression exceeds maximum length"), std::string::npos);
+  }
+
+  for (const std::string& bad_filter :
+       {std::string(MAX_OBJECT_NAME_SIZE + 64, 'a'), std::string("\0master", 7)}) {
+    dbg::djson obj_res = dbg::build_objects_list(bad_filter, 0, 10);
+    EXPECT_EQ(obj_res["total"].get<int>(), 0);
+    EXPECT_TRUE(obj_res["objects"].empty());
+  }
 }
 
 TEST_F(DebuggerTest, PrefixEqWindowsDriveRootCaseInsensitive) {
@@ -4332,12 +4361,13 @@ TEST_F(DebuggerTest, RegisterAddrHighFanoutDeduplicatesAndCleansUp) {
   }
   dbg::djson res = dbg::set_function_breakpoints_request({{"breakpoints", std::move(bps)}});
   ASSERT_EQ(res["breakpoints"].size(), 100u);
-  for (const auto& b : res["breakpoints"]) {
-    EXPECT_TRUE(b["verified"].get<bool>());
+  for (size_t i = 0; i < res["breakpoints"].size(); i++) {
+    EXPECT_EQ(res["breakpoints"][i]["verified"].get<bool>(), i < dbg::kMaxBpsPerAddr) << i;
   }
   EXPECT_FALSE(s.bp_addr_pos.empty());
   EXPECT_FALSE(s.bp_bound_addrs.empty());
   EXPECT_FALSE(s.bp_addr_meta.empty());
+  EXPECT_GE(s.total_bp_bindings, dbg::kMaxBpsPerAddr);
 
   const function_t* fcreate = nullptr;
   for (int i = 0; i < ob->prog->num_functions_defined; i++) {
@@ -4350,13 +4380,14 @@ TEST_F(DebuggerTest, RegisterAddrHighFanoutDeduplicatesAndCleansUp) {
   ASSERT_NE(fcreate, nullptr);
   auto ait = s.bp_addrs.find(ob->prog->program + fcreate->address);
   ASSERT_NE(ait, s.bp_addrs.end());
-  EXPECT_EQ(ait->second.size(), 100u);
+  EXPECT_EQ(ait->second.size(), dbg::kMaxBpsPerAddr);
 
   dbg::djson cleared = dbg::set_function_breakpoints_request({{"breakpoints", dbg::djson::array()}});
   EXPECT_TRUE(cleared["breakpoints"].empty());
   EXPECT_TRUE(s.bp_addr_pos.empty());
   EXPECT_TRUE(s.bp_bound_addrs.empty());
   EXPECT_TRUE(s.bp_addr_meta.empty());
+  EXPECT_EQ(s.total_bp_bindings, 0u);
 }
 
 TEST_F(DebuggerTest, HoverPathCapsLengthAndDepth) {
@@ -4647,7 +4678,7 @@ TEST_F(DebuggerTest, UnbindSingleIdIsTargetedNotFullScan) {
   dbg::djson fres = dbg::set_function_breakpoints_request({{"breakpoints", std::move(fbps)}});
   ASSERT_EQ(fres["breakpoints"].size(), 100u);
   size_t const fn_bound_before = s.bp_bound_addrs.size();
-  EXPECT_EQ(fn_bound_before, 100u);
+  EXPECT_EQ(fn_bound_before, dbg::kMaxBpsPerAddr);
 
   // Setting/replacing an unloaded file never populates bp_bound_addrs.
   dbg::djson pending = dbg::set_breakpoints_request(
@@ -4655,9 +4686,9 @@ TEST_F(DebuggerTest, UnbindSingleIdIsTargetedNotFullScan) {
        {"breakpoints", dbg::djson::array({{{"line", 5}}})}});
   ASSERT_EQ(pending["breakpoints"].size(), 1u);
   EXPECT_FALSE(pending["breakpoints"][0]["verified"].get<bool>());
-  EXPECT_EQ(s.bp_bound_addrs.size(), 100u);
+  EXPECT_EQ(s.bp_bound_addrs.size(), dbg::kMaxBpsPerAddr);
 
-  // Repeatedly replace/clear a single loaded source breakpoint while 100 fn BPs stay live.
+  // Repeatedly replace/clear a single loaded source breakpoint while kMaxBpsPerAddr fn BPs stay live.
   for (int iter = 0; iter < 200; iter++) {
     dbg::djson set_one = dbg::set_breakpoints_request(
         {{"source", {{"path", "/dbgtest_unbind_src"}}},
@@ -4671,7 +4702,7 @@ TEST_F(DebuggerTest, UnbindSingleIdIsTargetedNotFullScan) {
     EXPECT_TRUE(clr_one["breakpoints"].empty());
   }
 
-  EXPECT_EQ(s.bp_bound_addrs.size(), 100u);
+  EXPECT_EQ(s.bp_bound_addrs.size(), dbg::kMaxBpsPerAddr);
   EXPECT_FALSE(s.bp_addrs.empty());
   EXPECT_FALSE(s.bp_addr_meta.empty());
   EXPECT_FALSE(s.bp_addr_pos.empty());
@@ -4682,6 +4713,7 @@ TEST_F(DebuggerTest, UnbindSingleIdIsTargetedNotFullScan) {
   EXPECT_TRUE(s.bp_addr_pos.empty());
   EXPECT_TRUE(s.bp_bound_addrs.empty());
   EXPECT_TRUE(s.bp_by_prog.empty());
+  EXPECT_EQ(s.total_bp_bindings, 0u);
 }
 
 TEST_F(DebuggerTest, DebuggerEvalAndConditionsWorkInsideForeachLoop) {
