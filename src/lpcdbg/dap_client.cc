@@ -707,6 +707,10 @@ bool DapClient::request(const std::string& command, const nlohmann::json& argume
     err = "Not connected";
     return false;
   }
+  if (is_interrupted()) {
+    err = "Interrupted";
+    return false;
+  }
 
   int req_seq = next_seq();
   inflight_reqs_[req_seq] = command;

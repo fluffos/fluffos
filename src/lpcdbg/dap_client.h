@@ -68,6 +68,7 @@ class DapClient {
   bool has_pending_events() const { return !events_.empty(); }
   struct event_base* event_base() const { return base_; }
   void set_interrupt_check(InterruptCheck fn) { interrupt_check_ = std::move(fn); }
+  bool is_interrupted() const { return interrupt_check_ && interrupt_check_(); }
 
   bool send_async(const std::string& command, const nlohmann::json& arguments, std::string& err);
   bool request(const std::string& command, const nlohmann::json& arguments, int timeout_ms,

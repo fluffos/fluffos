@@ -1346,6 +1346,7 @@ TEST(DebugSessionTest, PendingEventsNotBlockedAndDisconnectDoesNotIssueRpcs) {
 
 TEST(DebugSessionTest, BreakpointBurstCoalescesSourceFetchAndLogCapsNewlines) {
   std::atomic<int> source_calls{0};
+  std::atomic<bool> burst_on_pause{false};
   int next_bp_id = 1;
   std::vector<int> bp_ids;
 
@@ -1371,6 +1372,14 @@ TEST(DebugSessionTest, BreakpointBurstCoalescesSourceFetchAndLogCapsNewlines) {
       MockDapServer::send_resp(fd, req, true, {{"content", "int a;\nint b;\nint c;\nint d;\n"}});
     } else if (cmd == "pause") {
       MockDapServer::send_resp(fd, req, true, {});
+      if (burst_on_pause.load()) {
+        for (int i = 0; i < 10; ++i) {
+          int id = bp_ids.empty() ? 1 : bp_ids[static_cast<size_t>(i) % bp_ids.size()];
+          MockDapServer::send_event(
+              fd, "breakpoint",
+              {{"reason", "changed"}, {"breakpoint", {{"id", id}, {"verified", true}}}});
+        }
+      }
       MockDapServer::send_event(fd, "stopped", {{"reason", "pause"}, {"threadId", 1}});
     } else if (cmd == "stackTrace") {
       MockDapServer::send_resp(
@@ -1419,6 +1428,14 @@ TEST(DebugSessionTest, BreakpointBurstCoalescesSourceFetchAndLogCapsNewlines) {
     }
   }
   EXPECT_TRUE(saw_trunc);
+
+  // Verify wait_for_stop() also coalesces breakpoint bursts emitted before "stopped".
+  burst_on_pause.store(true);
+  int sources_before_pause = source_calls.load();
+  EXPECT_TRUE(session.execute_command("c"));
+  EXPECT_TRUE(session.execute_command("pause"));
+  EXPECT_EQ(source_calls.load(), sources_before_pause + 1);
+
   EXPECT_FALSE(session.execute_command("q"));
 }
 

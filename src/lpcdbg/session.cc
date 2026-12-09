@@ -668,19 +668,36 @@ bool DebugSession::process_events(bool allow_rpcs) {
 
 bool DebugSession::wait_for_stop(int timeout_ms, std::string* out_err) {
   auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  bool need_source_refresh = false;
+  auto flush_deferred_source = [&]() {
+    if (need_source_refresh && !detached_ && is_connected() && eager_source_fetch_ &&
+        !current_file_.empty() && source_cache_.find(current_file_) == source_cache_.end()) {
+      (void)ensure_source(current_file_, 0, true);
+    }
+  };
+
   while (true) {
+    if (client_.is_interrupted()) {
+      if (out_err) *out_err = "Interrupted";
+      return false;
+    }
     auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
         deadline - std::chrono::steady_clock::now());
     if (rem.count() <= 0) {
       if (out_err) *out_err = "Timed out";
+      flush_deferred_source();
       return false;
     }
 
     nlohmann::json ev;
     if (client_.pop_event(ev)) {
       std::string ename = j_str(ev, "event");
-      handle_event(ev);
-      if (ename == "stopped") return is_connected() && !detached_;
+      handle_event(ev, true, &need_source_refresh);
+      if (ename == "stopped") {
+        bool ok = is_connected() && !detached_;
+        if (ok) flush_deferred_source();
+        return ok;
+      }
       if (ename == "_closed" || ename == "terminated") return false;
       continue;
     }
@@ -689,11 +706,18 @@ bool DebugSession::wait_for_stop(int timeout_ms, std::string* out_err) {
     if (!client_.wait_any_event(static_cast<int>(rem.count()), ev, err)) {
       if (out_err) *out_err = err;
       process_events(false);
+      if (err != "Interrupted") {
+        flush_deferred_source();
+      }
       return false;
     }
     std::string ename = j_str(ev, "event");
-    handle_event(ev);
-    if (ename == "stopped") return is_connected() && !detached_;
+    handle_event(ev, true, &need_source_refresh);
+    if (ename == "stopped") {
+      bool ok = is_connected() && !detached_;
+      if (ok) flush_deferred_source();
+      return ok;
+    }
     if (ename == "_closed" || ename == "terminated") return false;
   }
 }
