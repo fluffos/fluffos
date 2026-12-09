@@ -23,6 +23,10 @@
 #endif
 #endif
 #include <unistd.h>
+#ifdef __linux__
+#include <csignal>
+#include <pthread.h>
+#endif
 #ifdef HAVE_JEMALLOC
 #define JEMALLOC_MANGLE
 #include <jemalloc/jemalloc.h>  // for mallctl
@@ -287,6 +291,18 @@ int driver_main(int argc, char** argv) {
       return 0;
     }
   }
+
+#ifdef __linux__
+  // Block SIGVTALRM before spawning background threads (e.g., jemalloc) so
+  // they inherit the mask if the eval timer falls back to SIGEV_SIGNAL.
+  // init_posix_timers() unblocks it on the main thread.
+  {
+    sigset_t vtalrm_mask;
+    sigemptyset(&vtalrm_mask);
+    sigaddset(&vtalrm_mask, SIGVTALRM);
+    pthread_sigmask(SIG_BLOCK, &vtalrm_mask, nullptr);
+  }
+#endif
 
 #ifdef HAVE_JEMALLOC
   {

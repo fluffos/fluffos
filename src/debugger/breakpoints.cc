@@ -979,6 +979,12 @@ bool is_function_breakpoint(int bp_id) {
   return it != g_session.bp_by_id.end() && it->second && it->second->is_function;
 }
 
+bool breakpoint_needs_eval(int bp_id) {
+  auto it = g_session.bp_by_id.find(bp_id);
+  return it != g_session.bp_by_id.end() && it->second &&
+         (!it->second->condition.empty() || !it->second->log_message.empty());
+}
+
 BpAction breakpoint_hit(int bp_id, std::string& err) {
   auto& s = g_session;
   auto it = s.bp_by_id.find(bp_id);
@@ -997,8 +1003,10 @@ BpAction breakpoint_hit(int bp_id, std::string& err) {
       return BpAction::kSkip;
     }
     svalue_t v{};
-    if (!evaluate_in_frame(0, cond, &v, err)) {
-      if (non_stopping_bp_budget_exhausted(s) || err == "breakpoint evaluation budget exhausted") {
+    bool eval_timed_out = false;
+    if (!evaluate_in_frame(0, cond, &v, err, nullptr, &eval_timed_out)) {
+      if (err == "breakpoint evaluation budget exhausted" ||
+          (eval_timed_out && !s.stopped && s.in_hook && outoftime && !hooks_eval_may_continue())) {
         return BpAction::kSkip;
       }
       err = "breakpoint condition `" + cond + "`: " + err;
@@ -1027,8 +1035,10 @@ BpAction breakpoint_hit(int bp_id, std::string& err) {
       log_expr = logpoint_expression(log_msg);
     }
     svalue_t v{};
-    if (!evaluate_in_frame(0, log_expr, &v, err)) {
-      if (non_stopping_bp_budget_exhausted(s) || err == "breakpoint evaluation budget exhausted") {
+    bool eval_timed_out = false;
+    if (!evaluate_in_frame(0, log_expr, &v, err, nullptr, &eval_timed_out)) {
+      if (err == "breakpoint evaluation budget exhausted" ||
+          (eval_timed_out && !s.stopped && s.in_hook && outoftime && !hooks_eval_may_continue())) {
         return BpAction::kSkip;
       }
       err = "logpoint `" + log_msg + "`: " + err;

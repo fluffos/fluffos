@@ -1577,7 +1577,10 @@ void pin_handles_for_eval() {
 }
 
 template <typename Fn>
-bool run_caught(Fn&& fn, std::string& err) {
+bool run_caught(Fn&& fn, std::string& err, bool* eval_timed_out = nullptr) {
+  if (eval_timed_out) {
+    *eval_timed_out = false;
+  }
   if (csp >= control_stack_last - 3 || sp + 16 >= end_of_stack) {
     err = "call stack too deep to evaluate";
     return false;
@@ -1652,8 +1655,13 @@ bool run_caught(Fn&& fn, std::string& err) {
   }
   pop_context(&econ);
   pop_control_stack();  // pops the FRAME_FAKE barrier
-  eval_note_caught_error();
-  eval_budget_reset();
+  if (!ok) {
+    if (eval_timed_out && (max_eval_error || outoftime)) {
+      *eval_timed_out = true;
+    }
+    eval_note_caught_error();
+    eval_budget_reset();
+  }
   if (saved_too_deep) {
     too_deep_error = saved_too_deep;
   }
@@ -2044,9 +2052,12 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
                              const std::vector<std::string>& names,
                              const std::vector<svalue_t*>& slots, int frame_id,
                              const FrameRegs* orig_frame, const std::string& expr, svalue_t* out,
-                             std::string& err, bool* wrote_back) {
+                             std::string& err, bool* wrote_back, bool* timed_out = nullptr) {
   if (wrote_back) {
     *wrote_back = false;
+  }
+  if (timed_out) {
+    *timed_out = false;
   }
   if (!ob || (ob->flags & O_DESTRUCTED) || !ob->prog) {
     err = "the target object is gone";
@@ -2136,7 +2147,9 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
       }
     }
     if (outer_metered && saved_eval.timer_ns > 0) {
-      uint64_t const rem_outer_us = std::max<uint64_t>(1, saved_eval.timer_ns / 1000);
+      uint64_t const rem_outer_us =
+          saved_eval.timer_ns > UINT64_MAX - 999ull ? UINT64_MAX / 1000ull
+                                                    : (saved_eval.timer_ns + 999ull) / 1000ull;
       if (eval_budget > rem_outer_us) {
         eval_budget = rem_outer_us;
       }
@@ -2170,6 +2183,22 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
   program_t* prog = compile_eval_program(ob, expected_prog, ctx_prog, ctx_idx, names, frame_id,
                                          orig_frame, expr, &runtime_index, &cached, err);
   if (!prog) {
+    return false;
+  }
+  if (outoftime || (non_stopping_hook && g_session.bp_hit_deadline_ns > 0 &&
+                    steady_now_ns() >= g_session.bp_hit_deadline_ns)) {
+    if (!cached) {
+      free_prog(&prog);
+    }
+    if (timed_out) {
+      *timed_out = true;
+    }
+    if (non_stopping_hook) {
+      g_lpc_debug_poll_countdown = 1;
+      err = "breakpoint evaluation budget exhausted";
+    } else {
+      err = "Too long evaluation. Execution aborted.";
+    }
     return false;
   }
   if ((ob->flags & O_DESTRUCTED) || ob->prog != expected_prog) {
@@ -2218,7 +2247,7 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
         call_program(current_prog, fn->address);
         result = *sp--;
       },
-      err);
+      err, timed_out);
   if (!ok) {
     return false;
   }
@@ -2398,9 +2427,12 @@ void eval_cache_on_program_loaded(const program_t* prog) {
 }
 
 bool evaluate_in_frame(int frame_id, const std::string& expr, svalue_t* out, std::string& err,
-                       bool* wrote_back) {
+                       bool* wrote_back, bool* timed_out) {
   if (wrote_back) {
     *wrote_back = false;
+  }
+  if (timed_out) {
+    *timed_out = false;
   }
   FrameRegs f;
   if (!get_frame(frame_id, f)) {
@@ -2415,7 +2447,7 @@ bool evaluate_in_frame(int frame_id, const std::string& expr, svalue_t* out, std
   std::vector<svalue_t*> slots;
   frame_slots(f, names, slots);
   return eval_compiled_in_object(f.ob, f.prog, ctx_idx, names, slots, frame_id, &f, expr, out, err,
-                                 wrote_back);
+                                 wrote_back, timed_out);
 }
 
 bool lpc_value_is_true(const svalue_t* v) {

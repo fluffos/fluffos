@@ -302,13 +302,18 @@ bool handle_breakpoint_hit() {
   s.bp_hit_deadline_ns = steady_now_ns() + kMaxNonStoppingBpEvalNs;
   DEFER { s.bp_hit_deadline_ns = prev_deadline; };
 
+  bool eval_budget_spent = false;
   for (int id : ids) {
-    if (!s.stopped && outoftime && !hooks_eval_may_continue()) {
-      break;
+    if (!s.stopped && !eval_budget_spent) {
+      if (outoftime && !hooks_eval_may_continue()) {
+        eval_budget_spent = true;
+      } else if (s.bp_hit_deadline_ns > 0 && steady_now_ns() >= s.bp_hit_deadline_ns) {
+        g_lpc_debug_poll_countdown = 1;
+        eval_budget_spent = true;
+      }
     }
-    if (!s.stopped && s.bp_hit_deadline_ns > 0 && steady_now_ns() >= s.bp_hit_deadline_ns) {
-      g_lpc_debug_poll_countdown = 1;
-      break;
+    if (eval_budget_spent && breakpoint_needs_eval(id)) {
+      continue;
     }
     std::string err;
     switch (breakpoint_hit(id, err)) {

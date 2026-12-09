@@ -443,6 +443,7 @@ bool breakpoint_hit_should_stop(int bp_id);
 BpAction breakpoint_hit(int bp_id, std::string& err);
 djson set_function_breakpoints_request(const djson& args, std::string* err = nullptr);
 bool is_function_breakpoint(int bp_id);
+bool breakpoint_needs_eval(int bp_id);
 
 // ---- inspect.cc ----
 std::string strip_client_root_prefix(const std::string& path);
@@ -455,7 +456,7 @@ djson build_variables(int ref, int start, int count);
 djson set_variable_request(const djson& args, std::string& err, bool* invalidated = nullptr);
 djson build_loaded_sources();
 bool evaluate_in_frame(int frame_id, const std::string& expr, svalue_t* out, std::string& err,
-                       bool* wrote_back = nullptr);
+                       bool* wrote_back = nullptr, bool* timed_out = nullptr);
 bool lpc_value_is_true(const svalue_t* v);
 djson evaluate_request(const djson& args, std::string& err, bool* invalidated = nullptr);
 djson evaluate_object_request(const djson& args, std::string& err, bool* invalidated = nullptr);

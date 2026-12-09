@@ -4915,3 +4915,178 @@ TEST_F(DebuggerTest, StackedNonStoppingBreakpointsRespectEvalBudget) {
   EXPECT_LT(std::stoll(hits_res["result"].get<std::string>()), 64);
 #endif
 }
+
+#ifdef __linux__
+TEST_F(DebuggerTest, DebuggerEvalCompileTimeoutDoesNotLeaveExecutionUnmetered) {
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  uint64_t const saved_max_cost = max_eval_cost;
+  DEFER {
+    CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval;
+    max_eval_cost = saved_max_cost;
+    set_eval(0);
+    eval_budget_reset();
+    hooks_restore_eval_state(HookEvalState{});
+  };
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+  max_eval_cost = 1;  // 1us: compilation deterministically outruns timer
+
+  object_t* ob = LoadFixture("int ping() { return 1; }\n", "dbgtest_compile_timeout");
+  ASSERT_NE(ob, nullptr);
+
+  int64_t const t0_ns = dbg::steady_now_ns();
+  std::string err;
+  dbg::djson res = dbg::evaluate_object_request(
+      {{"object", ob->obname},
+       {"expression", "evaluate(function() { int i = 0; while (1) i++; return i; })"}},
+      err);
+  int64_t const elapsed_ms = (dbg::steady_now_ns() - t0_ns) / 1000000LL;
+  EXPECT_TRUE(res.is_null()) << res.dump();
+  EXPECT_LT(elapsed_ms, 500);
+  EXPECT_NE(err.find("Too long evaluation"), std::string::npos) << err;
+}
+#endif
+
+TEST_F(DebuggerTest, StackedUnconditionalBpStillStopsAfterEvalBudgetSpent) {
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  DEFER {
+    CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval;
+    set_eval(0);
+    eval_budget_reset();
+    hooks_restore_eval_state(HookEvalState{});
+  };
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+
+  object_t* ob = LoadFixture(
+      "int hits = 0;\n"
+      "int target() {\n"
+      "  return 1;\n"
+      "}\n",
+      "dbgtest_stacked_uncond_bp");
+  ASSERT_NE(ob, nullptr);
+
+  auto& s = dbg::g_session;
+  s.attached = true;
+  s.authed = true;
+  DEFER { dbg::detach_client(false); };
+  s.break_uncaught = true;
+
+  dbg::djson fbps = dbg::set_function_breakpoints_request(
+      {{"breakpoints", dbg::djson::array({
+                           {{"name", "target"}, {"condition", "++hits < 0"}},
+                           {{"name", "target"}},
+                       })}});
+  ASSERT_EQ(fbps["breakpoints"].size(), 2u);
+  ASSERT_TRUE(fbps["breakpoints"][0]["verified"].get<bool>());
+  ASSERT_TRUE(fbps["breakpoints"][1]["verified"].get<bool>());
+  int const uncond_id = fbps["breakpoints"][1]["id"].get<int>();
+  ASSERT_TRUE(s.bp_by_id.count(uncond_id));
+  ASSERT_EQ(s.bp_by_id[uncond_id]->hit_count, 0);
+  dbg::update_flags();
+
+  outoftime = 1;
+  bool threw = false;
+  error_context_t econ{};
+  save_context(&econ);
+  try {
+    vm::Call().apply("target", ob, ORIGIN_DRIVER);
+  } catch (...) {
+    restore_context(&econ);
+    threw = true;
+  }
+  pop_context(&econ);
+  std::string const err_text = s.last_error;
+  set_eval(0);
+  eval_budget_reset();
+
+  EXPECT_TRUE(threw);
+  EXPECT_NE(err_text.find("Too long evaluation"), std::string::npos) << err_text;
+  ASSERT_TRUE(s.bp_by_id.count(uncond_id));
+  EXPECT_EQ(s.bp_by_id[uncond_id]->hit_count, 1);
+
+  std::string err;
+  dbg::djson hits_res = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "hits"}}, err);
+  ASSERT_FALSE(hits_res.is_null()) << err;
+  EXPECT_EQ(std::stoll(hits_res["result"].get<std::string>()), 0);
+}
+
+TEST_F(DebuggerTest, BreakpointConditionErrorAndSingleBpTimeoutStillReportStopError) {
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  uint64_t const saved_max_cost = max_eval_cost;
+  DEFER {
+    CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval;
+    max_eval_cost = saved_max_cost;
+    set_eval(0);
+    eval_budget_reset();
+    hooks_restore_eval_state(HookEvalState{});
+  };
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+
+  object_t* ob = LoadFixture(
+      "int zero = 0;\n"
+      "int target() {\n"
+      "  return 1;\n"
+      "}\n",
+      "dbgtest_cond_err_report");
+  ASSERT_NE(ob, nullptr);
+
+  auto& s = dbg::g_session;
+  s.attached = true;
+  s.authed = true;
+  DEFER { dbg::detach_client(false); };
+
+  // Part A: real runtime errors inside a condition report kStopError even inside hook.
+  dbg::djson fbp_div = dbg::set_function_breakpoints_request(
+      {{"breakpoints", dbg::djson::array({{{"name", "target"}, {"condition", "1 / zero"}}})}});
+  ASSERT_EQ(fbp_div["breakpoints"].size(), 1u);
+  ASSERT_TRUE(fbp_div["breakpoints"][0]["verified"].get<bool>());
+  dbg::update_flags();
+
+  s.last_error.clear();
+  error_context_t econ1{};
+  save_context(&econ1);
+  try {
+    vm::Call().apply("target", ob, ORIGIN_DRIVER);
+  } catch (...) {
+    restore_context(&econ1);
+    FAIL() << "target threw on condition error";
+  }
+  pop_context(&econ1);
+  EXPECT_NE(s.last_error.find("breakpoint condition"), std::string::npos) << s.last_error;
+  EXPECT_NE(s.last_error.find("Division by zero"), std::string::npos) << s.last_error;
+
+#ifdef __linux__
+  // Part B: single-BP 500ms timeout while outer 2s budget remains still reports kStopError.
+  max_eval_cost = 2000000;
+  dbg::djson fbp_loop = dbg::set_function_breakpoints_request(
+      {{"breakpoints",
+        dbg::djson::array(
+            {{{"name", "target"},
+              {"condition", "evaluate(function() { int i = 0; while (1) i++; return 1; })"}}})}});
+  ASSERT_EQ(fbp_loop["breakpoints"].size(), 1u);
+  ASSERT_TRUE(fbp_loop["breakpoints"][0]["verified"].get<bool>());
+  dbg::update_flags();
+
+  s.last_error.clear();
+  int64_t const t0_ns = dbg::steady_now_ns();
+  error_context_t econ2{};
+  save_context(&econ2);
+  try {
+    set_eval(2000000);
+    vm::Call().apply("target", ob, ORIGIN_DRIVER);
+  } catch (...) {
+    restore_context(&econ2);
+    FAIL() << "target threw unexpectedly with 1.5s outer budget remaining";
+  }
+  pop_context(&econ2);
+  int64_t const elapsed_ms = (dbg::steady_now_ns() - t0_ns) / 1000000LL;
+  int const expired_after = outoftime;
+  set_eval(0);
+  eval_budget_reset();
+
+  EXPECT_EQ(expired_after, 0);
+  EXPECT_LT(elapsed_ms, 1500);
+  EXPECT_NE(s.last_error.find("breakpoint condition"), std::string::npos) << s.last_error;
+  EXPECT_NE(s.last_error.find("Too long evaluation"), std::string::npos) << s.last_error;
+#endif
+}

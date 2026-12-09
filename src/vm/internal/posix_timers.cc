@@ -25,6 +25,7 @@
 
 static timer_t eval_timer_id;
 static bool eval_timer_initialized = false;
+static bool eval_timer_thread_directed = false;
 static volatile sig_atomic_t eval_timer_armed = 0;
 
 static struct itimerspec nanos_to_itimerspec(uint64_t nanos) {
@@ -45,7 +46,7 @@ static struct itimerspec nanos_to_itimerspec(uint64_t nanos) {
  * SIGALRM handler.
  */
 void sigalrm_handler(int sig, siginfo_t* si, void* uc) {
-  if (!si || !si->si_value.sival_ptr) {
+  if (si && si->si_code == SI_TIMER && !si->si_value.sival_ptr) {
     outoftime = 1;
     eval_timer_armed = 0;
   }
@@ -96,6 +97,7 @@ void init_posix_timers(void) {
     perror("init_posix_timers: timer_create");
     exit(-1);
   }
+  eval_timer_thread_directed = (sev.sigev_notify != SIGEV_SIGNAL);
 
   sa.sa_sigaction = sigalrm_handler;
   sigemptyset(&sa.sa_mask);
@@ -106,6 +108,10 @@ void init_posix_timers(void) {
     perror("init_posix_timers: sigaction");
     exit(-1);
   }
+  sigset_t unblock_mask;
+  sigemptyset(&unblock_mask);
+  sigaddset(&unblock_mask, SIGVTALRM);
+  pthread_sigmask(SIG_UNBLOCK, &unblock_mask, nullptr);
   eval_timer_armed = 0;
   eval_timer_initialized = true;
 }
@@ -195,17 +201,30 @@ void posix_eval_timer_restore_ns(uint64_t nanos, volatile sig_atomic_t* outoftim
     *outoftime_flag = desired_outoftime;
     return;
   }
-  if (eval_timer_armed == 0) {
-    *outoftime_flag = desired_outoftime;
+  if (eval_timer_thread_directed) {
+    if (eval_timer_armed == 0) {
+      *outoftime_flag = desired_outoftime;
+      if (!desired_outoftime && nanos > 0) {
+        struct itimerspec const it = nanos_to_itimerspec(nanos);
+        eval_timer_armed = 1;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        if (timer_settime(eval_timer_id, 0, &it, NULL) < 0) {
+          eval_timer_armed = 0;
+        }
+      }
+      return;
+    }
     if (!desired_outoftime && nanos > 0) {
       struct itimerspec const it = nanos_to_itimerspec(nanos);
+      struct itimerspec old_it{};
+      *outoftime_flag = 0;
       eval_timer_armed = 1;
       std::atomic_signal_fence(std::memory_order_seq_cst);
-      if (timer_settime(eval_timer_id, 0, &it, NULL) < 0) {
-        eval_timer_armed = 0;
+      if (timer_settime(eval_timer_id, 0, &it, &old_it) == 0 &&
+          (old_it.it_value.tv_sec != 0 || old_it.it_value.tv_nsec != 0)) {
+        return;
       }
     }
-    return;
   }
 
   sigset_t mask;
