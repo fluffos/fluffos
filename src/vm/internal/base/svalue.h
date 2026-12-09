@@ -171,6 +171,11 @@ typedef uint32_t lpc_type_t;
 
 #define T_UNDEFINED 0x4u /* undefinedp() returns true */
 
+/* Subtype tag for T_LVALUE slots owned by F_FOREACH (live loop variable
+ * targets held on the stack for the duration of the loop body, not transient
+ * assignment or indexed lvalues). */
+#define LVALUE_FOREACH 0x1u
+
 /* utility function for manipulating svalues */
 
 void copy_some_svalues(svalue_t*, svalue_t*, int);

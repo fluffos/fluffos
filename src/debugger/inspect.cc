@@ -59,8 +59,8 @@ bool stack_has_lvalue(const svalue_t* start, const svalue_t* end_inclusive) {
     return false;
   }
   for (const svalue_t* p = start; p <= end_inclusive; ++p) {
-    if (p->type == T_LVALUE || p->type == T_LVALUE_BYTE || p->type == T_LVALUE_RANGE ||
-        p->type == T_LVALUE_CODEPOINT) {
+    if ((p->type == T_LVALUE && p->subtype != LVALUE_FOREACH) || p->type == T_LVALUE_BYTE ||
+        p->type == T_LVALUE_RANGE || p->type == T_LVALUE_CODEPOINT) {
       return true;
     }
   }
@@ -1187,6 +1187,10 @@ djson set_variable_request(const djson& args, std::string& err, bool* invalidate
   if (invalidated) {
     *invalidated = false;
   }
+  if (has_inflight_lvalue()) {
+    err = "cannot modify variables while an lvalue assignment is in progress";
+    return djson();
+  }
   int const ref = json_arg_int(args, "variablesReference", 0);
   std::string const name = json_str(args, "name");
   std::string const value_text = json_str(args, "value");
@@ -2104,20 +2108,44 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
 
   EvalLimitSnapshot saved_eval = eval_limit_save();
   bool const non_stopping_hook = !g_session.stopped && g_session.in_hook;
-  auto const eval_start = std::chrono::steady_clock::now();
+  int64_t const eval_start_ns = non_stopping_hook ? steady_now_ns() : 0;
+  bool const outer_metered =
+      non_stopping_hook && saved_eval.hook_state.exempt == 0 && saved_eval.hook_state.credit <= 0;
+  if (non_stopping_hook) {
+    bool const hit_expired =
+        g_session.bp_hit_deadline_ns > 0 && eval_start_ns >= g_session.bp_hit_deadline_ns;
+    if ((outer_metered && saved_eval.outoftime) || hit_expired) {
+      if (hit_expired) {
+        g_lpc_debug_poll_countdown = 1;
+      }
+      eval_limit_restore(saved_eval);
+      err = "breakpoint evaluation budget exhausted";
+      return false;
+    }
+  }
   uint64_t eval_budget = max_eval_cost > 0 ? max_eval_cost : 1000000;
   if (non_stopping_hook) {
-    constexpr uint64_t kMaxNonStoppingBpEvalUs = 500000;  // 0.5s per hit cap
     if (eval_budget > kMaxNonStoppingBpEvalUs) {
       eval_budget = kMaxNonStoppingBpEvalUs;
+    }
+    if (g_session.bp_hit_deadline_ns > 0) {
+      int64_t const rem_hit_ns = g_session.bp_hit_deadline_ns - eval_start_ns;
+      uint64_t const rem_hit_us = std::max<uint64_t>(1, static_cast<uint64_t>(rem_hit_ns) / 1000);
+      if (eval_budget > rem_hit_us) {
+        eval_budget = rem_hit_us;
+      }
+    }
+    if (outer_metered && saved_eval.timer_ns > 0) {
+      uint64_t const rem_outer_us = std::max<uint64_t>(1, saved_eval.timer_ns / 1000);
+      if (eval_budget > rem_outer_us) {
+        eval_budget = rem_outer_us;
+      }
     }
   }
   set_eval(eval_budget);
   DEFER {
     if (non_stopping_hook) {
-      int64_t const elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                     std::chrono::steady_clock::now() - eval_start)
-                                     .count();
+      int64_t const elapsed_ns = steady_now_ns() - eval_start_ns;
       if (elapsed_ns > 0 && saved_eval.timer_ns > 0 && !saved_eval.outoftime) {
         uint64_t const spent = static_cast<uint64_t>(elapsed_ns);
         if (spent >= saved_eval.timer_ns) {

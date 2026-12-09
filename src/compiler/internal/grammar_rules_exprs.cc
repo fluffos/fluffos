@@ -255,7 +255,9 @@ ScratchString* rule_function_name_obj(ScratchString* obj, ScratchString* identif
   return obj;
 }
 
-LPC_INT rule_functional_open(LPC_INT val) { return (val << 8) | FP_EFUN; }
+LPC_INT rule_functional_open(LPC_INT val) {
+  return val < 0 ? FP_FUNCTIONAL : ((val << 8) | FP_EFUN);
+}
 
 parse_node_t* rule_lvalue(parse_node_t* expr) {
 #define LV_ILLEGAL 1

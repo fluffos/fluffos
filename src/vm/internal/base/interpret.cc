@@ -106,6 +106,10 @@ void assign_lvalue_range(svalue_t* lval, svalue_t* from);
  * Must not bit-copy the heap box -- that double-frees it. */
 static void copy_range_lvalue_as_rvalue(svalue_t* dest, svalue_t* range_slot) {
   range_lvalue_t* box = range_slot->u.range_lv;
+  if (!box || !box->owner) {
+    error("Reference is invalid.\n");
+  }
+  check_range_lvalue_target(box);
   svalue_t* owner = box->owner;
   int ind1 = static_cast<int>(box->ind1);
   int ind2 = static_cast<int>(box->ind2);
@@ -156,8 +160,17 @@ static inline void replace_lvalue_with_value_on_stack(svalue_t* slot, const char
     tmp.u.number = *target->u.lvalue_byte;
   } else if (target->type == T_LVALUE_CODEPOINT && target->u.cp_lv) {
     codepoint_lvalue_t* cp = target->u.cp_lv;
-    tmp.u.number =
+    if (!cp->owner || cp->owner->type != T_STRING) {
+      error("Reference is invalid.\n");
+    }
+    UChar32 c =
         u8_egc_index_as_single_codepoint(cp->owner->u.string, SVALUE_STRLEN(cp->owner), cp->index);
+    if (c == -2 || c == 0) {
+      error("Index out of bounds in string index lvalue.\n");
+    } else if (c < 0) {
+      error("Indexed character is multi-codepoint.\n");
+    }
+    tmp.u.number = c;
   } else if (target->type == T_LVALUE_RANGE && target->u.range_lv) {
     copy_range_lvalue_as_rvalue(&tmp, target);
   } else if (is_indexed_lvalue(target)) {
@@ -898,6 +911,7 @@ void push_indexed_lvalue(int reverse) {
       }
       free_svalue(sp, "push_indexed_lvalue: 1");
       sp->type = T_LVALUE;
+      sp->subtype = 0;
       sp->u.lvalue = lv;
 #ifdef REF_RESERVED_WORD
       lv_owner_type = T_MAPPING;
@@ -960,6 +974,7 @@ void push_indexed_lvalue(int reverse) {
           error("Array index out of bounds\n");
         }
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = lv->u.arr->item + ind;
 #ifdef REF_RESERVED_WORD
         lv_owner_type = T_ARRAY;
@@ -990,6 +1005,7 @@ void push_indexed_lvalue(int reverse) {
 #endif
       free_svalue(--sp, "push_indexed_lvalue: 2");
       sp->type = T_LVALUE;
+      sp->subtype = 0;
       sp->u.lvalue = lv;
       return;
     }
@@ -1036,6 +1052,7 @@ void push_indexed_lvalue(int reverse) {
         lv_owner = reinterpret_cast<refed_t*>(sp->u.arr);
 #endif
         (--sp)->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = (sp + 1)->u.arr->item + ind;
         break;
       }
@@ -2880,6 +2897,7 @@ static void index_slot_op(int op, svalue_t* container) {
   } else {
     STACK_INC;
     sp->type = T_LVALUE;
+    sp->subtype = 0;
     sp->u.lvalue = container;
     push_indexed_lvalue(0);
     lvalue_op(op);
@@ -3057,6 +3075,7 @@ static void eval_instruction_impl(char* p) {
       case F_LOCAL_LVALUE:
         STACK_INC;
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = fp + EXTRACT_UCHAR(pc++);
 #ifdef REF_RESERVED_WORD
         lv_owner_type = 0; /* a frame slot has no container to keep alive */
@@ -3199,6 +3218,7 @@ static void eval_instruction_impl(char* p) {
           if (s->u.ref->lvalue) {
             STACK_INC;
             sp->type = T_LVALUE;
+            sp->subtype = 0;
             sp->u.lvalue = s->u.ref->lvalue;
             /* the outer ref keeps its own container alive for longer than
              * any ref made through it */
@@ -3698,6 +3718,7 @@ static void eval_instruction_impl(char* p) {
 
           STACK_INC;
           sp->type = T_LVALUE;
+          sp->subtype = LVALUE_FOREACH;
           if (flags & FOREACH_LEFT_GLOBAL) {
             unsigned short idx = 0;
             LOAD2(idx, pc);
@@ -3741,6 +3762,7 @@ static void eval_instruction_impl(char* p) {
 
           STACK_INC;
           sp->type = T_LVALUE;
+          sp->subtype = LVALUE_FOREACH;
           sp->u.lvalue = find_value(idx + variable_index_offset);
         } else if (flags & FOREACH_REF) {
           ref_t* ref = make_ref();
@@ -3785,6 +3807,7 @@ static void eval_instruction_impl(char* p) {
         } else {
           STACK_INC;
           sp->type = T_LVALUE;
+          sp->subtype = LVALUE_FOREACH;
           sp->u.lvalue = fp + EXTRACT_UCHAR(pc++);
         }
         break;
@@ -4554,6 +4577,7 @@ static void eval_instruction_impl(char* p) {
           error("Class has no corresponding member.\n");
         }
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = arr->item + i;
 #ifdef REF_RESERVED_WORD
         lv_owner_type = T_CLASS;
@@ -4630,6 +4654,7 @@ static void eval_instruction_impl(char* p) {
           mapping_too_large();
         }
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = slot;
 #ifdef REF_RESERVED_WORD
         lv_owner_type = T_MAPPING;
@@ -4980,6 +5005,7 @@ static void eval_instruction_impl(char* p) {
         LOAD2(idx, pc);
         STACK_INC;
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = find_value(idx + variable_index_offset);
 #ifdef REF_RESERVED_WORD
         lv_owner_type = 0; /* nor does an object variable */

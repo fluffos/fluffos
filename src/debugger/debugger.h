@@ -5,6 +5,7 @@
 #ifndef DEBUGGER_DEBUGGER_H
 #define DEBUGGER_DEBUGGER_H
 
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <deque>
@@ -218,6 +219,15 @@ constexpr size_t kMaxHitConditionBytes = 64;
 constexpr size_t kMaxFuncBpNameBytes = 512;
 constexpr int64_t kPendingCloseTimeoutMs = 2000;
 constexpr size_t kBpCacheSize = 64;
+constexpr uint64_t kMaxNonStoppingBpEvalUs = 500000;  // 0.5s total non-stopping BP eval cap per hit
+constexpr int64_t kMaxNonStoppingBpEvalNs =
+    static_cast<int64_t>(kMaxNonStoppingBpEvalUs) * 1000LL;
+
+inline int64_t steady_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 
 inline size_t bp_cache_index(const program_t* prog) {
   uintptr_t const u = reinterpret_cast<uintptr_t>(prog);
@@ -287,6 +297,7 @@ struct Session {
   bool in_hook = false;
   bool in_error_hook = false;
   bool in_eval = false;
+  int64_t bp_hit_deadline_ns = 0;
 
   StepMode step_mode = StepMode::kNone;
   // A step whose async body parked at an `await`: the coroutine id to stop in

@@ -15,9 +15,12 @@
 #include <unordered_set>
 
 #include "vm/internal/base/machine.h"
+#include "vm/internal/eval_limit.h"
+#include "vm/internal/hooks.h"
 #include "vm/internal/otable.h"
 #include "vm/internal/simulate.h"
 
+#include "debugger/debug_hook.h"
 #include "debugger/debugger.h"
 
 namespace dbg {
@@ -32,6 +35,20 @@ std::string_view strip_ext_view(std::string_view s) {
     s.remove_suffix(2);
   }
   return s;
+}
+
+bool non_stopping_bp_budget_exhausted(const Session& s) {
+  if (s.stopped || !s.in_hook) {
+    return false;
+  }
+  if (outoftime && !hooks_eval_may_continue()) {
+    return true;
+  }
+  if (s.bp_hit_deadline_ns > 0 && steady_now_ns() >= s.bp_hit_deadline_ns) {
+    g_lpc_debug_poll_countdown = 1;
+    return true;
+  }
+  return false;
 }
 
 void collect_prog_rec(program_t* p, std::unordered_set<program_t*>& out, const program_t* skip) {
@@ -976,8 +993,14 @@ BpAction breakpoint_hit(int bp_id, std::string& err) {
   bool const was_attached = s.attached;
 
   if (!cond.empty()) {
+    if (non_stopping_bp_budget_exhausted(s)) {
+      return BpAction::kSkip;
+    }
     svalue_t v{};
     if (!evaluate_in_frame(0, cond, &v, err)) {
+      if (non_stopping_bp_budget_exhausted(s) || err == "breakpoint evaluation budget exhausted") {
+        return BpAction::kSkip;
+      }
       err = "breakpoint condition `" + cond + "`: " + err;
       return BpAction::kStopError;
     }
@@ -997,11 +1020,17 @@ BpAction breakpoint_hit(int bp_id, std::string& err) {
     return BpAction::kSkip;
   }
   if (!log_msg.empty()) {
+    if (non_stopping_bp_budget_exhausted(s)) {
+      return BpAction::kSkip;
+    }
     if (log_expr.empty()) {
       log_expr = logpoint_expression(log_msg);
     }
     svalue_t v{};
     if (!evaluate_in_frame(0, log_expr, &v, err)) {
+      if (non_stopping_bp_budget_exhausted(s) || err == "breakpoint evaluation budget exhausted") {
+        return BpAction::kSkip;
+      }
       err = "logpoint `" + log_msg + "`: " + err;
       return BpAction::kStopError;
     }

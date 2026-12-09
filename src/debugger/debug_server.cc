@@ -13,6 +13,7 @@
 #include "vm/internal/base/efun_args.h"
 #include "vm/internal/base/machine.h"
 #include "vm/internal/eval_limit.h"
+#include "vm/internal/hooks.h"
 #include "vm/internal/master.h"
 #include "vm/internal/otable.h"
 #include "vm/internal/simulate.h"
@@ -297,8 +298,18 @@ bool handle_breakpoint_hit() {
   std::string bp_error;
   bool hit_error = false;
   bool const was_attached = s.attached;
+  int64_t const prev_deadline = s.bp_hit_deadline_ns;
+  s.bp_hit_deadline_ns = steady_now_ns() + kMaxNonStoppingBpEvalNs;
+  DEFER { s.bp_hit_deadline_ns = prev_deadline; };
 
   for (int id : ids) {
+    if (!s.stopped && outoftime && !hooks_eval_may_continue()) {
+      break;
+    }
+    if (!s.stopped && s.bp_hit_deadline_ns > 0 && steady_now_ns() >= s.bp_hit_deadline_ns) {
+      g_lpc_debug_poll_countdown = 1;
+      break;
+    }
     std::string err;
     switch (breakpoint_hit(id, err)) {
       case BpAction::kStop:
@@ -368,9 +379,9 @@ void handle_request(const djson& msg) try {
       s.in_eval = true;
       DEFER { s.in_eval = prev_in_eval; };
 
-      int64_t const prev_eval = get_eval();
+      EvalLimitSnapshot saved_eval = eval_limit_save();
       set_eval(max_eval_cost > 0 ? max_eval_cost : 1000000);
-      DEFER { set_eval(prev_eval > 0 ? static_cast<uint64_t>(prev_eval) : 0); };
+      DEFER { eval_limit_restore(saved_eval); };
 
       vm::CallResult mret = vm::Call(std::string_view(s.client_addr)).safe_apply_master(
           APPLY_VALID_DEBUGGER);
@@ -763,6 +774,7 @@ void detach_client(bool close_socket) {
   invalidate_step_depth_cache();
   invalidate_bp_cache();
   s.pause_pending = false;
+  s.bp_hit_deadline_ns = 0;
   s.pause_reason = nullptr;
   s.pause_desc = nullptr;
   s.break_uncaught = false;

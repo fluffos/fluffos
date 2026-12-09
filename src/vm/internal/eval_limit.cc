@@ -16,12 +16,12 @@ void init_eval() {
 }
 
 void set_eval(uint64_t etime) {
-  // Clear BEFORE arming: the timer is one-shot, and a short one can expire
-  // (its SIGVTALRM handled, on this thread or a worker) before the clear
-  // would run -- erasing the only expiry and leaving evaluation unmetered.
-  outoftime = 0;
+  // posix_eval_timer_set() atomically disarms/drains any expiring prior timer
+  // and clears outoftime = 0 before re-arming.
 #ifdef __linux__
   posix_eval_timer_set(etime);
+#else
+  outoftime = 0;
 #endif
   hooks_on_set_eval();
 }

@@ -286,6 +286,12 @@ struct lpc_coroutine_acatch_t {
 #endif
 };
 
+/* Relocated frame-relative T_LVALUE slot saved across await suspension. */
+struct lpc_coroutine_lvalue_t {
+  int slot;
+  unsigned short subtype;
+};
+
 struct lpc_coroutine_t {
   uint64_t id;               /* stable identity for async_info() */
   /* the promise being awaited: NOT ref-held (it owns this coroutine, via
@@ -325,7 +331,7 @@ struct lpc_coroutine_t {
    * foreach loop variable, typically. The resume rebuilds the slice at a
    * different fp, so those are stored as offsets (and as T_NUMBER, so no
    * stale pointer exists at any point) and re-derived on arrival. */
-  std::vector<int> frame_lvalues;
+  std::vector<lpc_coroutine_lvalue_t> frame_lvalues;
 #ifdef DEBUG
   /* open foreach loops whose temporaries travel inside `frame`. Handed back
    * to the global counter on resume; see g_coroutine_temp_base. */

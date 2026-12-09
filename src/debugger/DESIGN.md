@@ -63,13 +63,18 @@ anchors, not guarantees against drift).
 ### 2.2 The eval limit is a wall-clock POSIX timer — it must be suspended while paused
 
 - `max_eval_cost` is **microseconds**, not an instruction count (issue #380 context). `set_eval()`
-  (`src/vm/internal/eval_limit.cc:17`) arms a one-shot `timer_create` timer delivering SIGVTALRM
-  (`src/vm/internal/posix_timers.cc`); the handler only sets `volatile int outoftime`, checked at
-  the loop top (interpret.cc:2101) which then throws "Too long evaluation".
+  (`src/vm/internal/eval_limit.cc`) arms a one-shot `timer_create` timer delivering SIGVTALRM
+  (`src/vm/internal/posix_timers.cc`); the handler sets `volatile sig_atomic_t outoftime` (and
+  clears the timer's armed latch), checked at the loop top (`interpret.cc`) which then throws
+  "Too long evaluation".
 - Consequence: pausing at a breakpoint for minutes is harmless *during* the pause, but the timer
-  will have fired and the **first instruction after resume would abort the evaluation**. The pause
-  path must save the remaining budget (`get_eval()`), disarm (`posix_eval_timer_set(0)` disarms per
-  POSIX `it_value = {0,0}` semantics, and `set_eval` clears `outoftime`), and re-arm on resume.
+  would fire or leave an expired signal pending and the **first instruction after resume would
+  abort the evaluation**. `enter_stopped()` therefore saves and atomically disarms/drains the
+  timer plus `outoftime` and `HookEvalState` via `eval_limit_save()`
+  (`posix_eval_timer_disarm_and_drain_ns()` / `hooks_save_and_clear_eval_state()`), and restores
+  them via `eval_limit_restore()` (shifting `g_hook_t0` forward across the pause so hook
+  budgets do not charge pause wall time, and refreshing `timer_ns` to `max_eval_cost` on resume
+  only when `!saved_eval.outoftime && saved_eval.hook_state.exempt == 0`).
 - SIGVTALRM (and any signal) can **EINTR** a blocking poll — the pause service loop must handle it.
 - Non-Linux platforms have *no* eval timer (`init_eval()` prints "Platform doesn't support eval
   limit!") — the disarm/restore must be a no-op there.
@@ -154,7 +159,7 @@ anchors, not guarantees against drift).
 | Reflection efun templates | `functions()`, `variables()`, `fetch_variable/store_variable` (packages/contrib), `debug_info`, `dump_prog` (packages/develop) |
 | Error interception point | top of `error_handler()` (simulate.cc:2350), caught-vs-uncaught decided at :2367 via `FRAME_CATCH` |
 | Expression evaluation (phase 3) | lpcshell's `load_object_from_source()` + `compiler_diags` machinery (src/main_lpcshell.cc) |
-| Config plumbing | `INT_FLAGS[]`/`STR_FLAGS[]` tables in rc.cc + `runtime_config.h` slots (this feature holds `CFG_INT(76)` and `CFG_STR(19)`/`(20)` -- it first took `CFG_INT(69)`, which master's hook options claimed while the branch was open, so the merge moved it; re-read the header at every merge, a textually clean merge can still hand two options one slot); regen `docs/driver/config.md` via `docs/gen_config_docs.py` |
+| Config plumbing | `INT_FLAGS[]`/`STR_FLAGS[]` tables in rc.cc + `runtime_config.h` slots (this feature holds `CFG_INT(76)`/`(77)` and `CFG_STR(19)`/`(20)` -- it first took `CFG_INT(69)`, which master's hook options claimed while the branch was open, so the merge moved it; re-read the header at every merge, a textually clean merge can still hand two options one slot); regen `docs/driver/config.md` via `docs/gen_config_docs.py` |
 | JSON | vendored `nlohmann/json` (src/thirdparty) |
 | ws e2e test harness | `tools/ws-smoke.js` (zero-dep node RFC6455 client, already in CI: ci.yml ubuntu clang Debug) |
 | Bytecode swap invalidation | `object_t::prog_generation` (object.h:87), bumped by `recompile_object()` (simulate.cc:815, which also *refuses* while the old program is on the control stack) |
@@ -207,7 +212,7 @@ Each decision is **Proposed** until reviewed; §17 carries the matching open que
                    │   └─ inspector         ── reads ────► csp frames, fp slots, obj_list,      │
                    │                                       variable_table, svalue_to_string     │
                    │                                                                            │
-                   │  eval_instruction() loop top:  if (UNLIKELY(g_lpc_debugger_flags)) hook()  │
+                   │  eval_instruction() loop top:  if (UNLIKELY(g_lpc_debug_flags)) hook()     │
                    │  error_handler() top:          if (attached && exc-filters) maybe_stop()   │
                    │  load_object()/recompile:      notify → resolve pending / rebind bps       │
                    └────────────────────────────────────────────────────────────────────────────┘
@@ -297,14 +302,17 @@ kernel/evbuffers; gametick-scheduled work freezes rather than bursting. This is 
 desirable — for a development tool, and is documented loudly for anyone pointing it at a live game.
 
 Entering STOPPED:
-1. Save + disarm the eval timer (`saved_eval = get_eval(); set_eval(0)`), clear `outoftime` (§2.2).
+1. Snapshot + atomically disarm/drain the eval timer and save `outoftime` / `HookEvalState` via
+   `eval_limit_save()` (§2.2).
 2. Emit DAP `stopped` (reason: `breakpoint` / `step` / `pause` / `exception` / `function
    breakpoint` for `debug_break()`), thread id 1.
 3. Enter the blocking service loop.
 
-Leaving STOPPED: drop all variables/frame handles (DAP lifetime rules), re-arm `set_eval(max(saved_eval,
-floor))` with a small floor so a nearly-expired budget doesn't instantly abort, emit `continued`,
-return from the hook into the dispatch loop.
+Leaving STOPPED: drop all variables/frame handles (DAP lifetime rules), refresh `saved_eval.timer_ns`
+to `max_eval_cost` when `!saved_eval.outoftime && saved_eval.hook_state.exempt == 0`, restore via
+`eval_limit_restore()` (preserving pre-existing `outoftime`, hook credit/allowance, and shifted
+`g_hook_t0`), and return from the hook into the dispatch loop (`continue` returns
+`{"allThreadsContinued": true}` without emitting a separate `continued` event).
 
 **Pause while idle**: DAP `pause` arms stop-at-next-instruction. If the VM is idle, nothing stops
 until the next event dispatches LPC — the response acks immediately and the `stopped` event fires
@@ -496,14 +504,14 @@ Standard DAP:
   path normalized).
 - `source`: return file content by mudlib path or `sourceReference` (driver-level read using canonical containment within the mudlib root, so symlinks/backslashes/drive prefixes cannot escape) so a remote client can display sources and set breakpoints without a shared filesystem. Optional `localRoot` in `attach` maps outbound/inbound paths directly to a local checkout.
 
-Custom (`fluffos/*`, surfaced in VS Code via `customRequest` + a TreeView):
-- `fluffos/objects` `{filter?, cursor?, limit}` → page of `{name, program, flags:
+Custom (`fluffos/*`):
+- `fluffos/objects` `{filter?, start?, count?}` → page of `{name, program, flags:
   clone|destructed-pending, gen}` from `obj_list` — **works while running** (§5.3).
 - `fluffos/object` `{name}` → globals (name/type/preview, expandable one level per call),
   program info (inherits, function count, sizes — `debug_info(1)`-style), clone family
   (`ObjectTable::children`). Re-looked-up by name per request, so destruction between requests is
   a clean error, never a dangling pointer.
-- `fluffos/files` `{dir}` → directory listing (driver-level, mudlib-rooted, `..`-escape-proof).
+- `fluffos/files` `{path}` → directory listing (driver-level, mudlib-rooted, `..`-escape-proof).
 - `fluffos/eval` — phase 3 alias of `evaluate` for non-frame (REPL) contexts.
 
 Note the trust model: these bypass mudlib `valid_read`/`valid_write` — the debugger operates at
@@ -673,8 +681,8 @@ case) in `test_debugger.cc`; both were confirmed to fail on the pre-fix binary.
 
 | Path | Change |
 |---|---|
-| `src/debugger/` (new) | `debug_server.cc`, `transport_tcp.cc` (private-base libevent TCP listener & framing), `breakpoints.cc` (resolution/inversion/conditions), `inspect.cc` (frames/scopes/variables/eval/disassembly/objects/files), `debugger.h`, `debug_hook.h` (`eval_instruction_impl<bool>` + `g_lpc_debug_flags`), `debugger_stub.cc` |
-| `src/vm/internal/base/interpret.cc` | ~6 lines: hook at loop top; expose a tiny frame-walk helper if `trace.cc` internals need factoring |
+| `src/debugger/` (new) | `debug_server.cc`, `transport_tcp.cc` (private-base libevent TCP listener & framing), `breakpoints.cc` (resolution/inversion/conditions), `inspect.cc` (frames/scopes/variables/eval/disassembly/objects/files), `debugger.h`, `debug_hook.h` (`g_lpc_debug_flags` and hook declarations), `debugger_stub.cc` |
+| `src/vm/internal/base/interpret.cc` | `eval_instruction_impl<bool>` hook at loop top; expose a tiny frame-walk helper if `trace.cc` internals need factoring |
 | `src/vm/internal/simulate.cc` | `error_handler()` intercept; program-load/`recompile_object` notifications |
 | `src/vm/internal/base/program.cc` (or allocator site) | program-free notification for breakpoint invalidation |
 | `src/base/internal/rc.cc`, `src/include/runtime_config.h` | config options (`debugger port`/`address`/`password`/`eval`); `docs/driver/config.md` regen |

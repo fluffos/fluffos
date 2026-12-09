@@ -1299,11 +1299,11 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
     memcpy(fp, coro->frame, coro->frame_size * sizeof(svalue_t));
     /* re-derive the frame-relative lvalues against the NEW fp (see the
      * matching conversion in coroutine_await_pending) */
-    for (int slot : coro->frame_lvalues) {
-      svalue_t* target = fp + fp[slot].u.number;
-      fp[slot].type = T_LVALUE;
-      fp[slot].subtype = 0;
-      fp[slot].u.lvalue = target;
+    for (const auto& lv : coro->frame_lvalues) {
+      svalue_t* target = fp + fp[lv.slot].u.number;
+      fp[lv.slot].type = T_LVALUE;
+      fp[lv.slot].subtype = lv.subtype;
+      fp[lv.slot].u.lvalue = target;
     }
     coro->frame_lvalues.clear();
 #ifdef DEBUG
@@ -2348,7 +2348,7 @@ void coroutine_await_pending(promise_t* awaited) {
       if (coro->frame[i].type != T_LVALUE) {
         continue;
       }
-      coro->frame_lvalues.push_back(i);
+      coro->frame_lvalues.push_back({i, coro->frame[i].subtype});
       coro->frame[i].type = T_NUMBER;
       coro->frame[i].subtype = 0;
       coro->frame[i].u.number = coro->frame[i].u.lvalue - fp;

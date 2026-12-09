@@ -22,6 +22,7 @@
 #include "compiler/internal/disassembler.h"
 #include "compiler/internal/lexer.h"
 #include "compiler/internal/lexer_utils.h"
+#include "backend.h"
 #include "mainlib.h"
 #include "vm/vm.h"
 #include "vm/internal/apply.h"
@@ -4143,28 +4144,37 @@ TEST_F(DebuggerTest, DebuggerEvalPreservesOutoftimeAndHookEvalState) {
   dbg::update_flags();
 
   bool threw = false;
-  error_context_t econ{};
-  save_context(&econ);
-  try {
-    set_eval(15000);
-    vm::Call().apply("spin", ob, ORIGIN_DRIVER);
-  } catch (...) {
-    restore_context(&econ);
-    threw = true;
+  for (int iter = 0; iter < 10; iter++) {
+    s.last_error.clear();
+    dbg::djson before_res = dbg::evaluate_object_request(
+        {{"object", ob->obname}, {"expression", "hits"}}, err);
+    ASSERT_FALSE(before_res.is_null()) << err;
+    int64_t const hits_before = std::stoll(before_res["result"].get<std::string>());
+
+    threw = false;
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      set_eval(static_cast<uint64_t>(2000 + iter * 500));
+      vm::Call().apply("spin", ob, ORIGIN_DRIVER);
+    } catch (...) {
+      restore_context(&econ);
+      threw = true;
+    }
+    pop_context(&econ);
+    int const expired = outoftime;
+    std::string const err_text = s.last_error;
+    set_eval(0);
+    eval_budget_reset();
+    EXPECT_TRUE(threw) << "iter=" << iter;
+    EXPECT_EQ(expired, 1) << "iter=" << iter;
+    EXPECT_NE(err_text.find("Too long evaluation"), std::string::npos) << err_text;
+    err.clear();
+    dbg::djson hits_res = dbg::evaluate_object_request(
+        {{"object", ob->obname}, {"expression", "hits"}}, err);
+    ASSERT_FALSE(hits_res.is_null()) << err;
+    EXPECT_GT(std::stoll(hits_res["result"].get<std::string>()), hits_before) << "iter=" << iter;
   }
-  pop_context(&econ);
-  int const expired = outoftime;
-  std::string const err_text = s.last_error;
-  set_eval(0);
-  eval_budget_reset();
-  EXPECT_TRUE(threw);
-  EXPECT_EQ(expired, 1);
-  EXPECT_NE(err_text.find("Too long evaluation"), std::string::npos) << err_text;
-  err.clear();
-  dbg::djson hits_res = dbg::evaluate_object_request(
-      {{"object", ob->obname}, {"expression", "hits"}}, err);
-  ASSERT_FALSE(hits_res.is_null()) << err;
-  EXPECT_GT(std::stoll(hits_res["result"].get<std::string>()), 0);
 #endif
 }
 
@@ -4439,10 +4449,15 @@ TEST_F(DebuggerTest, DebuggerEvalRefusesInflightStackLvalue) {
 
   object_t* ob = LoadFixture(
       "int *ga = ({ 10, 20 });\n"
+      "int flag = 1;\n"
       "int get0() { return ga[0]; }\n",
       "dbgtest_inflight_lv", /*callcreate=*/true);
   ASSERT_NE(ob, nullptr);
   ASSERT_LT(sp + 4, end_of_stack);
+
+  dbg::g_session.handles.push_back({dbg::VarHandle::kObject, 0, ob});
+  int const href = dbg::kHandleBase + static_cast<int>(dbg::g_session.handles.size()) - 1;
+  DEFER { dbg::g_session.handles.clear(); };
 
   {
     svalue_t* const saved_sp = sp;
@@ -4460,6 +4475,12 @@ TEST_F(DebuggerTest, DebuggerEvalRefusesInflightStackLvalue) {
     EXPECT_TRUE(bad1.is_null());
     EXPECT_NE(err.find("lvalue"), std::string::npos) << err;
 
+    err.clear();
+    dbg::djson bad_sv1 =
+        dbg::set_variable_request({{"variablesReference", href}, {"name", "ga"}, {"value", "0"}}, err);
+    EXPECT_TRUE(bad_sv1.is_null());
+    EXPECT_NE(err.find("lvalue"), std::string::npos) << err;
+
     sp->type = T_LVALUE_BYTE;
     sp->subtype = 0;
     sp->u.lvalue_byte = &dummy_byte;
@@ -4469,6 +4490,29 @@ TEST_F(DebuggerTest, DebuggerEvalRefusesInflightStackLvalue) {
         {{"object", ob->obname}, {"expression", "ga = 0"}}, err);
     EXPECT_TRUE(bad2.is_null());
     EXPECT_NE(err.find("lvalue"), std::string::npos) << err;
+
+    err.clear();
+    dbg::djson bad_sv2 =
+        dbg::set_variable_request({{"variablesReference", href}, {"name", "ga"}, {"value", "0"}}, err);
+    EXPECT_TRUE(bad_sv2.is_null());
+    EXPECT_NE(err.find("lvalue"), std::string::npos) << err;
+
+    // F_FOREACH loop-variable T_LVALUE (LVALUE_FOREACH) must NOT block eval or setVariable.
+    sp->type = T_LVALUE;
+    sp->subtype = LVALUE_FOREACH;
+    sp->u.lvalue = &ob->variables[0];
+
+    err.clear();
+    dbg::djson ok_fe_eval = dbg::evaluate_object_request(
+        {{"object", ob->obname}, {"expression", "ga[0]"}}, err);
+    ASSERT_FALSE(ok_fe_eval.is_null()) << err;
+    EXPECT_EQ(ok_fe_eval["result"].get<std::string>(), "10");
+
+    err.clear();
+    dbg::djson ok_fe_sv = dbg::set_variable_request(
+        {{"variablesReference", href}, {"name", "flag"}, {"value", "99"}}, err);
+    ASSERT_FALSE(ok_fe_sv.is_null()) << err;
+    EXPECT_EQ(ok_fe_sv["value"].get<std::string>(), "99");
   }
 
   std::string err;
@@ -4598,4 +4642,276 @@ TEST_F(DebuggerTest, UnbindSingleIdIsTargetedNotFullScan) {
   EXPECT_TRUE(s.bp_addr_pos.empty());
   EXPECT_TRUE(s.bp_bound_addrs.empty());
   EXPECT_TRUE(s.bp_by_prog.empty());
+}
+
+TEST_F(DebuggerTest, DebuggerEvalAndConditionsWorkInsideForeachLoop) {
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  DEFER { CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval; };
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+
+  object_t* ob = LoadFixture(
+      "int cond_hits = 0;\n"      // line 1
+      "int g_x = 0;\n"            // line 2
+      "int async_sum = 0;\n"      // line 3
+      "promise gate;\n"           // line 4
+      "void create() { gate = promise_create(); }\n"  // line 5
+      "int local_foreach(int *a) {\n"                 // line 6
+      "  int s = 0;\n"                                // line 7
+      "  foreach (int x in a) {\n"                    // line 8
+      "    s += x;\n"                                 // line 9
+      "  }\n"                                         // line 10
+      "  return s;\n"                                 // line 11
+      "}\n"                                           // line 12
+      "int global_foreach(int *a) {\n"                // line 13
+      "  int s = 0;\n"                                // line 14
+      "  foreach (g_x in a) {\n"                      // line 15
+      "    s += g_x;\n"                               // line 16
+      "  }\n"                                         // line 17
+      "  return s;\n"                                 // line 18
+      "}\n"                                           // line 19
+      "int mapping_foreach(mapping m) {\n"            // line 20
+      "  int s = 0;\n"                                // line 21
+      "  foreach (string k, int v in m) {\n"          // line 22
+      "    s += v;\n"                                 // line 23
+      "  }\n"                                         // line 24
+      "  return s;\n"                                 // line 25
+      "}\n"                                           // line 26
+      "async void async_foreach(int *a) {\n"          // line 27
+      "  int s = 0;\n"                                // line 28
+      "  foreach (int x in a) {\n"                    // line 29
+      "    await gate;\n"                             // line 30
+      "    s += x;\n"                                 // line 31
+      "  }\n"                                         // line 32
+      "  async_sum = s;\n"                            // line 33
+      "}\n"                                           // line 34
+      "int run_all() {\n"                             // line 35
+      "  int t = local_foreach(({ 1, 2, 3 }));\n"     // line 36
+      "  t += global_foreach(({ 4, 5 }));\n"          // line 37
+      "  t += mapping_foreach(([ \"a\": 6, \"b\": 7 ]));\n"  // line 38
+      "  async_foreach(({ 8, 9 }));\n"                // line 39
+      "  return t;\n"                                 // line 40
+      "}\n"                                           // line 41
+      "void open_gate() { promise_resolve(gate, 1); }\n",    // line 42
+      "dbgtest_foreach_bp", /*callcreate=*/true);
+  ASSERT_NE(ob, nullptr);
+
+  auto& s = dbg::g_session;
+  s.attached = true;
+  s.authed = true;
+  DEFER { dbg::detach_client(false); };
+
+  dbg::djson bp_res = dbg::set_breakpoints_request(
+      {{"source", {{"path", "/dbgtest_foreach_bp"}}},
+       {"breakpoints", dbg::djson::array({
+                           {{"line", 9}, {"condition", "++cond_hits < 0"}},
+                           {{"line", 16}, {"condition", "++cond_hits < 0"}},
+                           {{"line", 23}, {"condition", "++cond_hits < 0"}},
+                           {{"line", 31}, {"condition", "++cond_hits < 0"}},
+                       })}});
+  ASSERT_EQ(bp_res["breakpoints"].size(), 4u);
+  int const expected_lines[4] = {9, 16, 23, 31};
+  for (size_t i = 0; i < 4; i++) {
+    ASSERT_TRUE(bp_res["breakpoints"][i]["verified"].get<bool>()) << bp_res.dump();
+    EXPECT_EQ(bp_res["breakpoints"][i]["line"].get<int>(), expected_lines[i]) << bp_res.dump();
+  }
+  dbg::update_flags();
+
+  int64_t run_val = -1;
+  error_context_t econ{};
+  save_context(&econ);
+  try {
+    vm::CallResult run_res = vm::Call().apply("run_all", ob, ORIGIN_DRIVER);
+    if (run_res.is(T_NUMBER)) {
+      run_val = run_res->u.number;
+    }
+  } catch (...) {
+    restore_context(&econ);
+    FAIL() << "run_all threw";
+  }
+  pop_context(&econ);
+  EXPECT_EQ(run_val, 28);
+  EXPECT_TRUE(s.last_error.empty()) << s.last_error;
+
+  add_gametick_event(0, [ob]() {
+    error_context_t iecon{};
+    save_context(&iecon);
+    try {
+      vm::Call().apply("open_gate", ob, ORIGIN_DRIVER);
+    } catch (...) {
+      restore_context(&iecon);
+    }
+    pop_context(&iecon);
+  });
+  backend_run_one_gametick();
+  for (int pass = 0; pass < 32 && g_event_base; pass++) {
+    std::string perr;
+    dbg::djson cur = dbg::evaluate_object_request(
+        {{"object", ob->obname}, {"expression", "async_sum"}}, perr);
+    if (!cur.is_null() && cur["result"].get<std::string>() == "17") {
+      break;
+    }
+    event_base_loop(g_event_base, EVLOOP_ONCE | EVLOOP_NONBLOCK);
+  }
+
+  EXPECT_TRUE(s.last_error.empty()) << s.last_error;
+  std::string err;
+  dbg::djson hits_res = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "cond_hits"}}, err);
+  ASSERT_FALSE(hits_res.is_null()) << err;
+  EXPECT_EQ(hits_res["result"].get<std::string>(), "9");
+
+  err.clear();
+  dbg::djson async_res = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "async_sum"}}, err);
+  ASSERT_FALSE(async_res.is_null()) << err;
+  EXPECT_EQ(async_res["result"].get<std::string>(), "17");
+}
+
+TEST_F(DebuggerTest, LogicalAssignShortCircuitValidatesStaleCodepointLvalue) {
+  object_t* ob = LoadFixture(
+      "mixed gs;\n"
+      "int callee_cp(int ref r, mixed nv) {\n"
+      "  gs = nv;\n"
+      "  return (r ||= 1);\n"
+      "}\n"
+      "int run_cp(mixed nv) {\n"
+      "  gs = \"hello\";\n"
+      "  return callee_cp(ref gs[0], nv);\n"
+      "}\n",
+      "dbgtest_stale_cp_lor", /*callcreate=*/true);
+  ASSERT_NE(ob, nullptr);
+
+  auto call_expect_error = [&](const svalue_t& arg) {
+    bool threw = false;
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      vm::Call(vm::Value::copy(&arg)).apply("run_cp", ob, ORIGIN_DRIVER);
+    } catch (...) {
+      restore_context(&econ);
+      threw = true;
+    }
+    pop_context(&econ);
+    EXPECT_TRUE(threw);
+  };
+
+  svalue_t num_arg{};
+  num_arg.type = T_NUMBER;
+  num_arg.subtype = 0;
+  num_arg.u.number = 42;
+  call_expect_error(num_arg);
+
+  vm::Value empty_str = vm::Value::str_constant("");
+  error_context_t econ{};
+  bool threw_empty = false;
+  save_context(&econ);
+  try {
+    vm::Call(std::move(empty_str)).apply("run_cp", ob, ORIGIN_DRIVER);
+  } catch (...) {
+    restore_context(&econ);
+    threw_empty = true;
+  }
+  pop_context(&econ);
+  EXPECT_TRUE(threw_empty);
+}
+
+TEST_F(DebuggerTest, StackedNonStoppingBreakpointsRespectEvalBudget) {
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  DEFER {
+    CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval;
+    set_eval(0);
+    eval_budget_reset();
+    hooks_restore_eval_state(HookEvalState{});
+  };
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+
+  object_t* ob = LoadFixture(
+      "int hits = 0;\n"
+      "int work() {\n"
+      "  return 1;\n"
+      "}\n",
+      "dbgtest_stacked_bps");
+  ASSERT_NE(ob, nullptr);
+
+  auto& s = dbg::g_session;
+  s.attached = true;
+  s.authed = true;
+  DEFER { dbg::detach_client(false); };
+  s.break_uncaught = true;
+
+  // All platforms: pre-expired outer budget aborts before running stacked conditions.
+  dbg::djson bps16 = dbg::djson::array();
+  for (int i = 0; i < 16; i++) {
+    bps16.push_back({{"name", "work"}, {"condition", "++hits < 0"}});
+  }
+  dbg::djson res16 = dbg::set_function_breakpoints_request({{"breakpoints", std::move(bps16)}});
+  ASSERT_EQ(res16["breakpoints"].size(), 16u);
+  dbg::update_flags();
+
+  outoftime = 1;
+  bool threw_pre = false;
+  error_context_t econ1{};
+  save_context(&econ1);
+  try {
+    vm::Call().apply("work", ob, ORIGIN_DRIVER);
+  } catch (...) {
+    restore_context(&econ1);
+    threw_pre = true;
+  }
+  pop_context(&econ1);
+  std::string const err_pre = s.last_error;
+  set_eval(0);
+  eval_budget_reset();
+  EXPECT_TRUE(threw_pre);
+  EXPECT_NE(err_pre.find("Too long evaluation"), std::string::npos) << err_pre;
+  std::string err;
+  dbg::djson hits0 = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "hits"}}, err);
+  ASSERT_FALSE(hits0.is_null()) << err;
+  EXPECT_EQ(std::stoll(hits0["result"].get<std::string>()), 0);
+
+#ifdef __linux__
+  // Linux timer: 64 slow duplicate function BPs under a 15ms outer budget must abort early.
+  dbg::djson bps64 = dbg::djson::array();
+  for (int i = 0; i < 64; i++) {
+    bps64.push_back(
+        {{"name", "work"},
+         {"condition", "sizeof(map(allocate(2000), (: $1 :))) < 0 || ++hits < 0"}});
+  }
+  dbg::djson res64 = dbg::set_function_breakpoints_request({{"breakpoints", std::move(bps64)}});
+  ASSERT_EQ(res64["breakpoints"].size(), 64u);
+  for (const auto& b : res64["breakpoints"]) {
+    ASSERT_TRUE(b["verified"].get<bool>());
+  }
+  dbg::update_flags();
+
+  s.last_error.clear();
+  int64_t const t0_ns = dbg::steady_now_ns();
+  bool threw_linux = false;
+  error_context_t econ2{};
+  save_context(&econ2);
+  try {
+    set_eval(15000);
+    vm::Call().apply("work", ob, ORIGIN_DRIVER);
+  } catch (...) {
+    restore_context(&econ2);
+    threw_linux = true;
+  }
+  pop_context(&econ2);
+  int64_t const elapsed_ms = (dbg::steady_now_ns() - t0_ns) / 1000000LL;
+  int const expired = outoftime;
+  std::string const err_linux = s.last_error;
+  set_eval(0);
+  eval_budget_reset();
+
+  EXPECT_TRUE(threw_linux);
+  EXPECT_EQ(expired, 1);
+  EXPECT_NE(err_linux.find("Too long evaluation"), std::string::npos) << err_linux;
+  EXPECT_LT(elapsed_ms, 500);
+  err.clear();
+  dbg::djson hits_res = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "hits"}}, err);
+  ASSERT_FALSE(hits_res.is_null()) << err;
+  EXPECT_LT(std::stoll(hits_res["result"].get<std::string>()), 64);
+#endif
 }
