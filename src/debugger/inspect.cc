@@ -1540,14 +1540,7 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
     err = "cannot open file";
     return false;
   }
-  struct HandleGuard {
-    HANDLE h;
-    ~HandleGuard() {
-      if (h != INVALID_HANDLE_VALUE) {
-        CloseHandle(h);
-      }
-    }
-  } h_guard{h};
+  DEFER { CloseHandle(h); };
   fs::path final_p;
   if (GetFileType(h) != FILE_TYPE_DISK || !win32_final_path_from_handle(h, final_p) ||
       !is_within_root(root, final_p)) {
@@ -1591,19 +1584,16 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
     err = "cannot open file";
     return false;
   }
-  int const fd = open(canon.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  int fd = open(canon.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) {
     err = "cannot open file";
     return false;
   }
-  struct FdGuard {
-    int fd;
-    ~FdGuard() {
-      if (fd >= 0) {
-        close(fd);
-      }
+  DEFER {
+    if (fd >= 0) {
+      close(fd);
     }
-  } fd_guard{fd};
+  };
   struct stat st{};
   if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
     err = "cannot open file";
@@ -1618,19 +1608,13 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
     err = "cannot open file";
     return false;
   }
-  fd_guard.fd = -1;  // ownership transferred to `fp`
-  struct FileGuard {
-    FILE* fp;
-    ~FileGuard() {
-      if (fp) {
-        std::fclose(fp);
-      }
-    }
-  } file_guard{fp};
+  fd = -1;  // ownership transferred to `fp`
+  DEFER { std::fclose(fp); };
   out.clear();
   out.reserve(static_cast<size_t>(st.st_size));
   char buf[65536];
   for (;;) {
+    errno = 0;
     size_t const n = std::fread(buf, 1, sizeof(buf), fp);
     if (n > 0) {
       if (out.size() + n > kMaxSourceBytes) {
