@@ -351,7 +351,7 @@ The driver processes untrusted input (mudlib code, network bytes, save files), s
   - `simulate.cc`: Game object lifecycle and simulation functions.
 - **`src/compiler/`**: LPC parsing engine (`grammar.y`, `lex.cc`, `generate.cc`).
 - **`src/packages/`**: Modular efun features (math, db, crypto, sockets, jsbridge, etc.).
-- **`src/debugger/`**: The LPC debugger — DAP debug server, plain-TCP libevent transport, breakpoint resolution, stack/variable inspection, expression evaluation, and disassembly (see [AGENTS.md §15](AGENTS.md) and [src/debugger/DESIGN.md](src/debugger/DESIGN.md)).
+- **`src/debugger/`**: The LPC debugger — DAP debug server, plain-TCP libevent transport, breakpoint resolution, stack/variable/hover inspection, and disassembly (see [AGENTS.md §15](AGENTS.md) and [src/debugger/DESIGN.md](src/debugger/DESIGN.md)).
 - **`src/thirdparty/`**: Vendored third-party libraries (libwebsockets, libevent, fmt, nlohmann/json, backward-cpp, …), each a byte-exact copy of an upstream release tag plus a small set of documented FluffOS-local patches; unused test/example/doc trees are pruned. Update one dependency per commit, vendoring from a `git clone` of the upstream tag and re-applying the local patches — the full workflow, the local-patch inventory, and the platform traps (clang configure probes, musl, MinGW runtime DLLs) are documented in [AGENTS.md §14](AGENTS.md).
 - **`tools/wasm/`**: WebAssembly tooling — dependency cross-build, end-to-end build, mudlib packer, node testsuite runner.
 - **`testsuite/`**: Official testsuite containing LPC tests and configurations.
@@ -383,7 +383,7 @@ The committed Bison/Flex outputs (`src/compiler/internal/*.autogen.*`) are pinne
 - A reference auto-hot-reload daemon (watch files, reload on change, dependency-ordered) ships in the testsuite; see the [hot reload guide](https://www.fluffos.info/concepts/general/hot_reload).
 
 ### Debugging
-- A source-level LPC debugger built into the driver: set breakpoints (line, hit-count, conditional, logpoints, function breakpoints), single-step (including over `await` and by opcode), evaluate expressions, disassemble bytecode, and inspect and edit the call stack, variables (shown with their real source names, not `arg0`/`local0`), and any loaded object.
+- A source-level LPC debugger built into the driver: set breakpoints (line, hit-count, function, and exception breakpoints), single-step (including over `await` and by opcode), inspect variables via read-only `hover` paths, disassemble bytecode, and inspect and edit the call stack, variables (shown with their real source names, not `arg0`/`local0`), and any loaded object.
 - Speaks standard [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) `Content-Length` framing over plain TCP, so VS Code (`debugServer`), `nvim-dap`, and other DAP clients can connect directly without an extension or bridge.
 - `debug_break()` / `debugger_attached()` efuns for programmatic breakpoints — `debug_break()` is a no-op when nothing is attached, safe to leave in shipped mudlib code.
 - Disabled by default (no listener and unmodified interpreter loop); enable with `debugger port : <port>` and opt in via `master::valid_debugger()` in your mudlib. See the [LPC Debugger guide](https://www.fluffos.info/concepts/general/debugger) for setup, security notes, and details.

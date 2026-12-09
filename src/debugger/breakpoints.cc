@@ -18,7 +18,6 @@
 #include "vm/internal/otable.h"
 #include "vm/internal/simulate.h"
 
-#include "debugger/debug_hook.h"
 #include "debugger/debugger.h"
 
 namespace dbg {
@@ -33,6 +32,18 @@ std::string_view strip_ext_view(std::string_view s) {
     s.remove_suffix(2);
   }
   return s;
+}
+
+// "/std/room.lpc" -> "std/room"
+std::string_view canonical_prog_path_view(const char* p) {
+  if (!p) {
+    return {};
+  }
+  std::string_view sv(p);
+  while (!sv.empty() && sv.front() == '/') {
+    sv.remove_prefix(1);
+  }
+  return strip_ext_view(sv);
 }
 
 void collect_prog_rec(program_t* p, std::unordered_set<program_t*>& out, const program_t* skip) {
@@ -324,7 +335,7 @@ void bind_fbps_in_program(program_t* p, std::vector<djson>* changed_events) {
   if (!p || !p->function_table || s.fbps_by_fn.empty()) {
     return;
   }
-  std::string_view const prog_canon = strip_ext_view(p->filename ? p->filename : "");
+  std::string_view const prog_canon = canonical_prog_path_view(p->filename);
   for (int i = 0; i < p->num_functions_defined; i++) {
     const function_t& f = p->function_table[i];
     if (!f.funcname || f.address == ADDRESS_MAX) {
@@ -392,7 +403,7 @@ void scan_program_runs(program_t* p, ResolveTarget&& resolve_target) {
     if (!fstr) {
       continue;
     }
-    std::string_view const stripped = strip_ext_view(fstr);
+    std::string_view const stripped = canonical_prog_path_view(fstr);
     lookup_key.assign(stripped.data(), stripped.size());
     if (std::vector<RunRef>* target = resolve_target(lookup_key)) {
       fid_targets.push_back({fid, target});
@@ -429,6 +440,22 @@ void scan_program_runs(program_t* p, ResolveTarget&& resolve_target) {
   }
 }
 
+int bind_best_runs(const std::vector<RunRef>& runs, int req_line, int bp_id) {
+  auto it = std::lower_bound(runs.begin(), runs.end(), req_line,
+                             [](const RunRef& r, int line) { return r.line < line; });
+  if (it == runs.end()) {
+    return -1;
+  }
+  int const best = it->line;
+  bool bound = false;
+  for (; it != runs.end() && it->line == best; ++it) {
+    if (register_addr(it->prog, it->addr, bp_id)) {
+      bound = true;
+    }
+  }
+  return bound ? best : -1;
+}
+
 void bind_source_files(const std::unordered_set<std::string>& canons,
                        program_t* extra = nullptr, const program_t* skip = nullptr) {
   auto& s = g_session;
@@ -457,7 +484,7 @@ void bind_source_files(const std::unordered_set<std::string>& canons,
   std::unordered_map<std::string, std::vector<RunRef>> include_by_canon;
 
   for (program_t* p : progs) {
-    std::string_view const prog_canon = strip_ext_view(p->filename ? p->filename : "");
+    std::string_view const prog_canon = canonical_prog_path_view(p->filename);
     scan_program_runs(p, [&](const std::string& key) -> std::vector<RunRef>* {
       if (!active_canons.count(key)) {
         return nullptr;
@@ -475,7 +502,7 @@ void bind_source_files(const std::unordered_set<std::string>& canons,
       continue;
     }
     program_t* live_primary = nullptr;
-    if (extra && extra != skip && strip_ext_view(extra->filename ? extra->filename : "") == canon) {
+    if (extra && extra != skip && canonical_prog_path_view(extra->filename) == canon) {
       live_primary = extra;
     } else if (object_t* ob = ObjectTable::instance().find(canon)) {
       if (!(ob->flags & O_DESTRUCTED) && ob->prog && ob->prog != skip) {
@@ -499,6 +526,7 @@ void bind_source_files(const std::unordered_set<std::string>& canons,
     }
 
     for (auto& bp : sit->second) {
+      bp.rebind_on_free = false;
       if (!bp.hit_condition_valid) {
         continue;
       }
@@ -507,19 +535,8 @@ void bind_source_files(const std::unordered_set<std::string>& canons,
       int min_primary_line = -1;
       if (pit != primary_by_canon.end()) {
         for (const auto& [prog_p, pruns] : pit->second) {
-          auto it = std::lower_bound(pruns.begin(), pruns.end(), bp.req_line,
-                                     [](const RunRef& r, int line) { return r.line < line; });
-          if (it == pruns.end()) {
-            continue;
-          }
-          int const best_p = it->line;
-          bool prog_bound = false;
-          for (; it != pruns.end() && it->line == best_p; ++it) {
-            if (register_addr(it->prog, it->addr, bp.id)) {
-              prog_bound = true;
-            }
-          }
-          if (prog_bound) {
+          int const best_p = bind_best_runs(pruns, bp.req_line, bp.id);
+          if (best_p >= 0) {
             bound_primary = true;
             if (prog_p == live_primary) {
               live_line = best_p;
@@ -532,30 +549,14 @@ void bind_source_files(const std::unordered_set<std::string>& canons,
       }
 
       int inc_line = -1;
-      bool bound_inc = false;
       if (iit != include_by_canon.end() && !iit->second.empty()) {
-        const auto& inc_runs = iit->second;
-        auto it = std::lower_bound(inc_runs.begin(), inc_runs.end(), bp.req_line,
-                                   [](const RunRef& r, int line) { return r.line < line; });
-        if (it != inc_runs.end()) {
-          int const best_inc = it->line;
-          bool inc_bound = false;
-          for (; it != inc_runs.end() && it->line == best_inc; ++it) {
-            if (register_addr(it->prog, it->addr, bp.id)) {
-              inc_bound = true;
-            }
-          }
-          if (inc_bound) {
-            inc_line = best_inc;
-            bound_inc = true;
-          }
-        }
+        inc_line = bind_best_runs(iit->second, bp.req_line, bp.id);
       }
 
       if (bound_primary) {
         bp.verified = true;
         bp.actual_line = (live_line >= 0) ? live_line : min_primary_line;
-      } else if (bound_inc) {
+      } else if (inc_line >= 0) {
         bp.verified = true;
         bp.actual_line = inc_line;
       }
@@ -863,18 +864,17 @@ djson set_function_breakpoints_request(const djson& args, std::string* err) {
         fb.bp.hit_condition_valid = false;
         bp_err = "conditions are disabled";
       } else {
-        fb.name = std::move(raw_name);
-        size_t const sep = fb.name.rfind("::");
+        size_t const sep = raw_name.rfind("::");
         if (sep != std::string::npos) {
-          fb.path = canonical_lpc_path(fb.name.substr(0, sep).c_str());
-          fb.fn = fb.name.substr(sep + 2);
+          fb.path = canonical_lpc_path(raw_name.substr(0, sep).c_str());
+          fb.fn = raw_name.substr(sep + 2);
         } else {
-          fb.fn = fb.name;
+          fb.fn = raw_name;
         }
         fb.bp.hit_condition = std::move(raw_hit);
         fb.bp.hit_condition_valid =
             parse_hit_condition(fb.bp.hit_condition, fb.bp.hit_op, fb.bp.hit_n, bp_err);
-        if (fb.fn.empty()) {
+        if (fb.fn.empty() || (sep != std::string::npos && fb.path.empty())) {
           fb.bp.hit_condition_valid = false;
           bp_err = "expected a function name, or path::function";
         }
@@ -966,7 +966,7 @@ void breakpoints_on_program_loaded(program_t* prog) {
   std::vector<djson> changed_events;
   bind_fbps_in_program(prog, &changed_events);
 
-  std::string_view const prog_canon = strip_ext_view(prog->filename ? prog->filename : "");
+  std::string_view const prog_canon = canonical_prog_path_view(prog->filename);
   std::map<std::string, std::vector<RunRef>> matched_src;
   if (!s.bps.empty()) {
     scan_program_runs(prog, [&s, &matched_src](const std::string& key) -> std::vector<RunRef>* {
@@ -1014,6 +1014,12 @@ void breakpoints_on_program_loaded(program_t* prog) {
     collect_changed_source_bp_events(rebind_canons, before, changed_events);
   }
 
+  object_t* live_ob =
+      !prog_canon.empty() ? ObjectTable::instance().find(std::string(prog_canon)) : nullptr;
+  bool const is_recompile_new_gen =
+      live_ob && !(live_ob->flags & O_DESTRUCTED) && live_ob->prog && live_ob->prog != prog &&
+      canonical_prog_path_view(live_ob->prog->filename) == prog_canon;
+
   for (const auto& [canon, pruns] : matched_src) {
     if (rebind_canons.count(canon)) {
       continue;
@@ -1034,6 +1040,19 @@ void breakpoints_on_program_loaded(program_t* prog) {
       }
       int const best = it->line;
       if (!is_primary && bp.verified && best != bp.actual_line) {
+        if (is_recompile_new_gen) {
+          // Bind new generation's addresses pre-swap so __INIT can hit a moved
+          // header line, leaving bp.actual_line intact until post-swap rebind.
+          bool bound_pre = false;
+          for (; it != pruns.end() && it->line == best; ++it) {
+            if (register_addr(prog, it->addr, bp.id)) {
+              bound_pre = true;
+            }
+          }
+          if (bound_pre) {
+            bp.rebind_on_free = true;
+          }
+        }
         continue;  // Keep the earlier (closer) binding; rebind_source_files handles removal if needed.
       }
       bool const was_verified = bp.verified;
@@ -1077,6 +1096,7 @@ void breakpoints_on_program_freed(program_t* prog) {
   s.bp_by_prog.erase(pit);
 
   std::unordered_set<int> dropped_ids;
+  std::unordered_set<std::string> affected_canons;
   for (char* addr : addrs) {
     auto ait = s.bp_addrs.find(addr);
     if (ait == s.bp_addrs.end()) {
@@ -1089,6 +1109,10 @@ void breakpoints_on_program_freed(program_t* prog) {
           bpit->second->bound_count = 0;
           s.bp_bound_addrs.erase(id);
           dropped_ids.insert(id);
+        } else if (bpit->second->rebind_on_free && !bpit->second->is_function &&
+                   !bpit->second->canon.empty()) {
+          bpit->second->rebind_on_free = false;
+          affected_canons.insert(bpit->second->canon);
         }
       }
     }
@@ -1099,7 +1123,6 @@ void breakpoints_on_program_freed(program_t* prog) {
     s.bp_addr_meta.erase(addr);
   }
 
-  std::unordered_set<std::string> affected_canons;
   std::vector<int> zero_fbp_ids;
   for (int id : dropped_ids) {
     auto bpit = s.bp_by_id.find(id);
@@ -1114,11 +1137,13 @@ void breakpoints_on_program_freed(program_t* prog) {
   }
 
   if (prog->filename) {
-    std::string const prog_canon(strip_ext_view(prog->filename));
+    std::string const prog_canon(canonical_prog_path_view(prog->filename));
     if (!prog_canon.empty() && s.bps.count(prog_canon)) {
       object_t* live_ob = ObjectTable::instance().find(prog_canon);
-      if (!(live_ob && !(live_ob->flags & O_DESTRUCTED) && live_ob->prog &&
-            live_ob->prog != prog)) {
+      bool const same_live = live_ob && !(live_ob->flags & O_DESTRUCTED) && live_ob->prog &&
+                             live_ob->prog != prog &&
+                             canonical_prog_path_view(live_ob->prog->filename) == prog_canon;
+      if (!same_live) {
         affected_canons.insert(prog_canon);
       }
     }

@@ -305,8 +305,9 @@ void rule_func(parse_node_t** function, LPC_INT type, LPC_INT optional_star, con
         }
         for (int li = 0; li < current_number_of_locals; li++) {
           int const slot = locals_ptr[li].runtime_index;
-          if (slot >= 0 && slot < total && !names->names[slot]) {
-            names->names[slot] = make_shared_string(locals_ptr[li].ihe->name);
+          const char* lname = locals_ptr[li].ihe ? locals_ptr[li].ihe->name : nullptr;
+          if (slot >= 0 && slot < total && !names->names[slot] && lname && lname[0] != '\0') {
+            names->names[slot] = make_shared_string(lname);
           }
         }
         lpc_local_names_t*& slot_names = FUNC_LOCAL_NAMES(FUNCTION_TEMP(fun)->u.index);

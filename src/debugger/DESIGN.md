@@ -159,7 +159,7 @@ anchors, not guarantees against drift).
 | Reflection efun templates | `functions()`, `variables()`, `fetch_variable/store_variable` (packages/contrib), `debug_info`, `dump_prog` (packages/develop) |
 | Error interception point | top of `error_handler()` (simulate.cc:2350), caught-vs-uncaught decided at :2367 via `FRAME_CATCH` |
 | Expression evaluation (phase 3) | lpcshell's `load_object_from_source()` + `compiler_diags` machinery (src/main_lpcshell.cc) |
-| Config plumbing | `INT_FLAGS[]`/`STR_FLAGS[]` tables in rc.cc + `runtime_config.h` slots (this feature holds `CFG_INT(76)`/`(77)` and `CFG_STR(19)`/`(20)` -- it first took `CFG_INT(69)`, which master's hook options claimed while the branch was open, so the merge moved it; re-read the header at every merge, a textually clean merge can still hand two options one slot); regen `docs/driver/config.md` via `docs/gen_config_docs.py` |
+| Config plumbing | `INT_FLAGS[]`/`STR_FLAGS[]` tables in rc.cc + `runtime_config.h` slots (this feature holds `CFG_INT(76)` and `CFG_STR(19)`/`(20)` -- it first took `CFG_INT(69)`, which master's hook options claimed while the branch was open, so the merge moved it; re-read the header at every merge, a textually clean merge can still hand two options one slot); regen `docs/driver/config.md` via `docs/gen_config_docs.py` |
 | JSON | vendored `nlohmann/json` (src/thirdparty) |
 | ws e2e test harness | `tools/ws-smoke.js` (zero-dep node RFC6455 client, already in CI: ci.yml ubuntu clang Debug) |
 | Bytecode swap invalidation | `object_t::prog_generation` (object.h:87), bumped by `recompile_object()` (simulate.cc:815, which also *refuses* while the old program is on the control stack) |
@@ -469,20 +469,17 @@ Per frame, three scopes:
 Value tree:
 - `variablesReference` handle table is **per-stop, cleared on resume** (matches DAP lifetime).
   Handles record *paths* (frame/slot or container pointer + key) — safe while stopped because
-  nothing runs; after any state-mutating request (`setVariable`, phase-3 `evaluate`) an
-  `invalidated` event is sent.
+  nothing runs; after a state-mutating request (`setVariable`) an `invalidated` event is sent.
 - Compound expansion: arrays (indexed children, paged with `start`/`count`,
   `supportsVariablePaging`), mappings (key preview → value child), classes (rendered as
   indexed `member [i]` slots, since `T_CLASS` values are untagged `array_t`s), objects
   (name + expandable globals), functions (`funptr` kind + owner), buffers (hex preview page).
 - Previews via `svalue_to_string` into a capped buffer (`kStringPreviewCap` = 200 chars).
 - Cycles are safe by construction (children are enumerated lazily one level at a time).
-- Variable handles hold no LPC references across resume. Compound values pinned during `evaluate`
-  (`stop_pinned`) are freed on resume; displaced values overwritten by `setVariable`/eval writeback
+- Variable handles hold no LPC references across resume. Displaced values overwritten by `setVariable`
   (`displaced`) are held only for in-flight VM stack lvalues and freed as soon as execution is
-  idle (`release_displaced()`), and both plus cached `eval_cache` programs are marked for the
-  Debug ref-count checker via `lpc_debugger_mark_values()` and `lpc_debugger_mark_programs()` in
-  `checkmemory.cc`.
+  idle (`release_displaced()`), and are marked for the Debug ref-count checker via
+  `lpc_debugger_mark_values()` in `checkmemory.cc`.
 
 `setVariable` (phase 2 -- IMPLEMENTED): re-walks the same container cases `variables` renders to
 resolve the target `svalue_t*` by the exact `name` a prior `variables` response gave it (frame
@@ -640,7 +637,7 @@ a blocker by definition.
 | **0 — Foundation** | rc options, private-base transport listener (`transport_tcp.cc`), DAP handshake/capabilities, session state machine, instruction hook + flags word, pause/continue, eval-timer suspend/restore, `debug_break()` + `debugger_attached()` efuns, auto-detach safety | DAP client attaches, `debug_break()` stops the mud, continue resumes it, killing the client un-freezes the mud | DONE |
 | **1 — Core debugging (MVP)** | breakpoint store + resolution + pending + rebinding, stepping engine, stackTrace/scopes/variables, `source`/`loadedSources`, `dap-smoke.js` e2e in CI | set a breakpoint, hit it from a player command, step, inspect values | DONE |
 | **2 — Quality** | compiler local-name tables (`A_LOCAL_NAMES` + `g_local_names`), `setVariable`, exception filters (`uncaught`/`all`), object explorer + file browsing custom requests, hit-count conditions, header-file breakpoints, default-deny `master::valid_debugger()` | daily-driver debugging UX | DONE |
-| **3 — Advanced & §18** | `evaluate`/watch/hover/REPL, conditional breakpoints, logpoints, `disassemble` view + instruction stepping, async coroutine threads + `await`-aware stepping, hot-reload re-verification, zero-cost disabled interpreter loop (`eval_instruction_impl<false>`), plain-TCP transport simplification | power-user parity | DONE |
+| **3 — Advanced & §18** | `hover` inspection, `disassemble` view + instruction stepping, async coroutine threads + `await`-aware stepping, hot-reload re-verification, zero-cost disabled interpreter loop (`eval_instruction_impl<false>`), plain-TCP transport simplification (compiled `evaluate`/conditions/logpoints deferred to follow-up) | power-user parity (except eval) | DONE |
 
 Rough shape: each phase is a reviewable PR series; phase 0+1 are the meaningful MVP.
 
@@ -688,7 +685,7 @@ case) in `test_debugger.cc`; both were confirmed to fail on the pre-fix binary.
 | `src/packages/debugger/` (new) | `debugger.spec` (`debug_break`, `debugger_attached`), thin `debugger.cc`, `CMakeLists.txt` |
 | `src/CMakeLists.txt` | add `src/debugger/` sources (native targets only; wasm gets the stub) |
 | `src/tests/test_debugger.cc` (new) | unit tests (§14) |
-| `tools/dap-smoke.js` (new) | plain-TCP DAP end-to-end smoke suite (76 checks) |
+| `tools/dap-smoke.js` (new) | plain-TCP DAP end-to-end smoke suite (81 checks) |
 | `.github/workflows/ci.yml` | dap-smoke step next to ws-smoke |
 | `testsuite/single/tests/efuns/debug_break.lpc` (new) | detached no-op pin |
 | `docs/` | concepts page `docs/concepts/general/debugger.md` + sidebar regen (docs phase, end of phase 1) |
@@ -722,8 +719,9 @@ Highest-leverage first; each with the recommendation the plan currently assumes.
 7. **Step-past-event-boundary default (§6.4)** — when a step reaches the end of the outermost
    frame, stop at the next LPC entry (recommended) or continue free?
 8. ~~**`debugger local names` cost` (§9)**~~ — **Resolved**: always-on whenever `debugger port` is
-   set, no separate rc flag. One knob instead of two; the memory cost (one `short` per local slot,
-   only for programs compiled while a debugger port is configured) wasn't worth a second option.
+   set, no separate rc flag. One knob instead of two; the memory cost (one `const char*` shared-string
+   pointer per local slot, only for programs compiled while a debugger port is configured) wasn't worth
+   a second option.
 9. **Break-on-error default** — ship with `uncaught` filter pre-enabled on attach (recommended) or
    fully opt-in per session?
 10. **Port number convention** — any preferred default suggestion for docs/examples (the plan uses
@@ -780,7 +778,7 @@ LPC suite 2x, GTest, `dap-smoke.js`) before the next.
 | M1 | **Hot reload re-verification** -- DONE | `recompile_object()` already re-bound after the swap, but the client only heard about breakpoints that went unverified→verified. Now every rebind emits a `breakpoint` `changed` event when a breakpoint's `(verified, line)` changes, and the new program is also bound *before* the swap (it is passed in explicitly, since no object runs it yet) so a breakpoint in a global initializer can stop the reload's `__INIT`. The post-swap bind stays: once the old program is freed it recomputes lines that may have come from the old code. GTest `HotReloadReportsABreakpointWhoseLineMoved`. |
 | M2 | **Async/await-aware stepping** -- DONE | `await` parks the frame off the control stack (`coroutine_await_pending()`), so a `next` over an `await` used to see the depth drop and stop in the caller that received the promise. `promise.cc` now tells the debugger when a coroutine parks, resumes and is freed (all gated on `g_lpc_debug_flags`). A step that started inside the parking body (its baseline at or above the async frame) is suspended with the coroutine id; nothing stops meanwhile. On resume the same step continues from the restored frame, re-based on its depth but keeping the await line as its baseline, so it stops on the next line of that body. If the coroutine is freed instead (cancelled, owner destructed or recompiled), the step is dropped and the client gets a console `output` explaining why. A step that started in a caller keeps its normal rule; `stepOut` keeps today's rule. dap-smoke: `next over an await stops after it, in the same async body`; GTest `StepWaitingOnACoroutineEndsWhenItIsFreed`. |
 | M3 | **Measured disabled cost** -- DONE | Measured, it was a real regression: an LPC hot loop ran 9-28% slower with `debugger port : 0`. Bisected to (a) the `local_names` pointer in `function_t`, which every call reads (~3%); (b) the never-taken hook test reshaping the whole dispatch loop (~2% under forced alignment, more in some layouts); (c) code placement (an unused 8-byte field at the end of `program_t` moved master ~10%). Fixed structurally: the debugger owns the local-name tables in a side map keyed by program (no VM struct changes), and `eval_instruction()` is instantiated twice -- `<false>` is master's loop exactly, `<true>` adds the hook, chosen once per entry (a client can only attach while no LPC runs). Result on `/command/speed` (97 ops, 3 alternating runs, RelWithDebInfo): geometric mean 1.019x master, with individual ops swinging -16%..+43% both ways -- placement noise, not added work. Method note: a single tight loop is dominated by code placement; judge with a broad benchmark, and with `-falign-functions=64 -falign-loops=64` builds to cancel placement when isolating a change. |
-| M4 | **Code-review findings** -- DONE | Fixed every blocker/should-fix from independent review (non-reentrant `transport_kill_client` close, `stepOut` at top frame, `in_eval` stop suppression, `run_caught` stack guards and `catch_value` save/restore, `eval_cache` clearing & `lpc_debugger_mark_programs()` for `check_memory()`, `VarHandle` pinning during `evaluate`, `hover` member/index path inspection without execution, `hitCondition` `ERANGE`/`%<=0` guards, escaped/quoted braces in logpoints, signed overflow checks in `disassemble`, `lpc_debugger_on_error` `num_error` guard) and cleaned up all Codacy findings. |
+| M4 | **Code-review findings** -- DONE | Fixed every blocker/should-fix from independent and global self-review (non-reentrant `transport_kill_client` close, `stepOut` at top frame, `StoppedGuard`/`ErrorHookGuard` RAII cleanup, hook-stack depth counting during `next`/`stepOut`, pipelined run-control handling, pre-auth close throttling, `hover` member/index path inspection without execution, `hitCondition` `ERANGE`/`%<=0` guards, header breakpoint slash/recompile/replace hardening, `disassemble()` `F_FOREACH`/table/bounds/uint32 offset fixes, `build_file_list()` pagination, descriptor-based `read_mudlib_file()`, `lpc_debugger_on_error` `num_error` guard, `unnamed` arg fallback) and cleaned up all Codacy findings. (Compiled `evaluate`/conditions/logpoints disabled as follow-up.) |
 
 ### 18.3 Function breakpoints (new) -- DONE
 

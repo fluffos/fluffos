@@ -21,7 +21,6 @@
 #include "vm/internal/base/svalue.h"
 
 struct program_t;
-struct object_t;
 struct control_stack_t;
 struct lpc_local_names_t;
 struct evconnlistener;
@@ -107,6 +106,7 @@ struct SrcBp {
   int actual_line = 0;  // line we bound to (snap-to-next-code-line)
   bool verified = false;
   bool is_function = false;
+  bool rebind_on_free = false;
   int bound_count = 0;
   std::string canon;  // canonical source path for source breakpoints; empty for function bps
 
@@ -124,7 +124,6 @@ struct SrcBp {
 // One DAP function breakpoint (setFunctionBreakpoints): `fn`, or `path::fn`
 // to limit it to one file (extension-blind, like source breakpoints).
 struct FuncBp {
-  std::string name;  // as the client gave it
   std::string path;  // canonical, or empty for any file
   std::string fn;
   SrcBp bp;
@@ -249,7 +248,6 @@ struct Session {
   bool resume = false;  // stop loop exit signal
   bool in_hook = false;
   bool in_error_hook = false;
-  bool in_eval = false;
 
   StepMode step_mode = StepMode::kNone;
   // A step whose async body parked at an `await`: the coroutine id to stop in
@@ -266,12 +264,11 @@ struct Session {
   const program_t* step_run_prog = nullptr;
   const char* step_run_lo = nullptr;
   const char* step_run_hi = nullptr;
-  const char* step_run_file = nullptr;
-  int step_run_line = 0;
   bool step_run_same_baseline = false;
 
   // Stepping logical-depth cache across adjacent instruction hooks.
   const control_stack_t* step_depth_csp = nullptr;
+  const control_stack_t* step_depth_cbase = nullptr;
   intptr_t step_depth_cached = -1;
   bool step_depth_top_is_real = false;
 
@@ -398,7 +395,7 @@ void program_ids_forget(const program_t* prog);
 djson disassemble_request(const djson& args, std::string& err);
 djson build_objects_list(const std::string& filter, int start, int count);
 djson build_object_info(const std::string& name);
-djson build_file_list(const std::string& path);
+djson build_file_list(const std::string& path, int start = 0, int count = 0);
 bool read_mudlib_file(const std::string& path, std::string& out, std::string& err);
 
 }  // namespace dbg

@@ -219,7 +219,7 @@ they always match the options it actually recognizes.
 |---------|------|---------|-------------|
 | `debugger port` | int | 0 | Plain-TCP DAP debug server listen port (standard Content-Length framing); 0 (the default) disables the debugger entirely, including compiler local/argument name capture (see src/debugger/DESIGN.md). _(max 65535)_ |
 | `debugger address` | string | — | Bind address for 'debugger port'; defaults to 127.0.0.1 (loopback only). A non-loopback address additionally requires 'debugger password'. |
-| `debugger password` | string | — | Shared secret a debugger client must present in its attach request; required when 'debugger address' is not loopback. |
+| `debugger password` | string | — | Shared secret a debugger client must present in its attach request; required when 'debugger address' is not loopback (cannot contain '#', which starts a config comment). |
 
 ## Ports and Connections
 

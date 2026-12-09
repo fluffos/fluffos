@@ -1002,9 +1002,7 @@ LPC_INT rule_functional_ref(struct ident_hash_elem_t* ihe) {
   int idx;
   if ((idx = ihe->dn.local_num) >= 0) return ((LPC_INT)idx << 8) | FP_L_VAR;
   if ((idx = ihe->dn.global_num) >= 0) return ((LPC_INT)idx << 8) | FP_G_VAR;
-  if ((idx = ihe->dn.function_num) >= 0) {
-    return ((LPC_INT)idx << 8) | FP_LOCAL;
-  }
+  if ((idx = ihe->dn.function_num) >= 0) return ((LPC_INT)idx << 8) | FP_LOCAL;
   if ((idx = ihe->dn.simul_num) >= 0) return ((LPC_INT)idx << 8) | FP_SIMUL;
   if ((idx = ihe->dn.efun_num) >= 0) return ((LPC_INT)idx << 8) | FP_EFUN;
   yyerror("Unknown function '%s' in functional", ihe->name != nullptr ? ihe->name : "?");

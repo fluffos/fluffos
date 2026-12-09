@@ -13,9 +13,8 @@
 #include "vm/internal/base/efun_args.h"
 #include "vm/internal/base/machine.h"
 #include "vm/internal/eval_limit.h"
+#include "vm/internal/hooks.h"
 #include "vm/internal/master.h"
-#include "vm/internal/otable.h"
-#include "vm/internal/simulate.h"
 
 #include "debugger/debug_hook.h"
 #include "debugger/debugger.h"
@@ -105,16 +104,35 @@ bool is_real_frame(const control_stack_t* p) {
   return kind != FRAME_CATCH && kind != FRAME_FAKE;
 }
 
-// 0-based logical frame depth excluding FRAME_CATCH / FRAME_FAKE so `next`
-// and `stepOut` treat catch{} / acatch() transparently. Returns -1 if empty.
-intptr_t logical_depth_at(const control_stack_t* top) {
-  if (!top || top < &control_stack[0]) {
-    return -1;
-  }
+intptr_t suspended_real_frames() {
   intptr_t n = 0;
-  for (const control_stack_t* p = &control_stack[0]; p <= top; p++) {
-    if (is_real_frame(p)) {
-      n++;
+  hooks_for_each_suspended_stack(
+      nullptr,
+      [](control_stack_t* cbase, control_stack_t* csp_inclusive, void* ctx) {
+        auto* count = static_cast<intptr_t*>(ctx);
+        if (!cbase || !csp_inclusive || csp_inclusive < cbase) {
+          return;
+        }
+        for (const control_stack_t* p = cbase; p <= csp_inclusive; p++) {
+          if (is_real_frame(p)) {
+            (*count)++;
+          }
+        }
+      },
+      &n);
+  return n;
+}
+
+// 0-based logical frame depth excluding FRAME_CATCH / FRAME_FAKE so `next`
+// and `stepOut` treat catch{} / acatch() transparently, counting suspended
+// caller stacks when executing inside an LPC hook. Returns -1 if empty.
+intptr_t logical_depth_at(const control_stack_t* top) {
+  intptr_t n = suspended_real_frames();
+  if (top && top >= &control_stack[0]) {
+    for (const control_stack_t* p = &control_stack[0]; p <= top; p++) {
+      if (is_real_frame(p)) {
+        n++;
+      }
     }
   }
   return n - 1;
@@ -124,13 +142,13 @@ intptr_t logical_depth_fast(const control_stack_t* cur) {
   auto& s = g_session;
   if (!cur || cur < &control_stack[0]) {
     invalidate_step_depth_cache();
-    return -1;
+    return suspended_real_frames() - 1;
   }
-  if (s.step_depth_csp == cur) {
+  if (s.step_depth_csp == cur && s.step_depth_cbase == control_stack) {
     return s.step_depth_cached;
   }
   bool const cur_real = is_real_frame(cur);
-  if (s.step_depth_csp) {
+  if (s.step_depth_csp && s.step_depth_cbase == control_stack) {
     if (cur == s.step_depth_csp + 1) {
       s.step_depth_cached += cur_real ? 1 : 0;
       s.step_depth_csp = cur;
@@ -146,6 +164,7 @@ intptr_t logical_depth_fast(const control_stack_t* cur) {
   }
   intptr_t const d = logical_depth_at(cur);
   s.step_depth_csp = cur;
+  s.step_depth_cbase = control_stack;
   s.step_depth_cached = d;
   s.step_depth_top_is_real = cur_real;
   return d;
@@ -249,8 +268,6 @@ bool step_pc_same_baseline_slow() {
   s.step_run_prog = current_prog;
   s.step_run_lo = current_prog->program + run_start;
   s.step_run_hi = current_prog->program + run_end;
-  s.step_run_file = file;
-  s.step_run_line = line;
   s.step_run_same_baseline =
       (line == s.step_line && (!file ? s.step_file.empty() : s.step_file == file));
   return s.step_run_same_baseline;
@@ -341,10 +358,6 @@ void handle_request(const djson& msg) try {
       }
     }
     if (!s.attached) {
-      bool const prev_in_eval = s.in_eval;
-      s.in_eval = true;
-      DEFER { s.in_eval = prev_in_eval; };
-
       EvalLimitSnapshot saved_eval = eval_limit_save();
       set_eval(max_eval_cost > 0 ? max_eval_cost : 1000000);
       DEFER { eval_limit_restore(saved_eval); };
@@ -357,6 +370,7 @@ void handle_request(const djson& msg) try {
             "valid_debugger(string remote_ip). Define it (returning 1 to allow) to use "
             "the debugger.\n",
             s.client_addr.c_str());
+        record_bad_token_ip(s.client_addr);
         send_response(msg, false, nullptr,
                       "attach denied: the mud's master object must define valid_debugger()");
         transport_kill_client(true);
@@ -365,6 +379,7 @@ void handle_request(const djson& msg) try {
       if (!master_approved(mret, "valid_debugger")) {
         debug_message("Debugger: attach denied by master::valid_debugger() for %s.\n",
                       s.client_addr.c_str());
+        record_bad_token_ip(s.client_addr);
         send_response(msg, false, nullptr, "attach denied");
         transport_kill_client(true);
         return;
@@ -456,19 +471,27 @@ void handle_request(const djson& msg) try {
   } else if (cmd == "threads") {
     send_response(msg, true, build_threads(), nullptr);
   } else if (cmd == "pause") {
-    if (!s.stopped) {
+    if (!s.stopped || s.resume) {
       arm_pause("pause", nullptr);
     }
     send_response(msg, true, djson::object(), nullptr);
   } else if (cmd == "continue") {
-    if (!s.stopped) {
+    if (!s.stopped || s.resume) {
       send_response(msg, false, nullptr, "not stopped");
     } else {
+      s.step_mode = StepMode::kNone;
+      s.step_await_coro = 0;
+      s.step_await_mode = StepMode::kNone;
+      s.step_file.clear();
+      s.step_line = 0;
+      s.step_instruction = false;
+      invalidate_step_run_cache();
+      update_flags();
       send_response(msg, true, djson{{"allThreadsContinued", true}}, nullptr);
       s.resume = true;
     }
   } else if (cmd == "next" || cmd == "stepIn" || cmd == "stepOut") {
-    if (!s.stopped) {
+    if (!s.stopped || s.resume) {
       send_response(msg, false, nullptr, "not stopped");
     } else {
       arm_step(cmd == "next" ? StepMode::kOver
@@ -588,7 +611,10 @@ void handle_request(const djson& msg) try {
   } else if (cmd == "fluffos_object" || cmd == "fluffos/object") {
     send_response(msg, true, build_object_info(json_str(args, "name", "")), nullptr);
   } else if (cmd == "fluffos_files" || cmd == "fluffos/files") {
-    send_response(msg, true, build_file_list(json_str(args, "path", "/")), nullptr);
+    send_response(msg, true,
+                  build_file_list(json_str(args, "path", "/"), json_arg_int(args, "start", 0),
+                                  json_arg_int(args, "count", 0)),
+                  nullptr);
   } else if (cmd == "fluffos_eval" || cmd == "fluffos/eval") {
     send_response(msg, false, nullptr, "expression evaluation is disabled");
   } else {
@@ -621,14 +647,13 @@ void invalidate_step_run_cache() {
   s.step_run_prog = nullptr;
   s.step_run_lo = nullptr;
   s.step_run_hi = nullptr;
-  s.step_run_file = nullptr;
-  s.step_run_line = 0;
   s.step_run_same_baseline = false;
 }
 
 void invalidate_step_depth_cache() {
   auto& s = g_session;
   s.step_depth_csp = nullptr;
+  s.step_depth_cbase = nullptr;
   s.step_depth_cached = -1;
   s.step_depth_top_is_real = false;
 }
@@ -662,6 +687,7 @@ void dispatch_message(const std::string& text) {
   if (!s.authed && ++s.pre_auth_msgs > kMaxPreAuthMsgs) {
     debug_message("Debugger: closing client that sent %d messages without attaching.\n",
                   s.pre_auth_msgs);
+    record_bad_token_ip(s.client_addr);
     transport_kill_client(false);
     return;
   }
@@ -699,10 +725,15 @@ void on_client_closed(struct bufferevent* bev) {
   if (bev != s.client) {
     return;
   }
+  bool const was_authed = s.authed;
+  std::string const peer = s.client_addr;
   s.client = nullptr;
   s.pending_close = false;
   s.force_close = false;
   s.pending_close_since_ms = 0;
+  if (!was_authed && !peer.empty()) {
+    record_bad_token_ip(peer);
+  }
   debug_message("Debugger: client connection closed.\n");
   detach_client(false);
 }
@@ -917,7 +948,7 @@ void lpc_debugger_shutdown() {
 
 void lpc_debugger_instruction_hook() {
   auto& s = dbg::g_session;
-  if (s.in_hook || s.stopped || s.in_eval) {
+  if (s.in_hook || s.stopped) {
     return;
   }
   s.in_hook = true;
@@ -974,7 +1005,7 @@ void lpc_debugger_instruction_hook() {
 
 void lpc_debugger_on_error(const char* err, int caught) {
   auto& s = dbg::g_session;
-  if (!s.attached || s.stopped || s.in_error_hook || s.in_hook || s.in_eval) {
+  if (!s.attached || s.stopped || s.in_error_hook || s.in_hook) {
     return;
   }
   if (!(s.break_all || (s.break_uncaught && !caught))) {
@@ -1001,9 +1032,8 @@ void lpc_debugger_on_error(const char* err, int caught) {
 void lpc_debugger_on_eval_exit() {
   auto& s = dbg::g_session;
   dbg::invalidate_step_depth_cache();
-  if (!s.in_eval && (g_lpc_debug_flags & LPC_DEBUG_STEPPING) &&
-      s.step_mode != dbg::StepMode::kNone && s.step_await_coro == 0 &&
-      dbg::logical_depth_at(csp) < 0) {
+  if ((g_lpc_debug_flags & LPC_DEBUG_STEPPING) && s.step_mode != dbg::StepMode::kNone &&
+      s.step_await_coro == 0 && dbg::logical_depth_at(csp) < 0) {
     s.step_mode = dbg::StepMode::kNone;
     s.step_instruction = false;
     s.step_file.clear();
@@ -1138,8 +1168,8 @@ int lpc_debugger_wants_local_names() { return CONFIG_INT(__RC_DEBUGGER_PORT__) >
 
 void lpc_debugger_break() {
   auto& s = dbg::g_session;
-  if (!s.attached || s.in_eval) {
-    return;  // hard requirement: exact no-op when no debugger is attached (or inside eval)
+  if (!s.attached) {
+    return;  // hard requirement: exact no-op when no debugger is attached
   }
   s.pause_pending = true;
   s.pause_reason = "breakpoint";

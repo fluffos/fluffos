@@ -158,10 +158,11 @@ uint64_t posix_eval_timer_disarm_and_drain_ns(int* out_fired) {
   // already queued from an earlier expiry.
   bool fired = false;
   struct timespec zero_ts{};
+  siginfo_t si{};
   int sig = 0;
-  while ((sig = sigtimedwait(&mask, nullptr, &zero_ts)) == SIGVTALRM ||
+  while ((sig = sigtimedwait(&mask, &si, &zero_ts)) == SIGVTALRM ||
          (sig < 0 && errno == EINTR)) {
-    if (sig == SIGVTALRM) {
+    if (sig == SIGVTALRM && si.si_code == SI_TIMER && !si.si_value.sival_ptr) {
       fired = true;
     }
   }
@@ -174,9 +175,9 @@ uint64_t posix_eval_timer_disarm_and_drain_ns(int* out_fired) {
                : (static_cast<uint64_t>(old_it.it_value.tv_sec) * 1000000000ull +
                   static_cast<uint64_t>(old_it.it_value.tv_nsec));
 
-  while ((sig = sigtimedwait(&mask, nullptr, &zero_ts)) == SIGVTALRM ||
+  while ((sig = sigtimedwait(&mask, &si, &zero_ts)) == SIGVTALRM ||
          (sig < 0 && errno == EINTR)) {
-    if (sig == SIGVTALRM) {
+    if (sig == SIGVTALRM && si.si_code == SI_TIMER && !si.si_value.sival_ptr) {
       fired = true;
     }
   }

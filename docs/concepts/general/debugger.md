@@ -155,7 +155,8 @@ on the mudlib:
 - Leave it disabled (the default) on production/shared servers.
 - Prefer loopback-only binding plus an SSH tunnel over exposing it
   directly, even with a password set.
-- Rotate `debugger password` like any other credential.
+- Rotate `debugger password` like any other credential (and do not include
+  `#` in it, as `#` starts a config comment).
 - Your master object decides who may attach:
   [valid_debugger](/apply/master/valid_debugger) is required, and is the
   place for an IP allowlist, logging or rate-limiting on top of the password

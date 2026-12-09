@@ -381,12 +381,19 @@ function spawnDriverProcess(configRel) {
 
 // ---- driver smoke test sections -------------------------------------------
 
+function wasClosedEmpty(res) {
+  return Boolean(res && res.closed && res.got === "");
+}
+
 async function testTcpSecurity(port) {
   const post = await rawExchange(
     port,
     "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}"
   );
-  check("an HTTP request to the DAP port is closed unanswered", post.closed && post.got === "", JSON.stringify(post));
+  check("an HTTP request to the DAP port is closed unanswered", wasClosedEmpty(post), JSON.stringify(post));
+  const retryHttp = await rawExchange(port, "Content-Length: 2\r\n\r\n{}");
+  check("a retry right after an HTTP reject is refused", wasClosedEmpty(retryHttp), JSON.stringify(retryHttp));
+  await sleep(1150);
 
   const flood = new DapClient(await connectTCP(port));
   const floodClosed = waitClosed(flood.transport, 5000);
@@ -394,6 +401,7 @@ async function testTcpSecurity(port) {
     flood.send("initialize", {});
   }
   check("a client flooding requests without attaching is closed", await floodClosed);
+  await sleep(1150);
 
   const bad = new DapClient(await connectTCP(port));
   await bad.request("initialize", {});
@@ -403,8 +411,8 @@ async function testTcpSecurity(port) {
   check("rejected client connection is closed", await badClosed);
 
   const retry = await rawExchange(port, "Content-Length: 2\r\n\r\n{}");
-  check("a retry right after a bad token is refused", retry.closed && retry.got === "", JSON.stringify(retry));
-  await sleep(1200);
+  check("a retry right after a bad token is refused", wasClosedEmpty(retry), JSON.stringify(retry));
+  await sleep(1150);
 }
 
 function isMasterTopFrame(top, bpLine) {
@@ -560,10 +568,6 @@ function hasMasterObjectInfo(info) {
 
 function listsMasterObject(objList) {
   return isSuccessBody(objList) && objList.body.objects.some((o) => o.name === "/single/master");
-}
-
-function wasClosedEmpty(res) {
-  return Boolean(res && res.closed && res.got === "");
 }
 
 async function testRunningIntrospection(c, port) {
@@ -775,6 +779,51 @@ async function testFixtureEvaluateAndHover(ctx) {
   await checkMemoryCleanAfterEval(ctx);
 }
 
+function hasStoppedEvent(c) {
+  return c.msgs.some((m) => m.type === "event" && m.event === "stopped");
+}
+
+function isCaughtExceptionInfo(info) {
+  return Boolean(
+    info &&
+    info.success &&
+    info.body.breakMode === "always" &&
+    String(info.body.description).includes("dap-smoke caught")
+  );
+}
+
+function isDebugBreakLine(ft, breakLine, returnLine) {
+  return Boolean(ft && (ft.line === breakLine || ft.line === returnLine));
+}
+
+function isDebugBreakStop(evt, ft, breakLine, returnLine) {
+  if (!stoppedWithReason(evt, "breakpoint")) {
+    return false;
+  }
+  return evt.body.description === "debug_break()" && isDebugBreakLine(ft, breakLine, returnLine);
+}
+
+function isRspOk(rsp) {
+  return Boolean(rsp && rsp.success);
+}
+
+function isWorldResumedOk(telnetResumed, init2, attach2) {
+  return Boolean(telnetResumed && isRspOk(init2) && isRspOk(attach2));
+}
+
+async function pollParkedResult99(ctx) {
+  for (let i = 0; i < 40; i++) {
+    ctx.out = "";
+    ctx.telnet.write("eval return \"/clone/dap_fixture\"->query_parked_result()\r\n");
+    const got = await waitFor(() => ctx.out.includes("Result = "), 5000);
+    if (got && ctx.out.includes("Result = 99")) {
+      return true;
+    }
+    await sleep(50);
+  }
+  return false;
+}
+
 async function testConditionsAndLogpointsDisabled(ctx) {
   const c = ctx.c;
   const target = ctx.fixLine("DAP_STEP_INTO_TARGET");
@@ -787,10 +836,11 @@ async function testConditionsAndLogpointsDisabled(ctx) {
   const fbpRes = await c.request("setFunctionBreakpoints", { breakpoints: [{ name: "add", condition: "1" }] });
   check("conditional function breakpoint is rejected as disabled", isRejectedDisabledBp(fbpRes), JSON.stringify(fbpRes.body));
 
+  ctx.runCaller();
+  const done = await waitFor(() => ctx.out.includes("Result = 50"), 10000);
+  check("rejected conditions and logpoints never stop execution", done && !hasStoppedEvent(c), ctx.out.slice(-200));
   await c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [] });
   await c.request("setFunctionBreakpoints", { breakpoints: [] });
-  ctx.runCaller();
-  check("caller completes after rejected conditions and logpoints", await waitFor(() => ctx.out.includes("Result = 50"), 10000), ctx.out.slice(-200));
 }
 
 async function writeStopAtPause(c, spinFrame) {
@@ -808,7 +858,7 @@ async function checkPauseRunawayLoop(ctx) {
   ctx.out = "";
   c.clearMsgs();
   ctx.telnet.write("eval return \"/clone/dap_fixture\"->spin()\r\n");
-  await sleep(500);
+  await waitFor(() => ctx.out.includes("DAP_SPIN_STARTED"), 10000);
   await c.request("pause", { threadId: 1 });
   const paused = await waitEvent(c, "stopped", 10000);
   const t = await c.request("stackTrace", {});
@@ -824,15 +874,42 @@ async function checkPauseRunawayLoop(ctx) {
 async function testUncaughtExceptionStop(ctx) {
   const c = ctx.c;
   c.clearMsgs();
+  ctx.out = "";
   await c.request("setExceptionBreakpoints", { filters: ["uncaught"] });
+  ctx.telnet.write("eval return \"/clone/dap_fixture\"->caught_boom()\r\n");
+  const caughtIgnored = await waitFor(() => ctx.out.includes("Result = 1"), 10000);
+  check("uncaught exception filter skips caught errors", caughtIgnored && !hasStoppedEvent(c), ctx.out.slice(-200));
+
   ctx.telnet.write("eval \"/clone/dap_fixture\"->boom()\r\n");
   const exc = await waitEvent(c, "stopped", 15000);
   check("an uncaught error stops with reason \"exception\"", stoppedWithReason(exc, "exception"), JSON.stringify(exc));
 
   const info = await c.request("exceptionInfo", { threadId: 1 });
   check("exceptionInfo carries the error text", info.success && String(info.body.description).includes("dap-smoke boom"), JSON.stringify(info.body));
+  await c.request("continue", { threadId: 1 });
+
+  c.clearMsgs();
+  ctx.out = "";
+  await c.request("setExceptionBreakpoints", { filters: ["all"] });
+  ctx.telnet.write("eval return \"/clone/dap_fixture\"->caught_boom()\r\n");
+  const caughtStop = await waitEvent(c, "stopped", 15000);
+  const caughtInfo = await c.request("exceptionInfo", { threadId: 1 });
+  check("all exception filter stops on caught errors", stoppedWithReason(caughtStop, "exception") && isCaughtExceptionInfo(caughtInfo), JSON.stringify(caughtInfo.body));
   await c.request("setExceptionBreakpoints", { filters: [] });
   await c.request("continue", { threadId: 1 });
+  await waitFor(() => ctx.out.includes("Result = 1"), 10000);
+}
+
+async function testDebugBreakEfun(ctx) {
+  const c = ctx.c;
+  c.clearMsgs();
+  ctx.out = "";
+  ctx.telnet.write("eval return \"/clone/dap_fixture\"->check_attached_and_break()\r\n");
+  const brk = await waitEvent(c, "stopped", 15000);
+  const ft = await fetchTopFrame(c);
+  check("debug_break() stops at next instruction when attached", isDebugBreakStop(brk, ft, ctx.fixLine("DAP_DEBUG_BREAK_LINE"), ctx.fixLine("DAP_DEBUG_BREAK_RETURN")), JSON.stringify({ brk: brk, ft: ft }));
+  await c.request("continue", { threadId: 1 });
+  check("debugger_attached() returns 1 while attached", await waitFor(() => ctx.out.includes("Result = 1"), 10000), ctx.out.slice(-200));
 }
 
 async function testFunctionBreakpointStop(ctx) {
@@ -853,6 +930,7 @@ async function testFunctionBreakpointStop(ctx) {
 }
 
 async function testExceptionAndPauseAndFnBp(ctx) {
+  await testDebugBreakEfun(ctx);
   await testUncaughtExceptionStop(ctx);
   await checkPauseRunawayLoop(ctx);
   await testFunctionBreakpointStop(ctx);
@@ -920,8 +998,9 @@ async function testAsyncAndCoroutines(ctx) {
   ctx.out = "";
   ctx.telnet.write("eval \"/clone/dap_fixture\"->make_gate()\r\n");
   await waitFor(() => ctx.out.includes("Result"), 10000);
+  ctx.out = "";
   ctx.telnet.write("eval \"/clone/dap_fixture\"->parked_waiter(21)\r\n");
-  await sleep(500);
+  await waitFor(() => ctx.out.includes("Result"), 10000);
   c.clearMsgs();
   await c.request("pause", { threadId: 1 });
   ctx.telnet.write("eval return 1\r\n");
@@ -936,9 +1015,9 @@ async function testAsyncAndCoroutines(ctx) {
   await c.request("continue", { threadId: 1 });
   ctx.out = "";
   ctx.telnet.write("eval \"/clone/dap_fixture\"->open_gate()\r\n");
-  await sleep(500);
-  ctx.telnet.write("eval return \"/clone/dap_fixture\"->query_parked_result()\r\n");
-  check("the write took effect when it resumed", await waitFor(() => ctx.out.includes("Result = 99"), 10000), ctx.out.slice(-200));
+  await waitFor(() => ctx.out.includes("Result"), 10000);
+  const resumed99 = await pollParkedResult99(ctx);
+  check("the write took effect when it resumed", resumed99, ctx.out.slice(-200));
 }
 
 async function testDisconnectSafety(ctx, drvState, port) {
@@ -949,15 +1028,23 @@ async function testDisconnectSafety(ctx, drvState, port) {
   const pausedEvt = await waitEvent(c, "stopped", 10000);
   check("pause stops the VM", Boolean(pausedEvt));
 
+  const logOffset = drvState.log.length;
   c.transport.close();
-  await sleep(1000);
-  check("driver notices the killed client", drvState.log.includes("Debugger: client connection closed."));
+  const closedLogged = await waitFor(
+    () => drvState.log.slice(logOffset).includes("Debugger: client connection closed."),
+    5000
+  );
+  check("driver notices the killed client", closedLogged);
+
+  ctx.out = "";
+  ctx.telnet.write("eval return 123 + 456\r\n");
+  const telnetResumed = await waitFor(() => ctx.out.includes("Result = 579"), 10000);
 
   const c2 = new DapClient(await connectTCP(port));
   const init2 = await c2.request("initialize", {});
   const attach2 = await c2.request("attach", { token: DEBUGGER_PASSWORD });
   await c2.request("setBreakpoints", { source: { path: "/single/master.c" }, breakpoints: [] });
-  check("mud is not frozen after client death", init2.success && attach2.success && drvState.log.includes("Initializations complete"));
+  check("mud is not frozen after client death", isWorldResumedOk(telnetResumed, init2, attach2), ctx.out.slice(-200));
 
   await c2.request("disconnect", {});
   c2.transport.close();

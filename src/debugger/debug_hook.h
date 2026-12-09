@@ -14,7 +14,6 @@
 
 #include <cstdint>
 
-struct object_t;
 struct program_t;
 struct svalue_t;
 

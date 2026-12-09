@@ -30,7 +30,6 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
-#include <cstring>
 #include <string_view>
 
 #include "debugger/debugger.h"
@@ -278,11 +277,14 @@ void on_accept(struct evconnlistener* /*listener*/, evutil_socket_t fd, struct s
       evutil_closesocket(fd);
       return;
     }
+    fd = -1;  // owned by `bev` via BEV_OPT_CLOSE_ON_FREE from here on
     bufferevent_setcb(bev, on_read, on_write, on_event, nullptr);
     bufferevent_enable(bev, EV_READ | EV_WRITE);
     on_client_established(bev, peer);
   } catch (...) {
-    evutil_closesocket(fd);
+    if (fd >= 0) {
+      evutil_closesocket(fd);
+    }
   }
 }
 

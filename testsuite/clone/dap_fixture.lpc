@@ -4,7 +4,7 @@
 // the marker comments, so lines may move freely.
 
 int stop;  // spin() runs until a debugger sets this (dap-smoke: setVariable)
-private int secret = 7;  // a debugger expression may read privates
+private int secret = 7;  // private global tested via hover inspection
 int *dbg_arr = ({ 10, 20, 30 });
 mapping dbg_map = ([ "k": 77 ]);
 
@@ -22,9 +22,21 @@ void boom() {
   error("dap-smoke boom\n");  // DAP_BOOM_LINE
 }
 
+int caught_boom() {
+  catch(error("dap-smoke caught\n"));
+  return 1;
+}
+
+int check_attached_and_break() {
+  int att = debugger_attached();
+  debug_break();  // DAP_DEBUG_BREAK_LINE
+  return att;     // DAP_DEBUG_BREAK_RETURN
+}
+
 int spin() {
   int i;
   stop = 0;
+  write("DAP_SPIN_STARTED\n");
   while (!stop) {  // DAP_SPIN_LINE
     i++;
   }

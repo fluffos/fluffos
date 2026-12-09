@@ -7,12 +7,15 @@
 #include <event2/listener.h>
 #include <event2/util.h>
 
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <thread>
 #ifndef _WIN32
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -32,6 +35,7 @@
 #include "vm/internal/base/value.h"
 #include "vm/internal/base/vm_stack.h"
 #include "vm/internal/eval_limit.h"
+#include "vm/internal/hooks.h"
 #include "vm/internal/simulate.h"
 
 #include "debugger/debug_hook.h"
@@ -40,40 +44,76 @@
 class DebuggerTest : public ::testing::Test {
  public:
   static void SetUpTestSuite() {
-    chdir(TESTSUITE_DIR);
+    ASSERT_EQ(chdir(TESTSUITE_DIR), 0);
     init_main("etc/config.test");
     vm_start();
   }
 
  protected:
+  static void ResetSession() {
+    auto& s = dbg::g_session;
+    dbg::breakpoints_clear_all();
+    s.bps.clear();
+    s.fbps.clear();
+    s.fbps_by_fn.clear();
+    s.handles.clear();
+    s.handle_dedup.clear();
+    s.local_root.clear();
+    s.source_refs.clear();
+    s.ref_sources.clear();
+    s.next_source_ref = 1;
+    s.disasm_cache.clear();
+    s.prog_ids.clear();
+    s.id_progs.clear();
+    s.coro_tids.clear();
+    s.tid_coros.clear();
+    s.client_supports_invalidated = false;
+    s.attached = false;
+    s.authed = false;
+    s.stopped = false;
+    s.stopped_post_fetch = false;
+    s.resume = false;
+    s.in_hook = false;
+    s.in_error_hook = false;
+    s.pause_pending = false;
+    s.pause_reason = nullptr;
+    s.pause_desc = nullptr;
+    s.step_mode = dbg::StepMode::kNone;
+    s.step_await_coro = 0;
+    s.step_await_mode = dbg::StepMode::kNone;
+    s.step_depth = 0;
+    s.step_file.clear();
+    s.step_line = 0;
+    s.step_instruction = false;
+    dbg::invalidate_step_run_cache();
+    dbg::invalidate_step_depth_cache();
+    dbg::invalidate_bp_cache();
+    s.pre_auth_msgs = 0;
+    s.bad_msgs_logged = 0;
+    s.bad_token_by_ip.clear();
+    s.outq.clear();
+    s.inbuf.clear();
+    s.frame_state = {};
+    s.pending_close = false;
+    s.force_close = false;
+    s.pending_close_since_ms = 0;
+    s.connect_time_ms = 0;
+    s.client_addr.clear();
+    s.break_uncaught = false;
+    s.break_all = false;
+    s.last_error.clear();
+    s.last_error_caught = false;
+    dbg::release_displaced();
+    dbg::update_flags();
+  }
+
   void SetUp() override {
     clear_state();
-    dbg::breakpoints_clear_all();
-    dbg::g_session.bps.clear();
-    dbg::g_session.handles.clear();
-    dbg::g_session.handle_dedup.clear();
-    dbg::g_session.local_root.clear();
-    dbg::g_session.source_refs.clear();
-    dbg::g_session.ref_sources.clear();
-    dbg::g_session.next_source_ref = 1;
-    dbg::g_session.disasm_cache.clear();
-    dbg::g_session.client_supports_invalidated = false;
+    ResetSession();
   }
 
   void TearDown() override {
-    dbg::breakpoints_clear_all();
-    dbg::g_session.handles.clear();
-    dbg::g_session.handle_dedup.clear();
-    dbg::g_session.local_root.clear();
-    dbg::g_session.source_refs.clear();
-    dbg::g_session.ref_sources.clear();
-    dbg::g_session.next_source_ref = 1;
-    dbg::g_session.disasm_cache.clear();
-    dbg::g_session.client_supports_invalidated = false;
-    bool const was_attached = dbg::g_session.attached;
-    dbg::g_session.attached = false;
-    dbg::release_displaced();
-    dbg::g_session.attached = was_attached;
+    ResetSession();
     clear_state();
   }
 
@@ -366,6 +406,7 @@ TEST_F(DebuggerTest, ProgramFreeInvalidatesItsBreakpointAddresses) {
 // given a line here.
 TEST_F(DebuggerTest, BreakpointInsideIncludedHeaderFileResolves) {
   const char* header_path = "data/dbgtest_header_probe.h";
+  DEFER { std::remove(header_path); };
   {
     std::ofstream out(header_path);
     ASSERT_TRUE(out.good());
@@ -402,6 +443,7 @@ TEST_F(DebuggerTest, BreakpointInsideIncludedHeaderFileResolves) {
 // and the breakpoint snaps further down.
 TEST_F(DebuggerTest, HotReloadReportsABreakpointWhoseLineMoved) {
   const char* file = "data/dbgtest_reload.lpc";
+  DEFER { std::remove(file); };
   {
     std::ofstream out(file);
     ASSERT_TRUE(out.good());
@@ -526,6 +568,7 @@ TEST_F(DebuggerTest, StepWaitingOnACoroutineEndsWhenItIsFreed) {
 // (if anything) is inside.
 TEST_F(DebuggerTest, BreakpointOnImplicitReturnHeaderFunctionResolves) {
   const char* header_path = "data/dbgtest_header_probe2.h";
+  DEFER { std::remove(header_path); };
   {
     std::ofstream out(header_path);
     ASSERT_TRUE(out.good());
@@ -1195,7 +1238,7 @@ TEST_F(DebuggerTest, ReadMudlibFileReturnsRealContentAndRejectsTraversal) {
   EXPECT_FALSE(err2.empty());
 }
 
-// Optional mudlib-side veto at attach (docs/apply/master/valid_debugger.md,
+// Default-deny mudlib gate at attach (docs/apply/master/valid_debugger.md,
 // DESIGN.md's security model, item D8). No live transport is needed to
 // exercise this: dispatch_message() is the exact entry point the real
 // TCP transport calls into (transport_tcp.cc's on_read() handler), and
@@ -1434,6 +1477,10 @@ TEST_F(DebuggerTest, DeeplyNestedArgumentsDoesNotOverflowStack) {
 TEST_F(DebuggerTest, FunctionBreakpointsBindToDefiningProgramsAndWaitForLoads) {
   const char* base_file = "data/dbgtest_fb_base.lpc";
   const char* child_file = "data/dbgtest_fb_child.lpc";
+  DEFER {
+    std::remove(child_file);
+    std::remove(base_file);
+  };
   {
     std::ofstream b(base_file);
     b << "int foo() { return 1; }\n";
@@ -2217,6 +2264,7 @@ TEST_F(DebuggerTest, DebuggerTickPreservesPendingCloseWithinTimeoutAndCapsIt) {
 
 TEST_F(DebuggerTest, ShadowedGlobalsResolveToDerivedInHoverAndSetVariable) {
   const char* pfile = "data/dbgtest_shadow_parent.lpc";
+  DEFER { std::remove(pfile); };
   {
     std::ofstream out(pfile);
     ASSERT_TRUE(out.good());
@@ -2676,6 +2724,10 @@ TEST_F(DebuggerTest, StepClearsOnUncaughtErrorAndTopLevelFunptr) {
 TEST_F(DebuggerTest, RecompileObjectBindsNewGenerationWhenLinesMoveDownWithSurvivingOldProg) {
   const char* bfile = "data/dbgtest_gen_base.lpc";
   const char* cfile = "data/dbgtest_gen_child.lpc";
+  DEFER {
+    std::remove(bfile);
+    std::remove(cfile);
+  };
   {
     std::ofstream out(bfile);
     ASSERT_TRUE(out.good());
@@ -2775,6 +2827,10 @@ TEST_F(DebuggerTest, RecompileObjectBindsNewGenerationWhenLinesMoveDownWithSurvi
 TEST_F(DebuggerTest, InheritedPrivateVariableDoesNotShadowInheritedPublic) {
   const char* pfile = "data/dbgtest_pub_base.lpc";
   const char* mfile = "data/dbgtest_priv_mix.lpc";
+  DEFER {
+    std::remove(pfile);
+    std::remove(mfile);
+  };
   {
     std::ofstream out(pfile);
     ASSERT_TRUE(out.good());
@@ -3078,14 +3134,22 @@ TEST_F(DebuggerTest, BreakpointCapsAndCompilerHardening) {
   EXPECT_TRUE(dbg::g_session.bp_addrs.empty());
 
   dbg::djson sfb = dbg::set_function_breakpoints_request(
-      {{"breakpoints",
-        dbg::djson::array({{{"name", too_long_fn}}, {{"name", "bump"}, {"condition", "1"}}})}});
-  ASSERT_EQ(sfb["breakpoints"].size(), 2u);
+      {{"breakpoints", dbg::djson::array({{{"name", too_long_fn}},
+                                          {{"name", "bump"}, {"condition", "1"}},
+                                          {{"name", "::bump"}},
+                                          {{"name", "/::bump"}}})}});
+  ASSERT_EQ(sfb["breakpoints"].size(), 4u);
   EXPECT_FALSE(sfb["breakpoints"][0]["verified"].get<bool>());
   EXPECT_FALSE(sfb["breakpoints"][1]["verified"].get<bool>());
   EXPECT_NE(sfb["breakpoints"][1]["message"].get<std::string>().find("disabled"), std::string::npos);
-  ASSERT_EQ(dbg::g_session.fbps.size(), 2u);
-  EXPECT_TRUE(dbg::g_session.fbps[0].name.empty());
+  EXPECT_FALSE(sfb["breakpoints"][2]["verified"].get<bool>());
+  EXPECT_NE(sfb["breakpoints"][2]["message"].get<std::string>().find("path::function"),
+            std::string::npos);
+  EXPECT_FALSE(sfb["breakpoints"][3]["verified"].get<bool>());
+  EXPECT_NE(sfb["breakpoints"][3]["message"].get<std::string>().find("path::function"),
+            std::string::npos);
+  ASSERT_EQ(dbg::g_session.fbps.size(), 4u);
+  EXPECT_TRUE(dbg::g_session.fbps[0].fn.empty());
   EXPECT_TRUE(dbg::g_session.fbps_by_fn.empty());
 
   size_t const bps_before_path_caps = dbg::g_session.bps.size();
@@ -3997,4 +4061,624 @@ TEST_F(DebuggerTest, EvalConditionsAndLogpointsAreDisabled) {
   EXPECT_NE(fbp["breakpoints"][0]["message"].get<std::string>().find("disabled"), std::string::npos);
   EXPECT_TRUE(s.bp_addrs.empty());
   EXPECT_TRUE(s.fbps_by_fn.empty());
+}
+
+TEST_F(DebuggerTest, DisassembleForeachGlobalAndZeroFuncProgram) {
+  object_t* ob = LoadFixture(
+      "int g_item;\n"
+      "mixed g_key;\n"
+      "mixed g_val;\n"
+      "int sum_arr(int *a) {\n"
+      "  int s = 0;\n"
+      "  foreach (g_item in a) {\n"
+      "    s += g_item;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "int sum_map(mapping m) {\n"
+      "  int s = 0;\n"
+      "  foreach (g_key, g_val in m) {\n"
+      "    s++;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n",
+      "dbgtest_disasm_foreach_global");
+  ASSERT_NE(ob, nullptr);
+  ASSERT_NE(ob->prog, nullptr);
+
+  std::vector<DisasmRow> rows = disassemble_program_rows_vec(ob->prog);
+  int arr_global = 0;
+  int map_global = 0;
+  for (const auto& r : rows) {
+    EXPECT_EQ(r.operands.find("<truncated>"), std::string::npos)
+        << r.mnemonic << " " << r.operands;
+    if (r.mnemonic == "foreach") {
+      if (r.operands.find("(array | string) global ") != std::string::npos) {
+        arr_global++;
+      } else if (r.operands.find("(mapping) global ") != std::string::npos) {
+        map_global++;
+      }
+    }
+  }
+  EXPECT_EQ(arr_global, 1);
+  EXPECT_EQ(map_global, 1);
+
+  dbg::djson j = dump_prog_json(ob->prog, 1 | 2);
+  ASSERT_FALSE(j.is_null());
+  ASSERT_TRUE(j.contains("programs"));
+
+  object_t* zero = LoadFixture("int only_uninit;\n", "dbgtest_zero_funcs");
+  ASSERT_NE(zero, nullptr);
+  ASSERT_NE(zero->prog, nullptr);
+  EXPECT_EQ(zero->prog->num_functions_defined, 0);
+  std::vector<DisasmRow> zrows = disassemble_program_rows_vec(zero->prog);
+  EXPECT_TRUE(zrows.empty());
+  dbg::djson zj = dump_prog_json(zero->prog, 1 | 2);
+  EXPECT_TRUE(zj.contains("programs"));
+
+  for (const std::string& bad_ref :
+       {std::string(" 0x100000000"), std::string("+0x100000000"), std::string("-0x100000000"),
+        std::string("0x100000000\0x", 13)}) {
+    std::string err;
+    dbg::djson bad = dbg::disassemble_request(
+        {{"memoryReference", bad_ref}, {"offset", 0}, {"instructionCount", 1}}, err);
+    EXPECT_TRUE(bad.is_null());
+    EXPECT_EQ(err, "bad memoryReference");
+  }
+}
+
+TEST_F(DebuggerTest, UnnamedFunctionParameterFallsBackToArgIndex) {
+  auto saved_port = CONFIG_INT(__RC_DEBUGGER_PORT__);
+  CONFIG_INT(__RC_DEBUGGER_PORT__) = 4711;
+  DEFER { CONFIG_INT(__RC_DEBUGGER_PORT__) = saved_port; };
+
+  program_t* prog = compile_file("int take_second(int, int y) { return y; }\n",
+                                 "dbgtest_unnamed_param");
+  ASSERT_NE(prog, nullptr);
+  DEFER { deallocate_program(prog); };
+
+  function_t* fn = find_function(prog, "take_second");
+  ASSERT_NE(fn, nullptr);
+  ASSERT_EQ(fn->num_arg, 2);
+  EXPECT_EQ(local_name_str(prog, fn, 0), "");
+  EXPECT_EQ(local_name_str(prog, fn, 1), "y");
+
+  // Also verify inspect.cc falls back to "arg0" for the unnamed slot.
+  control_stack_t* saved_csp = csp;
+  svalue_t* saved_sp = sp;
+  svalue_t* saved_fp = fp;
+  program_t* saved_prog = current_prog;
+  char* saved_pc = pc;
+  DEFER {
+    csp = saved_csp;
+    sp = saved_sp;
+    fp = saved_fp;
+    current_prog = saved_prog;
+    pc = saved_pc;
+    dbg::g_session.handles.clear();
+  };
+
+  sp = start_of_stack;
+  sp->type = T_NUMBER;
+  sp->subtype = 0;
+  sp->u.number = 11;
+  STACK_INC;
+  sp->type = T_NUMBER;
+  sp->subtype = 0;
+  sp->u.number = 22;
+  fp = start_of_stack;
+  csp = control_stack;
+  csp->framekind = FRAME_FUNCTION;
+  csp->fr.table_index = static_cast<long>(fn - prog->function_table);
+  csp->ob = nullptr;
+  csp->prog = prog;
+  csp->fp = fp;
+  csp->num_local_variables = fn->num_arg + fn->num_local;
+  current_prog = prog;
+  pc = prog->program + fn->address;
+
+  dbg::djson scopes = dbg::build_scopes(0);
+  int args_ref = 0;
+  for (const auto& sc : scopes["scopes"]) {
+    if (sc["name"] == "Arguments") {
+      args_ref = sc["variablesReference"].get<int>();
+    }
+  }
+  ASSERT_GT(args_ref, 0) << scopes.dump();
+  dbg::djson vars = dbg::build_variables(args_ref, 0, 10);
+  ASSERT_EQ(vars["variables"].size(), 2u) << vars.dump();
+  EXPECT_EQ(vars["variables"][0]["name"].get<std::string>(), "arg0");
+  EXPECT_EQ(vars["variables"][0]["value"].get<std::string>(), "11");
+  EXPECT_EQ(vars["variables"][1]["name"].get<std::string>(), "y");
+  EXPECT_EQ(vars["variables"][1]["value"].get<std::string>(), "22");
+}
+
+#ifndef _WIN32
+TEST_F(DebuggerTest, SteppingAcrossActiveLpcHookDoesNotStopOrCancel) {
+  auto& s = dbg::g_session;
+  ASSERT_TRUE(dbg::transport_init({0, "127.0.0.1", true}));
+  ASSERT_FALSE(s.listeners.empty());
+
+  evutil_socket_t lfd = evconnlistener_get_fd(s.listeners[0]);
+  ASSERT_NE(lfd, -1);
+  struct sockaddr_in sin{};
+  socklen_t slen = sizeof(sin);
+  ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
+
+  evutil_socket_t cfd = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_NE(cfd, -1);
+  DEFER {
+    hooks_clear();
+    dbg::breakpoints_clear_all();
+    dbg::detach_client(true);
+    dbg::transport_shutdown();
+    if (cfd != -1) {
+      evutil_closesocket(cfd);
+    }
+    s.outq.clear();
+  };
+
+  struct sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = sin.sin_port;
+  dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(connect(cfd, reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst)), 0);
+
+  for (int i = 0; i < 50 && !s.client; i++) {
+    dbg::transport_pump();
+    if (!s.client) {
+      usleep(1000);
+    }
+  }
+  ASSERT_NE(s.client, nullptr);
+
+  object_t* ob = LoadFixture(
+      "#include <hooks.h>\n"
+      "int hook_calls;\n"
+      "mixed on_time_hook(int id, object actor, object caller, object target, string fn, mixed *args) {\n"
+      "  hook_calls++;\n"
+      "  return 0;\n"
+      "}\n"
+      "void arm() {\n"
+      "  hook_attach(\"efun:time\", (: on_time_hook :), ([ \"label\": \"dbg_step_hook\" ]), HOOK_BEFORE);\n"
+      "}\n"
+      "int run_stepped() {\n"
+      "  int a = time();\n"                // line 11
+      "  int b = 42 + (a < 0 ? 1 : 0);\n"  // line 12
+      "  return b;\n"                      // line 13
+      "}\n",
+      "dbgtest_step_hook", /*callcreate=*/true);
+  ASSERT_NE(ob, nullptr);
+
+  s.attached = true;
+  s.authed = true;
+  dbg::djson bres = dbg::set_breakpoints_request(
+      {{"source", {{"path", "/dbgtest_step_hook"}}},
+       {"breakpoints", dbg::djson::array({{{"line", 11}}})}});
+  ASSERT_EQ(bres["breakpoints"].size(), 1u);
+  ASSERT_TRUE(bres["breakpoints"][0]["verified"].get<bool>()) << bres.dump();
+  dbg::update_flags();
+
+  vm::CallResult arm_res = vm::Call().safe_apply("arm", ob, ORIGIN_DRIVER);
+  ASSERT_TRUE(arm_res.ok());
+
+  int stop_count = 0;
+  std::string first_stop_reason;
+  std::string second_stop_reason;
+  std::string second_top_func;
+  int second_top_line = 0;
+
+  std::string rx_buf;
+  auto read_msg = [&](int timeout_ms, dbg::djson& out) -> bool {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+      size_t const hdr_end = rx_buf.find("\r\n\r\n");
+      if (hdr_end != std::string::npos) {
+        size_t cl = 0;
+        std::string const hdr = rx_buf.substr(0, hdr_end);
+        size_t const p = hdr.find("Content-Length:");
+        if (p != std::string::npos) {
+          cl = static_cast<size_t>(std::strtoull(hdr.c_str() + p + 15, nullptr, 10));
+        }
+        if (rx_buf.size() >= hdr_end + 4 + cl) {
+          std::string const body = rx_buf.substr(hdr_end + 4, cl);
+          rx_buf.erase(0, hdr_end + 4 + cl);
+          out = dbg::djson::parse(body, nullptr, false);
+          return !out.is_discarded();
+        }
+      }
+      auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        return false;
+      }
+      int const rem_ms = static_cast<int>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+      struct pollfd pfd{cfd, POLLIN, 0};
+      int const pr = poll(&pfd, 1, rem_ms > 0 ? rem_ms : 1);
+      if (pr <= 0) {
+        return false;
+      }
+      char tmp[4096];
+      ssize_t const n = recv(cfd, tmp, sizeof(tmp), 0);
+      if (n <= 0) {
+        return false;
+      }
+      rx_buf.append(tmp, static_cast<size_t>(n));
+    }
+  };
+
+  int next_seq = 1;
+  auto send_req = [&](const std::string& cmd, const dbg::djson& arguments) {
+    dbg::djson req = {
+        {"type", "request"}, {"seq", next_seq++}, {"command", cmd}, {"arguments", arguments}};
+    std::string const body = req.dump();
+    std::string const wire = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    size_t off = 0;
+    while (off < wire.size()) {
+      ssize_t const n = send(cfd, wire.data() + off, wire.size() - off, 0);
+      if (n <= 0) {
+        break;
+      }
+      off += static_cast<size_t>(n);
+    }
+  };
+
+  std::thread client_thr([&]() {
+    for (int iter = 0; iter < 32; iter++) {
+      dbg::djson msg;
+      if (!read_msg(5000, msg)) {
+        break;
+      }
+      std::string const mtype = msg.value("type", "");
+      if (mtype == "event" && msg.value("event", "") == "stopped") {
+        stop_count++;
+        std::string const reason = msg["body"].value("reason", "");
+        if (stop_count == 1) {
+          first_stop_reason = reason;
+          send_req("next", {{"threadId", 1}});
+        } else if (stop_count == 2) {
+          second_stop_reason = reason;
+          send_req("stackTrace", {{"threadId", 1}, {"startFrame", 0}, {"levels", 5}});
+        } else {
+          send_req("continue", {{"threadId", 1}});
+        }
+      } else if (mtype == "response" && msg.value("command", "") == "stackTrace" &&
+                 msg.value("success", false)) {
+        const auto& frames = msg["body"]["stackFrames"];
+        if (frames.is_array() && !frames.empty()) {
+          second_top_func = frames[0].value("name", "");
+          second_top_line = frames[0].value("line", 0);
+        }
+        send_req("continue", {{"threadId", 1}});
+        break;
+      }
+    }
+  });
+
+  vm::CallResult run_res = vm::Call().safe_apply("run_stepped", ob, ORIGIN_DRIVER);
+  client_thr.join();
+
+  ASSERT_TRUE(run_res.is(T_NUMBER));
+  EXPECT_EQ(run_res->u.number, 42);
+  svalue_t* hc = fixture_global(ob, "hook_calls");
+  ASSERT_NE(hc, nullptr);
+  EXPECT_GE(hc->u.number, 1);
+  EXPECT_EQ(stop_count, 2);
+  EXPECT_EQ(first_stop_reason, "breakpoint");
+  EXPECT_EQ(second_stop_reason, "step");
+  EXPECT_EQ(second_top_func, "run_stepped (/dbgtest_step_hook)");
+  EXPECT_EQ(second_top_line, 12);
+}
+#endif
+
+TEST_F(DebuggerTest, PipelinedRunControlPreservesPauseAndRejectsDuplicateResume) {
+  auto& s = dbg::g_session;
+  s.attached = true;
+  s.authed = true;
+  s.stopped = true;
+  s.resume = false;
+  s.pause_pending = false;
+  s.step_mode = dbg::StepMode::kNone;
+
+  auto call = [&](const std::string& cmd, const std::string& args_json) -> dbg::djson {
+    s.outq.clear();
+    dbg::dispatch_message(R"({"type":"request","seq":1,"command":")" + cmd +
+                          R"(","arguments":)" + args_json + "}");
+    EXPECT_FALSE(s.outq.empty()) << cmd;
+    return s.outq.empty() ? dbg::djson() : dbg::djson::parse(s.outq.back());
+  };
+
+  dbg::djson c1 = call("continue", R"({"threadId":1})");
+  ASSERT_TRUE(c1["success"].get<bool>()) << c1.dump();
+  EXPECT_TRUE(s.resume);
+
+  dbg::djson p = call("pause", R"({"threadId":1})");
+  ASSERT_TRUE(p["success"].get<bool>()) << p.dump();
+  EXPECT_TRUE(s.pause_pending);
+  EXPECT_TRUE(g_lpc_debug_flags & LPC_DEBUG_PAUSE_ARMED);
+
+  for (const char* dup_cmd : {"next", "stepIn", "stepOut", "continue"}) {
+    dbg::djson r = call(dup_cmd, R"({"threadId":1})");
+    EXPECT_FALSE(r["success"].get<bool>()) << dup_cmd << " " << r.dump();
+    EXPECT_EQ(r["message"].get<std::string>(), "not stopped");
+    EXPECT_EQ(s.step_mode, dbg::StepMode::kNone);
+  }
+}
+
+TEST_F(DebuggerTest, HeaderBreakpointsLeadingSlashRecompileInitAndReplaceProgram) {
+  // Part A: leading-slash header in file_info & moved header line during recompile_object()
+  const char* hfile = "data/dbgtest_hdr_recomp.h";
+  const char* lfile = "data/dbgtest_hdr_recomp_host.lpc";
+  object_t* host = nullptr;
+  DEFER {
+    if (host && !(host->flags & O_DESTRUCTED)) {
+      error_context_t econ{};
+      save_context(&econ);
+      try {
+        destruct_object(host);
+        remove_destructed_objects();
+      } catch (...) {
+        restore_context(&econ);
+      }
+      pop_context(&econ);
+    }
+    std::remove(hfile);
+    std::remove(lfile);
+  };
+  {
+    std::ofstream hout(hfile);
+    ASSERT_TRUE(hout.good());
+    hout << "int hdr_val() {\n  return 1;\n}\n";
+    std::ofstream lout(lfile);
+    ASSERT_TRUE(lout.good());
+    lout << "#include \"/data/dbgtest_hdr_recomp.h\"\nint g = hdr_val();\n";
+  }
+
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      host = load_object("/data/dbgtest_hdr_recomp_host", 1);
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+  }
+  ASSERT_NE(host, nullptr);
+
+  dbg::djson b1 = dbg::set_breakpoints_request(
+      {{"source", {{"path", "/data/dbgtest_hdr_recomp.h"}}},
+       {"breakpoints", dbg::djson::array({{{"line", 2}}})}});
+  ASSERT_EQ(b1["breakpoints"].size(), 1u);
+  EXPECT_TRUE(b1["breakpoints"][0]["verified"].get<bool>()) << b1.dump();
+  EXPECT_EQ(b1["breakpoints"][0]["line"].get<int>(), 2);
+  int const hdr_bp_id = b1["breakpoints"][0]["id"].get<int>();
+
+  {
+    std::ofstream hout(hfile);
+    ASSERT_TRUE(hout.good());
+    hout << "\n\nint hdr_val() {\n  return 1;\n}\n";
+  }
+  dbg::g_session.attached = true;
+  dbg::g_session.outq.clear();
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      recompile_object(host);
+    } catch (...) {
+      restore_context(&econ);
+      ADD_FAILURE() << "recompile_object failed";
+    }
+    pop_context(&econ);
+  }
+  auto& hbps = dbg::g_session.bps["data/dbgtest_hdr_recomp.h"];
+  ASSERT_EQ(hbps.size(), 1u);
+  EXPECT_TRUE(hbps[0].verified);
+  EXPECT_EQ(hbps[0].actual_line, 4);
+  EXPECT_FALSE(dbg::g_session.bp_addrs.empty());
+  int moved_line = 0;
+  for (const auto& text : dbg::g_session.outq) {
+    dbg::djson m = dbg::djson::parse(text, nullptr, false);
+    if (m.is_object() && m.value("event", "") == "breakpoint" &&
+        m["body"]["breakpoint"]["id"] == hdr_bp_id) {
+      moved_line = m["body"]["breakpoint"]["line"].get<int>();
+    }
+  }
+  EXPECT_EQ(moved_line, 4);
+  dbg::g_session.outq.clear();
+
+  // Part B: replace_program() swaps child->prog to base->prog; freeing child's old prog must
+  // mark child's source breakpoint unverified rather than mistaking base for child.
+  const char* rp_base = "data/dbgtest_rp_base.lpc";
+  const char* rp_child = "data/dbgtest_rp_child.lpc";
+  object_t* bob = nullptr;
+  object_t* cob = nullptr;
+  DEFER {
+    for (object_t* o : {cob, bob}) {
+      if (o && !(o->flags & O_DESTRUCTED)) {
+        error_context_t econ{};
+        save_context(&econ);
+        try {
+          destruct_object(o);
+        } catch (...) {
+          restore_context(&econ);
+        }
+        pop_context(&econ);
+      }
+    }
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      remove_destructed_objects();
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+    std::remove(rp_child);
+    std::remove(rp_base);
+  };
+  {
+    std::ofstream bout(rp_base);
+    ASSERT_TRUE(bout.good());
+    bout << "int base_fn() { return 7; }\n";
+    std::ofstream cout(rp_child);
+    ASSERT_TRUE(cout.good());
+    cout << "inherit \"/data/dbgtest_rp_base\";\n"
+            "int child_only_var;\n"
+            "void create() {\n"
+            "  replace_program(\"/data/dbgtest_rp_base\");\n"
+            "}\n";
+  }
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      bob = load_object("/data/dbgtest_rp_base", 1);
+      cob = load_object("/data/dbgtest_rp_child", 1);
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+  }
+  ASSERT_NE(bob, nullptr);
+  ASSERT_NE(cob, nullptr);
+
+  dbg::djson rpb = dbg::set_breakpoints_request(
+      {{"source", {{"path", "/data/dbgtest_rp_child.lpc"}}},
+       {"breakpoints", dbg::djson::array({{{"line", 4}}})}});
+  ASSERT_EQ(rpb["breakpoints"].size(), 1u);
+  EXPECT_TRUE(rpb["breakpoints"][0]["verified"].get<bool>()) << rpb.dump();
+
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      remove_destructed_objects();
+    } catch (...) {
+      restore_context(&econ);
+    }
+    pop_context(&econ);
+  }
+  ASSERT_STREQ(cob->prog->filename, "data/dbgtest_rp_base.lpc");
+  auto& cbps = dbg::g_session.bps["data/dbgtest_rp_child"];
+  ASSERT_EQ(cbps.size(), 1u);
+  EXPECT_FALSE(cbps[0].verified);
+}
+
+TEST_F(DebuggerTest, SetVariableRefusesInflightLvalueAndAllowsForeach) {
+  object_t* ob = LoadFixture("int x = 1;\n", "dbgtest_lvalue_foreach", /*callcreate=*/true);
+  ASSERT_NE(ob, nullptr);
+  svalue_t* slot = fixture_global(ob, "x");
+  ASSERT_NE(slot, nullptr);
+  ASSERT_EQ(slot->type, T_NUMBER);
+  ASSERT_EQ(slot->u.number, 1);
+
+  dbg::g_session.handles.push_back({dbg::VarHandle::kObject, 0, ob});
+  int const href = dbg::kHandleBase + static_cast<int>(dbg::g_session.handles.size()) - 1;
+
+  svalue_t* saved_sp = sp;
+  DEFER {
+    sp = saved_sp;
+    dbg::g_session.handles.clear();
+  };
+
+  sp = start_of_stack;
+  STACK_INC;
+  sp->type = T_LVALUE;
+  sp->subtype = 0;
+  sp->u.lvalue = slot;
+
+  std::string err;
+  dbg::djson blocked =
+      dbg::set_variable_request({{"variablesReference", href}, {"name", "x"}, {"value", "42"}}, err);
+  EXPECT_TRUE(blocked.is_null());
+  EXPECT_NE(err.find("lvalue"), std::string::npos);
+  EXPECT_EQ(slot->u.number, 1);
+
+  err.clear();
+  sp->subtype = LVALUE_FOREACH;
+  dbg::djson allowed =
+      dbg::set_variable_request({{"variablesReference", href}, {"name", "x"}, {"value", "42"}}, err);
+  EXPECT_FALSE(allowed.is_null()) << err;
+  EXPECT_EQ(slot->u.number, 42);
+}
+
+TEST_F(DebuggerTest, NonLoopbackBindRefusedWithoutPasswordAndAuthTimeoutThrottles) {
+  auto& s = dbg::g_session;
+  EXPECT_FALSE(dbg::transport_init({0, "0.0.0.0", /*require_loopback=*/true}));
+  EXPECT_TRUE(s.listeners.empty());
+
+  int const saved_port = CONFIG_INT(__RC_DEBUGGER_PORT__);
+  char* const saved_addr = CONFIG_STR(__RC_DEBUGGER_ADDRESS__);
+  char* const saved_pw = CONFIG_STR(__RC_DEBUGGER_PASSWORD__);
+  static char nonloop_addr[] = "0.0.0.0";
+  static char empty_pw[] = "";
+  DEFER {
+    if (s.enabled) {
+      lpc_debugger_shutdown();
+    }
+    CONFIG_INT(__RC_DEBUGGER_PORT__) = saved_port;
+    CONFIG_STR(__RC_DEBUGGER_ADDRESS__) = saved_addr;
+    CONFIG_STR(__RC_DEBUGGER_PASSWORD__) = saved_pw;
+  };
+  CONFIG_INT(__RC_DEBUGGER_PORT__) = 47119;
+  CONFIG_STR(__RC_DEBUGGER_ADDRESS__) = nonloop_addr;
+  CONFIG_STR(__RC_DEBUGGER_PASSWORD__) = empty_pw;
+  lpc_debugger_init();
+  EXPECT_FALSE(s.enabled);
+
+  struct event_base* tmp_base = event_base_new();
+  ASSERT_NE(tmp_base, nullptr);
+  evutil_socket_t pair[2] = {-1, -1};
+#ifdef _WIN32
+  ASSERT_EQ(evutil_socketpair(AF_INET, SOCK_STREAM, 0, pair), 0);
+#else
+  ASSERT_EQ(evutil_socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
+#endif
+  evutil_make_socket_nonblocking(pair[0]);
+  evutil_make_socket_nonblocking(pair[1]);
+  struct bufferevent* bev = bufferevent_socket_new(tmp_base, pair[0], BEV_OPT_CLOSE_ON_FREE);
+  ASSERT_NE(bev, nullptr);
+  DEFER {
+    evutil_closesocket(pair[1]);
+    event_base_free(tmp_base);
+  };
+
+  s.client = bev;
+  s.authed = false;
+  s.pending_close = false;
+  s.client_addr = "198.51.100.7";
+  s.connect_time_ms = dbg::monotonic_ms() - (dbg::kAuthTimeoutSecs + 2) * 1000LL;
+  dbg::debugger_tick();
+  EXPECT_EQ(s.client, nullptr);
+  EXPECT_EQ(s.bad_token_by_ip.count("198.51.100.7"), 1u);
+
+  s.client_addr = "198.51.100.8";
+  s.authed = false;
+  s.pre_auth_msgs = dbg::kMaxPreAuthMsgs;
+  dbg::dispatch_message(R"({"type":"request","seq":1,"command":"threads"})");
+  EXPECT_EQ(s.bad_token_by_ip.count("198.51.100.8"), 1u);
+}
+
+TEST_F(DebuggerTest, FileListPaginatesAndReadMudlibFileWorks) {
+  dbg::djson full = dbg::build_file_list("/single");
+  ASSERT_FALSE(full.contains("error")) << full.dump();
+  ASSERT_TRUE(full.contains("files"));
+  int const total = full["total"].get<int>();
+  EXPECT_GE(total, 3);
+  EXPECT_EQ(static_cast<int>(full["files"].size()), total);
+  EXPECT_FALSE(full["truncated"].get<bool>());
+
+  dbg::djson page = dbg::build_file_list("/single", 1, 2);
+  ASSERT_FALSE(page.contains("error")) << page.dump();
+  EXPECT_EQ(page["total"].get<int>(), total);
+  ASSERT_EQ(page["files"].size(), 2u);
+  EXPECT_EQ(page["files"][0], full["files"][1]);
+  EXPECT_EQ(page["files"][1], full["files"][2]);
+
+  std::string content, err;
+  EXPECT_TRUE(dbg::read_mudlib_file("/single/master.lpc", content, err)) << err;
+  EXPECT_NE(content.find("valid_debugger"), std::string::npos);
+  EXPECT_FALSE(dbg::read_mudlib_file("/single", content, err));
 }

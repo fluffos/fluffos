@@ -10,10 +10,24 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <cwctype>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "ghc/filesystem.hpp"
 
@@ -77,12 +91,55 @@ inline int page_end(int size, int start, int count) {
 
 inline int page_start(int start) { return start < 0 ? 0 : start; }
 
+#ifdef _WIN32
+bool win32_final_path_from_handle(HANDLE h, fs::path& out) {
+  DWORD const need = GetFinalPathNameByHandleW(h, nullptr, 0, FILE_NAME_NORMALIZED);
+  if (need == 0) {
+    return false;
+  }
+  std::wstring buf(need, L'\0');
+  DWORD const got = GetFinalPathNameByHandleW(h, &buf[0], need, FILE_NAME_NORMALIZED);
+  if (got == 0 || got >= need) {
+    return false;
+  }
+  buf.resize(got);
+  std::wstring norm;
+  if (buf.compare(0, 8, L"\\\\?\\UNC\\") == 0) {
+    norm = L"\\\\" + buf.substr(8);
+  } else if (buf.compare(0, 4, L"\\\\?\\") == 0) {
+    norm = buf.substr(4);
+  } else {
+    norm = std::move(buf);
+  }
+  out = fs::path(norm);
+  return true;
+}
+
+bool win32_final_path(const fs::path& p, fs::path& out) {
+  HANDLE const h = CreateFileW(p.wstring().c_str(), 0,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  bool const ok = win32_final_path_from_handle(h, out);
+  CloseHandle(h);
+  return ok;
+}
+#endif
+
 fs::path mudlib_root_canonical() {
   std::error_code ec;
   fs::path cwd = fs::current_path(ec);
   if (ec) {
     return fs::path();
   }
+#ifdef _WIN32
+  fs::path final_root;
+  if (win32_final_path(cwd, final_root)) {
+    return final_root;
+  }
+#endif
   fs::path can = fs::canonical(cwd, ec);
   return ec ? cwd : can;
 }
@@ -94,12 +151,59 @@ bool is_within_root(const fs::path& root, const fs::path& cand) {
   auto rit = root.begin();
   auto cit = cand.begin();
   for (; rit != root.end(); ++rit, ++cit) {
-    if (cit == cand.end() || *rit != *cit) {
+    if (cit == cand.end()) {
       return false;
     }
+#ifdef _WIN32
+    std::wstring const rw = rit->wstring();
+    std::wstring const cw = cit->wstring();
+    if (rw.size() != cw.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < rw.size(); i++) {
+      if (std::towlower(rw[i]) != std::towlower(cw[i])) {
+        return false;
+      }
+    }
+#else
+    if (*rit != *cit) {
+      return false;
+    }
+#endif
   }
   return true;
 }
+
+#ifdef _WIN32
+bool is_win32_reserved_device(std::string_view comp) {
+  while (!comp.empty() && (comp.back() == ' ' || comp.back() == '.')) {
+    comp.remove_suffix(1);
+  }
+  size_t const dot = comp.find('.');
+  if (dot != std::string_view::npos) {
+    comp = comp.substr(0, dot);
+  }
+  while (!comp.empty() && comp.back() == ' ') {
+    comp.remove_suffix(1);
+  }
+  if (comp.size() < 3 || comp.size() > 4) {
+    return false;
+  }
+  char up[4];
+  for (size_t i = 0; i < comp.size(); i++) {
+    up[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(comp[i])));
+  }
+  std::string_view const u(up, comp.size());
+  if (u == "CON" || u == "PRN" || u == "AUX" || u == "NUL") {
+    return true;
+  }
+  if ((u.size() == 4) && (u.substr(0, 3) == "COM" || u.substr(0, 3) == "LPT") && u[3] >= '1' &&
+      u[3] <= '9') {
+    return true;
+  }
+  return false;
+}
+#endif
 
 bool prefix_eq(std::string_view a, std::string_view b) {
   if (a.size() != b.size()) {
@@ -325,8 +429,10 @@ void frame_func(const FrameRegs& f, std::string& name, int& num_arg, int& num_lo
     }
     case FRAME_FUNP:
       name = "<function>";
-      num_arg = f.entry->fr.funp->f.functional.num_arg;
-      num_local = f.entry->fr.funp->f.functional.num_local;
+      if (f.entry->fr.funp) {
+        num_arg = f.entry->fr.funp->f.functional.num_arg;
+        num_local = f.entry->fr.funp->f.functional.num_local;
+      }
       break;
     case FRAME_CATCH: {
       name = "catch";
@@ -867,8 +973,7 @@ bool parse_literal(const std::string& text, svalue_t& out, std::string& err) {
 
   err =
       "unsupported value syntax; only an integer, float, or double-quoted string literal is "
-      "supported here (for arrays, mappings, objects or functions, assign through the debug "
-      "console)";
+      "supported";
   return false;
 }
 
@@ -895,6 +1000,11 @@ bool sanitize_mudlib_path(const std::string& in, std::string& rel) {
     if (comp == "..") {
       return false;
     }
+#ifdef _WIN32
+    if (!comp.empty() && comp != "." && is_win32_reserved_device(comp)) {
+      return false;
+    }
+#endif
     if (!comp.empty() && comp != ".") {
       if (!cleaned.empty()) {
         cleaned += '/';
@@ -1315,40 +1425,103 @@ djson build_object_info(const std::string& name) {
   return info;
 }
 
-djson build_file_list(const std::string& path) {
+djson build_file_list(const std::string& path, int start, int count) {
+  constexpr int kMaxFileScan = 50000;
   std::string rel;
   djson entries = djson::array();
   if (!sanitize_mudlib_path(path, rel)) {
-    return djson{{"error", "invalid path"}, {"files", std::move(entries)}};
+    return djson{{"error", "invalid path"},
+                 {"files", std::move(entries)},
+                 {"total", 0},
+                 {"truncated", false}};
   }
+  if (count <= 0) {
+    count = kDefaultPage;
+  } else if (count > kMaxPage) {
+    count = kMaxPage;
+  }
+  start = page_start(start);
+  long long const hi = static_cast<long long>(start) + count;
+
   fs::path const root = mudlib_root_canonical();
   std::error_code ec;
   fs::path const req = rel.empty() ? root : (root / fs::u8path(rel));
+#ifdef _WIN32
+  fs::path canon_dir;
+  if (!win32_final_path(req, canon_dir) || !is_within_root(root, canon_dir) ||
+      !fs::is_directory(canon_dir, ec) || ec) {
+    return djson{{"error", "cannot open directory"},
+                 {"files", std::move(entries)},
+                 {"total", 0},
+                 {"truncated", false}};
+  }
+#else
   fs::path const canon_dir = fs::canonical(req, ec);
   if (ec || !is_within_root(root, canon_dir) || !fs::is_directory(canon_dir, ec)) {
-    return djson{{"error", "cannot open directory"}, {"files", std::move(entries)}};
+    return djson{{"error", "cannot open directory"},
+                 {"files", std::move(entries)},
+                 {"total", 0},
+                 {"truncated", false}};
   }
+#endif
+  int matched = 0;
+  int scanned = 0;
+  bool truncated = false;
   for (fs::directory_iterator it(canon_dir, ec); !ec && it != fs::directory_iterator();
        it.increment(ec)) {
-    std::error_code cec;
-    fs::path const target = fs::canonical(it->path(), cec);
-    if (cec || !is_within_root(root, target)) {
-      continue;  // skip broken symlinks or symlinks escaping the mudlib root
+    if (++scanned > kMaxFileScan) {
+      truncated = true;
+      break;
     }
     std::error_code sec;
-    bool const is_dir = fs::is_directory(target, sec);
+    fs::file_status st = it->symlink_status(sec);
+    if (sec) {
+      continue;
+    }
+    fs::path resolved = it->path();
+#ifdef _WIN32
+    DWORD const attrs = GetFileAttributesW(resolved.wstring().c_str());
+    bool const is_reparse =
+        (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+    if (fs::is_symlink(st) || is_reparse) {
+      if (!win32_final_path(it->path(), resolved) || !is_within_root(root, resolved)) {
+        continue;  // skip broken reparse points or links escaping the mudlib root
+      }
+      std::error_code cec;
+      st = fs::status(resolved, cec);
+      if (cec) {
+        continue;
+      }
+    }
+#else
+    if (fs::is_symlink(st)) {
+      std::error_code cec;
+      resolved = fs::canonical(it->path(), cec);
+      if (cec || !is_within_root(root, resolved)) {
+        continue;  // skip broken symlinks or symlinks escaping the mudlib root
+      }
+      st = fs::status(resolved, cec);
+      if (cec) {
+        continue;
+      }
+    }
+#endif
+    bool const is_dir = fs::is_directory(st);
     int64_t size = 0;
-    if (!is_dir && fs::is_regular_file(target, sec)) {
-      uintmax_t const fsz = fs::file_size(target, sec);
+    if (!is_dir && fs::is_regular_file(st)) {
+      uintmax_t const fsz = fs::file_size(resolved, sec);
       if (!sec && fsz <= static_cast<uintmax_t>(INT64_MAX)) {
         size = static_cast<int64_t>(fsz);
       }
     }
-    entries.push_back({{"name", it->path().filename().u8string()},
-                       {"directory", is_dir},
-                       {"size", size}});
+    if (matched >= start && matched < hi) {
+      entries.push_back({{"name", it->path().filename().u8string()},
+                         {"directory", is_dir},
+                         {"size", size}});
+    }
+    matched++;
   }
-  return djson{{"files", std::move(entries)}};
+  return djson{{"files", std::move(entries)}, {"total", matched}, {"truncated", truncated}};
 }
 
 bool read_mudlib_file(const std::string& path, std::string& out, std::string& err) {
@@ -1358,42 +1531,113 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
     return false;
   }
   fs::path const root = mudlib_root_canonical();
-  std::error_code ec;
-  fs::path const canon = fs::canonical(root / fs::u8path(rel), ec);
-  if (ec || !is_within_root(root, canon) || !fs::is_regular_file(canon, ec)) {
+#ifdef _WIN32
+  fs::path const req = root / fs::u8path(rel);
+  HANDLE const h = CreateFileW(req.wstring().c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
     err = "cannot open file";
     return false;
   }
-  uintmax_t const sz = fs::file_size(canon, ec);
-  if (ec) {
+  struct HandleGuard {
+    HANDLE h;
+    ~HandleGuard() {
+      if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+      }
+    }
+  } h_guard{h};
+  fs::path final_p;
+  if (GetFileType(h) != FILE_TYPE_DISK || !win32_final_path_from_handle(h, final_p) ||
+      !is_within_root(root, final_p)) {
     err = "cannot open file";
     return false;
   }
-  if (sz > kMaxSourceBytes) {
+  LARGE_INTEGER fsz{};
+  if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 0) {
+    err = "cannot open file";
+    return false;
+  }
+  if (static_cast<uintmax_t>(fsz.QuadPart) > kMaxSourceBytes) {
     err = "file too large";
     return false;
   }
-  fs::ifstream f(canon, std::ios::binary);
-  if (!f) {
-    err = "cannot open file";
-    return false;
-  }
   out.clear();
-  out.reserve(static_cast<size_t>(sz));
+  out.reserve(static_cast<size_t>(fsz.QuadPart));
   char buf[65536];
-  while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
-    size_t const got = static_cast<size_t>(f.gcount());
-    if (out.size() + got > kMaxSourceBytes) {
+  for (;;) {
+    DWORD got = 0;
+    if (!ReadFile(h, buf, sizeof(buf), &got, nullptr)) {
+      out.clear();
+      err = "cannot open file";
+      return false;
+    }
+    if (got == 0) {
+      break;
+    }
+    if (out.size() + static_cast<size_t>(got) > kMaxSourceBytes) {
       out.clear();
       err = "file too large";
       return false;
     }
-    out.append(buf, got);
-    if (!f) {
-      break;
-    }
+    out.append(buf, static_cast<size_t>(got));
   }
   return true;
+#else
+  std::error_code ec;
+  fs::path const canon = fs::canonical(root / fs::u8path(rel), ec);
+  if (ec || !is_within_root(root, canon)) {
+    err = "cannot open file";
+    return false;
+  }
+  int const fd = open(canon.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) {
+    err = "cannot open file";
+    return false;
+  }
+  struct FdGuard {
+    int fd;
+    ~FdGuard() {
+      if (fd >= 0) {
+        close(fd);
+      }
+    }
+  } fd_guard{fd};
+  struct stat st{};
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    err = "cannot open file";
+    return false;
+  }
+  if (st.st_size < 0 || static_cast<uintmax_t>(st.st_size) > kMaxSourceBytes) {
+    err = "file too large";
+    return false;
+  }
+  out.clear();
+  out.reserve(static_cast<size_t>(st.st_size));
+  char buf[65536];
+  for (;;) {
+    ssize_t const n = read(fd, buf, sizeof(buf));
+    if (n == 0) {
+      break;
+    }
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      out.clear();
+      err = "cannot open file";
+      return false;
+    }
+    if (out.size() + static_cast<size_t>(n) > kMaxSourceBytes) {
+      out.clear();
+      err = "file too large";
+      return false;
+    }
+    out.append(buf, static_cast<size_t>(n));
+  }
+  return true;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1480,20 +1724,16 @@ void frame_slots(const FrameRegs& f, std::vector<std::string>& names,
       slot_names = table ? table[findex] : nullptr;
     }
   }
-  std::unordered_set<std::string> seen;
   for (int pass = 0; pass < 2; pass++) {
     bool const args = pass == 0;
     int const n = slot_count(f, args, na, nl);
     for (int i = 0; i < n; i++) {
       int const slot = args ? i : na + i;
       if (!is_plain_lpc_value(f.fp_[slot].type)) {
-        continue;  // raw T_REF / internal lvalue / error-handler slots cannot cross __dbg_eval
+        continue;  // raw T_REF / internal lvalue / error-handler slots cannot be inspected directly
       }
       const char* real = slot_names ? slot_names->at(slot) : nullptr;
       std::string name = real ? real : ((args ? "arg" : "local") + std::to_string(i));
-      if (!seen.insert(name).second) {
-        name = "__dbg_slot" + std::to_string(slot);
-      }
       names.push_back(std::move(name));
       slots.push_back(f.fp_ + slot);
     }
@@ -1751,10 +1991,15 @@ void program_ids_forget(const program_t* prog) {
 djson disassemble_request(const djson& args, std::string& err) {
   auto& s = g_session;
   std::string const ref = json_str(args, "memoryReference");
+  if (ref.empty() || std::isspace(static_cast<unsigned char>(ref[0])) || ref[0] == '-' ||
+      ref[0] == '+') {
+    err = "bad memoryReference";
+    return nullptr;
+  }
   char* end = nullptr;
   errno = 0;
   unsigned long long const base = strtoull(ref.c_str(), &end, 16);
-  if (ref.empty() || ref[0] == '-' || errno != 0 || !end || *end != '\0') {
+  if (errno != 0 || !end || end != ref.c_str() + ref.size()) {
     err = "bad memoryReference";
     return nullptr;
   }

@@ -13,26 +13,26 @@ title: internals / debugger_attached
 
 ### DESCRIPTION
 
-    Returns 1 if an LPC debugger client is currently attached to
-    the driver, 0 otherwise. Cheap to call, so it can guard debugger-only
-    diagnostics (e.g. before calling `debug_break()`, or before building an
-    expensive debug value) without cost when no debugger is attached.
+Returns 1 if an LPC debugger client is currently attached to
+the driver, 0 otherwise. Cheap to call, so it can guard debugger-only
+diagnostics (e.g. before calling `debug_break()`, or before building an
+expensive debug value) without cost when no debugger is attached.
 
-    See the [LPC Debugger](/concepts/general/debugger)
-    guide for how to enable the debugger (`debugger port` in the config
-    file).
+See the [LPC Debugger](/concepts/general/debugger)
+guide for how to enable the debugger (`debugger port` in the config
+file).
 
 ### EXAMPLES
 
-    ```c
-    void process_order(mapping order) {
-        if (debugger_attached() && order["total"] < 0) {
-            debug_break();
-        }
-        // ...
+```c
+void process_order(mapping order) {
+    if (debugger_attached() && order["total"] < 0) {
+        debug_break();
     }
-    ```
+    // ...
+}
+```
 
 ### SEE ALSO
 
-    debug_break(3)
+`debug_break`(3)
