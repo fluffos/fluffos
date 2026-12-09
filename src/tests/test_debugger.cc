@@ -3600,6 +3600,33 @@ TEST_F(DebuggerTest, BreakpointExpressionCapsAndLinearLogpoint) {
       EXPECT_NE(hole_prog->strings[i], nullptr) << "slot " << i;
     }
     free_prog(&hole_prog);
+
+    for (const char* bad_switch : {
+             "catch { switch(0) { case \"a\": case 999999999: ; } }",
+             "catch { switch(0) { case \"a\": case ..5: ; } }",
+             "catch { switch(0) { default: default: ; } }",
+         }) {
+      eval_err.clear();
+      eval_res = dbg::evaluate_object_request({{"expression", bad_switch}}, eval_err);
+      EXPECT_TRUE(eval_res.is_null()) << bad_switch;
+      EXPECT_FALSE(eval_err.empty()) << bad_switch;
+    }
+
+    std::string heredoc_block;
+    heredoc_block.reserve(11020);
+    heredoc_block += "@@E\n";
+    heredoc_block.append(11000, '\n');
+    heredoc_block += "E\n";
+    std::string const ref_wrap_expr =
+        "0 ? ({ \"x\", \"\", \"z\", " + heredoc_block + ", " + heredoc_block + ", " +
+        heredoc_block + ", \"\" + (\"\" + \"x\") }) : \"ok\"";
+    eval_err.clear();
+    eval_res = dbg::evaluate_object_request({{"expression", ref_wrap_expr}}, eval_err);
+    EXPECT_FALSE(eval_res.is_null()) << eval_err;
+    if (!eval_res.is_null()) {
+      EXPECT_EQ(eval_res["result"].get<std::string>(), "\"ok\"");
+    }
+    dbg::eval_cache_clear();
   }
 
   for (const std::string& bad_filter :
@@ -3666,6 +3693,28 @@ TEST_F(DebuggerTest, BreakpointExpressionCapsAndLinearLogpoint) {
     ASSERT_NE(after_suppressed, nullptr);
     EXPECT_TRUE(compiler_diags.empty());
     free_prog(&after_suppressed);
+
+    compiler_drop_arena_state();
+    std::string many_strings;
+    many_strings.reserve(32770 * 10 + 64);
+    many_strings += "mixed f() { return ({";
+    for (int k = 0; k < 32770; ++k) {
+      many_strings += "\"s";
+      many_strings += std::to_string(k);
+      many_strings += "\",";
+    }
+    many_strings += "0 }); }\n";
+    program_t* too_many = compile_file(many_strings, "__dbgtest_too_many_strings");
+    EXPECT_EQ(too_many, nullptr);
+    bool saw_too_many_diag = false;
+    for (const auto& d : compiler_diags) {
+      if (std::string_view(d.message.c_str(), d.message.size()).find("Too many strings") !=
+          std::string_view::npos) {
+        saw_too_many_diag = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_too_many_diag);
   }
 }
 

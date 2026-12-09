@@ -963,7 +963,9 @@ void i_generate_node(parse_node_t* expr) {
 
         while (pn) {
           if (expr->kind == NODE_SWITCH_STRINGS) {
-            if (pn->r.number) {
+            size_t const nstrings = mem_block[A_STRINGS].current_size / sizeof(char*);
+            if (pn->kind == NODE_CASE_STRING && pn->r.number > 0 &&
+                static_cast<size_t>(pn->r.number) < nstrings && PROG_STRING(pn->r.number)) {
               ins_int(((POINTER_INT)(PROG_STRING(pn->r.number))));
             } else {
               ins_int(static_cast<LPC_INT>(0));

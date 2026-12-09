@@ -3,6 +3,7 @@
 #include "compiler.h"
 #include "compiler/internal/compiler_utils.h"
 
+#include <climits>  // for SHRT_MAX
 #include <cmath>    // for trunc
 #include <cstdlib>  // for qsort
 #include <cstdio>   // for sprintf
@@ -2263,13 +2264,15 @@ short store_prog_string(const char* str) {
     /* search hash chain to see if it's there */
     for (i = *idxp; i >= 0; i = next_tab[i]) {
       if (p[i] == str) {
-        (reinterpret_cast<short*>(mem_block[A_STRING_REFS].block))[i]++;
+        short& ref = (reinterpret_cast<short*>(mem_block[A_STRING_REFS].block))[i];
+        if (ref < SHRT_MAX) {
+          ref++;
+        }
         return i;
       }
     }
     next = *idxp;
   } else {
-    *tagp |= mask;
     next = -1;
   }
 
@@ -2279,26 +2282,33 @@ short store_prog_string(const char* str) {
 
   if (freed_string >= 0) {
     /* reuse freed string */
-    int top;
-
+    int const top = mem_block[A_STRINGS].current_size / sizeof str;
     i = freed_string;
-
-    top = mem_block[A_STRINGS].current_size / sizeof str;
-    for (freed_string++; freed_string < top; freed_string++) {
-      if (p[freed_string] == nullptr) {
+    int next_free = i + 1;
+    for (; next_free < top; next_free++) {
+      if (p[next_free] == nullptr) {
         break;
       }
     }
-    if (freed_string >= top) {
-      freed_string = -1;
-    }
+    freed_string = (next_free < top) ? static_cast<short>(next_free) : -1;
   } else {
+    size_t const cur_count = mem_block[A_STRINGS].current_size / sizeof(char*);
+    if (cur_count >= SHRT_MAX) {
+      if (is_new_string) {
+        free_string(str);
+      }
+      yyerror("Too many strings in program (maximum %d).", SHRT_MAX);
+      // Pin slot 0 so error-recovery constant folding cannot free current_file.
+      if (cur_count > 0) {
+        (reinterpret_cast<short*>(mem_block[A_STRING_REFS].block))[0] = SHRT_MAX;
+      }
+      return 0;
+    }
     /* grow by one element. */
     allocate_in_mem_block(A_STRINGS, sizeof str);
     allocate_in_mem_block(A_STRING_NEXT, sizeof(short));
     allocate_in_mem_block(A_STRING_REFS, sizeof(short));
-    /* test if number of strings isn't too large ? */
-    i = mem_block[A_STRINGS].current_size / sizeof str - 1;
+    i = static_cast<short>(cur_count);
   }
   PROG_STRING(i) = str;
   if (!is_new_string) {
@@ -2306,6 +2316,7 @@ short store_prog_string(const char* str) {
   }
   (reinterpret_cast<short*>(mem_block[A_STRING_NEXT].block))[i] = next;
   (reinterpret_cast<short*>(mem_block[A_STRING_REFS].block))[i] = 1;
+  *tagp |= mask;
   *idxp = i;
   return i;
 }
@@ -2315,12 +2326,20 @@ void free_prog_string(short num) {
   char **p, *str;
   unsigned char hash, mask;
 
-  top = mem_block[A_STRINGS].current_size / sizeof(char*) - 1;
+  top = static_cast<short>(mem_block[A_STRINGS].current_size / sizeof(char*) - 1);
   if (num < 0 || num > top) {
     yyerror("free_prog_string: index out of range.\n");
     return;
   }
-  if (--(reinterpret_cast<short*>(mem_block[A_STRING_REFS].block))[num] >= 1) {
+  short& ref = (reinterpret_cast<short*>(mem_block[A_STRING_REFS].block))[num];
+  if (ref == SHRT_MAX) {
+    return;
+  }
+  if (ref <= 0) {
+    yyerror("free_prog_string: null string slot.\n");
+    return;
+  }
+  if (--ref >= 1) {
     return;
   }
 
@@ -2328,6 +2347,10 @@ void free_prog_string(short num) {
   next_tab = reinterpret_cast<short*>(mem_block[A_STRING_NEXT].block);
 
   str = p[num];
+  if (!str) {
+    yyerror("free_prog_string: null string slot.\n");
+    return;
+  }
   STRING_HASH(hash, str);
   idxp = &string_idx[hash];
 
@@ -4010,31 +4033,31 @@ char* the_file_name(const char* name) {
 }
 
 static int case_compare(const void* c1, const void* c2) {
-  /* sort DEFAULT to the end */
-  if ((*(parse_node_t**)c1)->kind == NODE_DEFAULT) {
-    return -1;
+  const parse_node_t* n1 = *reinterpret_cast<parse_node_t* const*>(c1);
+  const parse_node_t* n2 = *reinterpret_cast<parse_node_t* const*>(c2);
+  /* sort DEFAULT to the front */
+  if (n1->kind == NODE_DEFAULT || n2->kind == NODE_DEFAULT) {
+    return (n2->kind == NODE_DEFAULT) - (n1->kind == NODE_DEFAULT);
   }
-  if ((*(parse_node_t**)c2)->kind == NODE_DEFAULT) {
-    return 1;
-  }
-  return COMPARE_NUMS((*(parse_node_t**)c1)->r.number, (*(parse_node_t**)c2)->r.number);
+  return COMPARE_NUMS(n1->r.number, n2->r.number);
 }
 
 static int string_case_compare(const void* c1, const void* c2) {
-  LPC_INT x, y;
-
-  /* sort DEFAULT to the end */
-  if ((*(parse_node_t**)c1)->kind == NODE_DEFAULT) {
-    return -1;
+  const parse_node_t* n1 = *reinterpret_cast<parse_node_t* const*>(c1);
+  const parse_node_t* n2 = *reinterpret_cast<parse_node_t* const*>(c2);
+  /* sort DEFAULT to the front */
+  if (n1->kind == NODE_DEFAULT || n2->kind == NODE_DEFAULT) {
+    return (n2->kind == NODE_DEFAULT) - (n1->kind == NODE_DEFAULT);
   }
-  if ((*(parse_node_t**)c2)->kind == NODE_DEFAULT) {
-    return 1;
-  }
-  x = (*(parse_node_t**)c1)->r.number;
-  y = (*(parse_node_t**)c2)->r.number;
-  x = x ? (((POINTER_INT)PROG_STRING(x))) : 0;
-  y = y ? (((POINTER_INT)PROG_STRING(y))) : 0;
-  return COMPARE_NUMS(x, y);
+  size_t const nstrings = mem_block[A_STRINGS].current_size / sizeof(char*);
+  auto str_key = [nstrings](const parse_node_t* n) -> LPC_INT {
+    if (n->kind == NODE_CASE_STRING && n->r.number > 0 &&
+        static_cast<size_t>(n->r.number) < nstrings) {
+      return reinterpret_cast<POINTER_INT>(PROG_STRING(n->r.number));
+    }
+    return 0;
+  };
+  return COMPARE_NUMS(str_key(n1), str_key(n2));
 }
 
 void prepare_cases(parse_node_t* pn, int start) {
@@ -4049,6 +4072,45 @@ void prepare_cases(parse_node_t* pn, int start) {
 
   if (ce_start == ce_end) {
     /* no cases */
+    pn->v.expr = nullptr;
+    mem_block[A_CASES].current_size = start;
+    return;
+  }
+
+  // Error recovery leaves invalid case nodes (e.g. mixed numeric/string labels
+  // or duplicate defaults) on A_CASES even after yyerror(). Reject malformed
+  // switch tables before qsort/string lookup instead of reading arbitrary OOB
+  // slots in PROG_STRING().
+  size_t const nstrings = mem_block[A_STRINGS].current_size / sizeof(char*);
+  int defaults = 0;
+  bool valid_cases = true;
+  for (parse_node_t** it = ce_start; it < ce_end; ++it) {
+    const parse_node_t* n = *it;
+    if (n->kind == NODE_DEFAULT) {
+      if (++defaults > 1 || n->v.expr != nullptr) {
+        valid_cases = false;
+        break;
+      }
+      continue;
+    }
+    if (pn->kind == NODE_SWITCH_STRINGS) {
+      bool const is_valid_str =
+          n->kind == NODE_CASE_STRING && n->r.number >= 0 &&
+          static_cast<size_t>(n->r.number) < nstrings && PROG_STRING(n->r.number) != nullptr;
+      bool const is_zero_case = n->kind == NODE_CASE_NUMBER && n->r.number == 0;
+      if (n->v.expr != nullptr || (!is_valid_str && !is_zero_case)) {
+        valid_cases = false;
+        break;
+      }
+    } else {
+      if (n->kind != NODE_CASE_NUMBER ||
+          (n->v.expr != nullptr && n->v.expr->kind != NODE_CASE_NUMBER)) {
+        valid_cases = false;
+        break;
+      }
+    }
+  }
+  if (!valid_cases) {
     pn->v.expr = nullptr;
     mem_block[A_CASES].current_size = start;
     return;
@@ -4099,8 +4161,8 @@ void prepare_cases(parse_node_t* pn, int start) {
         translate_absolute_line((*ce)->line, fi_base, &fi1, &l1, fi_end);
         translate_absolute_line((*(ce - 1))->line, fi_base, &fi2, &l2, fi_end);
       }
-      f1 = PROG_STRING(fi1 - 1);
-      f2 = PROG_STRING(fi2 - 1);
+      f1 = (fi1 > 0 && static_cast<size_t>(fi1 - 1) < nstrings) ? PROG_STRING(fi1 - 1) : nullptr;
+      f2 = (fi2 > 0 && static_cast<size_t>(fi2 - 1) < nstrings) ? PROG_STRING(fi2 - 1) : nullptr;
 
       p = strput(buf, end, "Overlapping cases: ");
       if (f1) {
@@ -4126,7 +4188,7 @@ void prepare_cases(parse_node_t* pn, int start) {
       last_key = (*ce)->v.expr->r.number;
       direct = 0;
     } else {
-      if (last_key + 1 != this_key) {
+      if (last_key == LPC_INT_MAX || last_key + 1 != this_key) {
         direct = 0;
       }
       last_key = this_key;
