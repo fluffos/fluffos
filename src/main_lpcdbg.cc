@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
 
   program.add_argument("--local-root")
       .default_value(std::string(""))
-      .help("Local mudlib checkout path for source mapping");
+      .help("Local mudlib path passed as DAP localRoot for path display/mapping (sources are read via DAP)");
 
   program.add_argument("--tui").flag().help("Force gdb-TUI split layout");
   program.add_argument("--no-tui").flag().help("Run in plain line CLI mode without TUI");

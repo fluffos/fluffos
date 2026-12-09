@@ -68,7 +68,9 @@ function cleanupCfg() {
 
 function findMarkerLine(lines, marker) {
   const idx = lines.findIndex((l) => l.includes(marker));
-  if (idx < 0) throw new Error("Missing marker: " + marker);
+  if (idx < 0) {
+    throw new Error("Missing marker: " + marker);
+  }
   return idx + 1;
 }
 
@@ -104,16 +106,21 @@ async function testRunningIntrospection() {
       "-ex", "objects single/master",
       "-ex", "object /single/master",
       "-ex", "files /single",
+      "-ex", "list /single/master.lpc:1",
       "-ex", "sources",
       "-ex", "q",
     ],
     { LPCDBG_TOKEN: DEBUGGER_PASSWORD }
   );
-  const ok = intro.code === 0 &&
-    intro.out.includes("/single/master") &&
-    intro.out.includes("master.lpc") &&
-    intro.out.includes("Loaded programs:");
-  check("batch objects/files/sources succeeds while running", ok, intro.out + "\n" + intro.err);
+  const checksOk = [
+    intro.code === 0,
+    intro.out.includes("/single/master"),
+    intro.out.includes("master.lpc"),
+    intro.out.includes("/inherit/master/valid"),
+    intro.out.includes("Loaded programs:"),
+  ];
+  const ok = checksOk.every(Boolean);
+  check("batch objects/files/list/sources succeeds while running", ok, intro.out + "\n" + intro.err);
 }
 
 async function sendAndWait(ctx, cmd, needle) {
@@ -131,7 +138,7 @@ async function testInteractiveSession(ctx, bpCallerLine, stepLine) {
 
   ctx.mudOut = "";
   const bpLen = ctx.dbgOut.length;
-  ctx.telnet.write('eval return "/clone/dap_fixture"->caller()\r\n');
+  ctx.telnet.write("eval return \"/clone/dap_fixture\"->caller()\r\n");
   check(
     "pending breakpoint binds and stops caller() with localRoot path mapping",
     await waitFor(() => ctx.dbgOut.slice(bpLen).includes(`Breakpoint 1, caller () at ${fixFile}:${bpCallerLine}`), 10000),
@@ -139,7 +146,8 @@ async function testInteractiveSession(ctx, bpCallerLine, stepLine) {
   );
 
   await sendAndWait(ctx, "bt", "#0  caller");
-  await sendAndWait(ctx, 'p dbg_map["k"]', "$1 = 77 (int)");
+  await sendAndWait(ctx, "list /single/master.lpc:1", "/inherit/master/valid");
+  await sendAndWait(ctx, "p dbg_map[\"k\"]", "$1 = 77 (int)");
   await sendAndWait(ctx, "s", `add () at ${fixFile}:${stepLine}`);
   await sendAndWait(ctx, "i locals", "[Arguments]");
   await sendAndWait(ctx, "set a = 40", "a = 40 (int)");
@@ -156,10 +164,10 @@ async function testInteractiveSession(ctx, bpCallerLine, stepLine) {
 
 async function testAsyncCoroutine(ctx) {
   ctx.mudOut = "";
-  ctx.telnet.write('eval "/clone/dap_fixture"->make_gate()\r\n');
+  ctx.telnet.write("eval \"/clone/dap_fixture\"->make_gate()\r\n");
   await waitFor(() => ctx.mudOut.includes("Result"), 10000);
   ctx.mudOut = "";
-  ctx.telnet.write('eval "/clone/dap_fixture"->parked_waiter(21)\r\n');
+  ctx.telnet.write("eval \"/clone/dap_fixture\"->parked_waiter(21)\r\n");
   await waitFor(() => ctx.mudOut.includes("Result"), 10000);
 
   const thrStart = ctx.dbgOut.length;
@@ -185,16 +193,16 @@ async function testAsyncCoroutine(ctx) {
   }
 
   ctx.mudOut = "";
-  ctx.telnet.write('eval "/clone/dap_fixture"->open_gate()\r\n');
+  ctx.telnet.write("eval \"/clone/dap_fixture\"->open_gate()\r\n");
   await waitFor(() => ctx.mudOut.includes("Result"), 10000);
 }
 
-async function main() {
-  process.chdir(suiteDir);
-
+function startDriver() {
   const baseCfg = fs.readFileSync("etc/config.test", "utf8");
   const mPort = /^port number\s*:\s*(\d+)/m.exec(baseCfg);
-  if (!mPort) throw new Error("Missing port number in etc/config.test");
+  if (!mPort) {
+    throw new Error("Missing port number in etc/config.test");
+  }
   const telnetPort = parseInt(mPort[1], 10);
 
   fs.writeFileSync(
@@ -210,41 +218,34 @@ async function main() {
   let drvLog = "";
   drv.stdout.on("data", (d) => { drvLog += d.toString("utf8"); });
   drv.stderr.on("data", (d) => { drvLog += d.toString("utf8"); });
+  return { drv, telnetPort, getLog: () => drvLog };
+}
+
+async function runLiveInteractiveSuite(telnetPort) {
+  const fixLines = fs.readFileSync("clone/dap_fixture.lpc", "utf8").split("\n");
+  const bpCallerLine = findMarkerLine(fixLines, "DAP_CALLER_LINE");
+  const stepLine = findMarkerLine(fixLines, "DAP_STEP_INTO_TARGET");
+
+  const dbg = childProcess.spawn(
+    lpcdbgPath,
+    ["-H", "127.0.0.1", "-p", String(DEBUGGER_PORT), "--local-root", suiteDir],
+    {
+      cwd: suiteDir,
+      env: { ...process.env, LPCDBG_TOKEN: DEBUGGER_PASSWORD },
+      stdio: ["pipe", "pipe", "pipe"],
+    }
+  );
+  const ctx = { dbg, telnet: null, dbgOut: "", dbgErr: "", mudOut: "" };
+  dbg.stdout.on("data", (d) => { ctx.dbgOut += d.toString("utf8"); });
+  dbg.stderr.on("data", (d) => { ctx.dbgErr += d.toString("utf8"); });
 
   let telnet = null;
-  let dbg = null;
-
   try {
-    const booted = await waitFor(
-      () => drvLog.includes("Initializations complete") && drvLog.includes(`127.0.0.1:${DEBUGGER_PORT}`),
-      45000
+    check(
+      "interactive lpcdbg attaches",
+      await waitFor(() => ctx.dbgOut.includes("connected to 127.0.0.1:" + DEBUGGER_PORT), 10000),
+      ctx.dbgOut + ctx.dbgErr
     );
-    check("driver boots with DAP listener", booted, drvLog.slice(-400));
-    if (!booted) return;
-
-    await testBadToken();
-    await testRunningIntrospection();
-
-    const fixLines = fs.readFileSync("clone/dap_fixture.lpc", "utf8").split("\n");
-    const bpCallerLine = findMarkerLine(fixLines, "DAP_CALLER_LINE");
-    const stepLine = findMarkerLine(fixLines, "DAP_STEP_INTO_TARGET");
-
-    dbg = childProcess.spawn(
-      lpcdbgPath,
-      ["-H", "127.0.0.1", "-p", String(DEBUGGER_PORT), "--local-root", suiteDir],
-      {
-        cwd: suiteDir,
-        env: { ...process.env, LPCDBG_TOKEN: DEBUGGER_PASSWORD },
-        stdio: ["pipe", "pipe", "pipe"],
-      }
-    );
-    const ctx = { dbg, telnet: null, dbgOut: "", dbgErr: "", mudOut: "" };
-    dbg.stdout.on("data", (d) => { ctx.dbgOut += d.toString("utf8"); });
-    dbg.stderr.on("data", (d) => { ctx.dbgErr += d.toString("utf8"); });
-
-    check("interactive lpcdbg attaches",
-          await waitFor(() => ctx.dbgOut.includes("connected to 127.0.0.1:" + DEBUGGER_PORT), 10000),
-          ctx.dbgOut + ctx.dbgErr);
 
     telnet = net.connect(telnetPort, "127.0.0.1");
     ctx.telnet = telnet;
@@ -258,16 +259,45 @@ async function main() {
     const exitCode = await new Promise((res) => dbg.on("close", res));
     check("lpcdbg exits 0 on quit", exitCode === 0, "code=" + exitCode);
   } finally {
-    if (telnet) runSilent(() => telnet.destroy());
+    if (telnet) {
+      runSilent(() => telnet.destroy());
+    }
     killQuiet(dbg);
+  }
+}
+
+function reportAndExit() {
+  const failed = checks.filter((c) => !c.ok);
+  const summary = `${checks.length - failed.length}/${checks.length} lpcdbg smoke checks passed\n`;
+  process.stdout.write("\n" + summary);
+  process.exit(failed.length ? 1 : 0);
+}
+
+async function main() {
+  process.chdir(suiteDir);
+  const { drv, telnetPort, getLog } = startDriver();
+
+  try {
+    const booted = await waitFor(
+      () => getLog().includes("Initializations complete") &&
+            getLog().includes(`127.0.0.1:${DEBUGGER_PORT}`),
+      45000
+    );
+    check("driver boots with DAP listener", booted, getLog().slice(-400));
+    if (!booted) {
+      return;
+    }
+
+    await testBadToken();
+    await testRunningIntrospection();
+    await runLiveInteractiveSuite(telnetPort);
+  } finally {
     killQuiet(drv);
     await waitFor(() => drv.exitCode !== null || drv.signalCode !== null, 5000);
     cleanupCfg();
   }
 
-  const failed = checks.filter((c) => !c.ok);
-  process.stdout.write(`\n${checks.length - failed.length}/${checks.length} lpcdbg smoke checks passed\n`);
-  process.exit(failed.length ? 1 : 0);
+  reportAndExit();
 }
 
 main().catch((err) => {

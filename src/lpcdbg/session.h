@@ -145,7 +145,9 @@ class DebugSession {
   void refresh_threads();
   void refresh_frames(int thread_id);
   void refresh_disasm(int count = 16);
-  const CachedSource* ensure_source(const std::string& path, int source_ref);
+  const CachedSource* ensure_source(const std::string& path, int source_ref,
+                                    bool force_refresh = false);
+  bool fetch_source_via_dap(const std::string& path, int source_ref, std::string& out_content);
 
   bool sync_line_breakpoints(const std::string& path);
   bool sync_func_breakpoints();
@@ -169,7 +171,6 @@ class DebugSession {
   bool cmd_wait(const std::string& arg);
   bool cmd_help(const std::string& topic);
 
-  std::string find_file_in_scope(const FrameInfo& fr, int source_ref, const std::string& path);
   void print_scopes_filtered(const std::string& filter_scope);
 
   SessionOptions opts_;

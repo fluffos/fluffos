@@ -24,6 +24,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
@@ -306,7 +307,8 @@ void DapClient::drain_wake() {
 #ifndef _WIN32
   if (wake_read_fd_ >= 0) {
     char buf[64];
-    while (::read(wake_read_fd_, buf, sizeof(buf)) > 0) {
+    iovec iov{buf, sizeof(buf)};
+    while (::readv(wake_read_fd_, &iov, 1) > 0) {
     }
   }
 #endif

@@ -16,7 +16,6 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <conio.h>
 #include <io.h>
 #include <windows.h>
 #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
@@ -25,6 +24,7 @@
 #else
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/uio.h>
 #include <termios.h>
 #include <unistd.h>
 #endif
@@ -323,7 +323,7 @@ void render_disasm_pane(std::string& out, const DebugSession& session, int y0, i
       out += "\x1b[48;5;237m";
       std::string text = "> " + ins.address + "  [" + padded_bytes + "]  " + ins.instruction;
       out += "\x1b[38;5;226;1m";
-      if (!text.empty() && left_budget >= 2) {
+      if (left_budget >= 2) {
         out += "> ";
         used = 2;
         int su = 0;
@@ -457,6 +457,11 @@ void write_stdout_all(const std::string& data) {
 }
 
 #ifndef _WIN32
+ssize_t read_fd_chunk(int fd, char* buf, size_t cap) {
+  iovec iov{buf, cap};
+  return ::readv(fd, &iov, 1);
+}
+
 volatile sig_atomic_t g_got_winch = 0;
 volatile sig_atomic_t g_got_int = 0;
 
@@ -909,7 +914,7 @@ int run_interactive(DebugSession& session, bool start_in_tui) {
 
     if (pfds[0].revents & (POLLIN | POLLHUP)) {
       char rbuf[128];
-      ssize_t n = ::read(STDIN_FILENO, rbuf, sizeof(rbuf));
+      ssize_t n = read_fd_chunk(STDIN_FILENO, rbuf, sizeof(rbuf));
       if (n <= 0) {
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
           continue;
@@ -1012,7 +1017,7 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
         if (!session.is_connected()) break;
         if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
           char buf[4096];
-          ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
+          ssize_t n = read_fd_chunk(STDIN_FILENO, buf, sizeof(buf));
           if (n > 0) {
             pending.append(buf, static_cast<size_t>(n));
           } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {

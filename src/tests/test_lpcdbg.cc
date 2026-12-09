@@ -6,7 +6,9 @@
 #include "lpcdbg/tui.h"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -20,12 +22,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <direct.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -521,6 +525,131 @@ TEST(DebugSessionTest, LocalRootCanonicalizesPathsAndGutterMarkers) {
   std::string tui = lpcdbg::render_tui_frame(session, "", 0, 80, 24, 0);
   EXPECT_NE(tui.find("/demo/combat.lpc"), std::string::npos);
   EXPECT_NE(tui.find("B+"), std::string::npos);
+  EXPECT_FALSE(session.execute_command("q"));
+}
+
+struct TempMudlibGuard {
+  std::string root;
+  std::string demo;
+  std::string combat;
+  std::string missing;
+
+  TempMudlibGuard() {
+    std::string base = ::testing::TempDir();
+    while (!base.empty() && (base.back() == '/' || base.back() == '\\')) {
+      base.pop_back();
+    }
+    root = base + "/lpcdbg_dap_only_test";
+    demo = root + "/demo";
+    combat = demo + "/combat.lpc";
+    missing = demo + "/missing.lpc";
+#ifdef _WIN32
+    ::_mkdir(root.c_str());
+    ::_mkdir(demo.c_str());
+#else
+    ::mkdir(root.c_str(), 0755);
+    ::mkdir(demo.c_str(), 0755);
+#endif
+    {
+      std::ofstream ofs(combat, std::ios::binary);
+      ofs << "LOCAL_DISK_SENTINEL\n";
+    }
+    {
+      std::ofstream ofs(missing, std::ios::binary);
+      ofs << "LOCAL_FALLBACK_MUST_NOT_BE_READ\n";
+    }
+  }
+
+  ~TempMudlibGuard() {
+    std::remove(combat.c_str());
+    std::remove(missing.c_str());
+#ifdef _WIN32
+    ::_rmdir(demo.c_str());
+    ::_rmdir(root.c_str());
+#else
+    ::rmdir(demo.c_str());
+    ::rmdir(root.c_str());
+#endif
+  }
+};
+
+TEST(DebugSessionTest, SourceReadingAlwaysUsesDapNeverLocalDisk) {
+  TempMudlibGuard tmp;
+  std::string combat_src;
+  {
+    std::ifstream ifs(tmp.combat, std::ios::binary);
+    std::getline(ifs, combat_src);
+  }
+  ASSERT_EQ(combat_src, "LOCAL_DISK_SENTINEL");
+
+  MockDapServer server([&](const nlohmann::json& req, SockFd fd) {
+    std::string cmd = req.value("command", "");
+    if (cmd == "initialize" || cmd == "attach" || cmd == "configurationDone") {
+      MockDapServer::send_resp(fd, req, true, {});
+      if (cmd == "attach") MockDapServer::send_event(fd, "initialized", {});
+    } else if (cmd == "threads") {
+      MockDapServer::send_resp(fd, req, true, {{"threads", {{{"id", 1}, {"name", "LPC"}}}}});
+    } else if (cmd == "source") {
+      const auto& args = req["arguments"];
+      int sref = args.value("sourceReference", 0);
+      std::string path = args.value("path", "");
+      if (sref == 99) {
+        MockDapServer::send_resp(fd, req, false, {}, "unknown sourceReference");
+      } else if (path == "/demo/combat.lpc") {
+        MockDapServer::send_resp(fd, req, true, {{"content", "DAP_SESSION_SOURCE\nint x = 1;\n"}});
+      } else if (path == "/demo/other.lpc") {
+        EXPECT_EQ(sref, 0);
+        EXPECT_FALSE(args.contains("sourceReference"));
+        MockDapServer::send_resp(fd, req, true, {{"content", "OTHER_DAP_FILE\nreturn 42;\n"}});
+      } else {
+        MockDapServer::send_resp(fd, req, false, {}, "cannot open file");
+      }
+    } else if (cmd == "pause") {
+      MockDapServer::send_resp(fd, req, true, {});
+      MockDapServer::send_event(fd, "stopped", {{"reason", "pause"}, {"threadId", 1}});
+    } else if (cmd == "stackTrace") {
+      MockDapServer::send_resp(
+          fd, req, true,
+          {{"stackFrames",
+            {{{"id", 0},
+              {"name", "fn (/demo/combat)"},
+              {"line", 1},
+              {"source", {{"path", tmp.root + "/demo/combat.lpc"}, {"sourceReference", 99}}}}}}});
+    } else {
+      MockDapServer::send_resp(fd, req, true, {});
+    }
+  });
+
+  lpcdbg::SessionOptions opts;
+  opts.host = "127.0.0.1";
+  opts.port = server.port();
+  opts.local_root = tmp.root;
+  opts.timeout_ms = 5000;
+
+  lpcdbg::DebugSession session(opts);
+  std::string err;
+  ASSERT_TRUE(session.connect_and_attach(err)) << err;
+  EXPECT_TRUE(session.execute_command("pause"));
+
+  std::string tui = lpcdbg::render_tui_frame(session, "", 0, 80, 24, 0);
+  EXPECT_NE(tui.find("DAP_SESSION_SOURCE"), std::string::npos);
+  EXPECT_EQ(tui.find("LOCAL_DISK_SENTINEL"), std::string::npos);
+
+  EXPECT_TRUE(session.execute_command("list /demo/missing.lpc"));
+  EXPECT_FALSE(session.last_command_ok());
+  for (const auto& ol : session.output_lines()) {
+    EXPECT_EQ(ol.text.find("LOCAL_FALLBACK_MUST_NOT_BE_READ"), std::string::npos);
+  }
+
+  EXPECT_TRUE(session.execute_command("list /demo/other.lpc:1"));
+  EXPECT_TRUE(session.last_command_ok());
+  bool saw_other = false;
+  for (const auto& ol : session.output_lines()) {
+    if (ol.text.find("OTHER_DAP_FILE") != std::string::npos) {
+      saw_other = true;
+    }
+  }
+  EXPECT_TRUE(saw_other);
   EXPECT_FALSE(session.execute_command("q"));
 }
 

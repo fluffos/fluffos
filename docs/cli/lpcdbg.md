@@ -23,7 +23,7 @@ coroutines, and browse loaded mudlib objects right from an SSH terminal.
 | `-H`, `--host <host>` | `127.0.0.1` | Debugger host to connect to. |
 | `-p`, `--port <port>` | `4711` | Debugger TCP port. |
 | `-t`, `--token <secret>` | `$LPCDBG_TOKEN` | Shared `debugger password` from the driver config. Falls back to `LPCDBG_TOKEN`. |
-| `--local-root <dir>` | *(empty)* | Optional local mudlib path passed as DAP `localRoot` (also used as a source read fallback). |
+| `--local-root <dir>` | *(empty)* | Optional local mudlib path passed as DAP `localRoot` for path display/mapping (source files are still read from the driver over the DAP session). |
 | `--tui` | auto on TTY | Start in the full-screen `gdb -tui` split interface (default when stdin and stdout are terminals). |
 | `--no-tui` | off | Run in plain line CLI mode even on a TTY. |
 | `-ex`, `--eval-command <cmd>` | *(none)* | Execute a debugger command immediately after attaching (repeatable). |
@@ -68,7 +68,7 @@ console:
 | `p <expr>` | `print <expr>` | Read-only hover lookup (`m["k"]`, `arr[0]`, `ob->var`) with no code execution. |
 | `set <var> = <literal>` | — | Mutate a local, argument, or object global in-place (`int`, `float`, or `"string"`). |
 | `info threads` / `thread <id>` | `i th`, `t <id>` | List Thread #1 and any `async` coroutines parked on `await`, and switch focus between them. |
-| `list [file[:line]]` | `l` | Print 11 source lines around the current frame or target file/line. |
+| `list [file[:line]]` | `l` | Fetch mudlib source over the DAP session and print 11 lines around the current frame or target file/line. |
 | `disassemble [count]` | `disas` | Render LPC bytecode around the selected frame's `instructionPointerReference`. |
 | `catch <uncaught\|all\|off>` | — | Configure exception breakpoints on LPC runtime errors. |
 | `objects [filter]` / `object <name>` | — | Browse loaded objects and inspect any object's globals (works while the VM is running). |

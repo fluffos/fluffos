@@ -4,7 +4,6 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
-#include <fstream>
 #include <sstream>
 
 namespace lpcdbg {
@@ -323,6 +322,7 @@ void DebugSession::handle_event(const nlohmann::json& ev) {
           lbp.verified = ver;
           if (line > 0) lbp.line = line;
           lbp.message = msg;
+          source_cache_.erase(lbp.path);
         }
       }
       for (auto& fbp : func_bps_) {
@@ -402,42 +402,48 @@ void DebugSession::refresh_threads() {
   }
 }
 
-const CachedSource* DebugSession::ensure_source(const std::string& raw_path, int source_ref) {
-  std::string path = raw_path.empty() ? "" : to_mudlib_path(raw_path);
+bool DebugSession::fetch_source_via_dap(const std::string& path, int source_ref,
+                                        std::string& out_content) {
+  nlohmann::json resp;
+  std::string err;
+
+  if (source_ref > 0) {
+    nlohmann::json src_obj = {{"sourceReference", source_ref}};
+    if (!path.empty()) {
+      src_obj["path"] = path;
+    }
+    nlohmann::json args = {{"sourceReference", source_ref}, {"source", std::move(src_obj)}};
+    if (send_req("source", args, resp, err) && resp.value("success", false) &&
+        resp.contains("body") && resp["body"].contains("content") &&
+        resp["body"]["content"].is_string()) {
+      out_content = resp["body"]["content"].get<std::string>();
+      return true;
+    }
+  }
+
   if (!path.empty()) {
+    nlohmann::json args = {{"path", path}, {"source", {{"path", path}}}};
+    if (send_req("source", args, resp, err) && resp.value("success", false) &&
+        resp.contains("body") && resp["body"].contains("content") &&
+        resp["body"]["content"].is_string()) {
+      out_content = resp["body"]["content"].get<std::string>();
+      return true;
+    }
+  }
+
+  return false;
+}
+
+const CachedSource* DebugSession::ensure_source(const std::string& raw_path, int source_ref,
+                                                bool force_refresh) {
+  std::string path = raw_path.empty() ? "" : to_mudlib_path(raw_path);
+  if (!force_refresh && !path.empty()) {
     auto it = source_cache_.find(path);
     if (it != source_cache_.end()) return &it->second;
   }
 
   std::string content;
-  nlohmann::json resp;
-  std::string err;
-  nlohmann::json args = nlohmann::json::object();
-  if (source_ref > 0) {
-    args["sourceReference"] = source_ref;
-  } else if (!path.empty()) {
-    args["path"] = path;
-  }
-  if (!args.empty() && send_req("source", args, resp, err) && resp.value("success", false) &&
-      resp.contains("body") && resp["body"].contains("content")) {
-    content = resp["body"]["content"].get<std::string>();
-  }
-
-  if (content.empty() && !opts_.local_root.empty() && !path.empty()) {
-    std::string rel = path;
-    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
-    std::string full = opts_.local_root;
-    if (!full.empty() && full.back() != '/') full.push_back('/');
-    full += rel;
-    std::ifstream ifs(full, std::ios::binary);
-    if (ifs) {
-      std::ostringstream oss;
-      oss << ifs.rdbuf();
-      content = oss.str();
-    }
-  }
-
-  if (content.empty()) {
+  if (!fetch_source_via_dap(path, source_ref, content)) {
     return nullptr;
   }
 
@@ -445,9 +451,9 @@ const CachedSource* DebugSession::ensure_source(const std::string& raw_path, int
   src.path = path.empty() ? ("<source:" + std::to_string(source_ref) + ">") : path;
   src.lines = split_lines_normalized(content);
   src.highlights = highlight_lpc_lines(src.lines);
-  auto [ins_it, ok] = source_cache_.emplace(src.path, std::move(src));
-  (void)ok;
-  return &ins_it->second;
+  std::string key = src.path;
+  source_cache_[key] = std::move(src);
+  return &source_cache_[key];
 }
 
 void DebugSession::refresh_frames(int thread_id) {
@@ -1003,7 +1009,9 @@ bool DebugSession::cmd_set_var(const std::string& raw_arg) {
 bool DebugSession::cmd_list(const std::string& raw_arg) {
   std::string arg = trim_copy(raw_arg);
   std::string path = current_file_;
-  int center = current_frame() ? current_frame()->line : 1;
+  const FrameInfo* cur = current_frame();
+  int center = cur ? cur->line : 1;
+  bool explicit_file = false;
 
   if (!arg.empty()) {
     int line_num = 0;
@@ -1015,9 +1023,11 @@ bool DebugSession::cmd_list(const std::string& raw_arg) {
           parse_int_strict(std::string_view(arg).substr(colon + 1), line_num)) {
         path = to_mudlib_path(trim_copy(std::string_view(arg).substr(0, colon)));
         center = line_num;
+        explicit_file = true;
       } else {
         path = to_mudlib_path(arg);
         center = 1;
+        explicit_file = true;
       }
     }
   }
@@ -1026,7 +1036,9 @@ bool DebugSession::cmd_list(const std::string& raw_arg) {
     log("No source file specified. Try 'list /path/to/file.lpc'.", MsgLevel::Warn);
     return false;
   }
-  const CachedSource* src = ensure_source(path, current_frame() ? current_frame()->source_ref : 0);
+  int src_ref =
+      (cur && !cur->path.empty() && to_mudlib_path(cur->path) == path) ? cur->source_ref : 0;
+  const CachedSource* src = ensure_source(path, src_ref, explicit_file);
   if (!src) {
     log("Source unavailable for " + path, MsgLevel::Error);
     return false;
@@ -1034,10 +1046,13 @@ bool DebugSession::cmd_list(const std::string& raw_arg) {
   current_file_ = src->path;
 
   int total = static_cast<int>(src->lines.size());
+  if (total == 0) {
+    log("(empty file: " + src->path + ")", MsgLevel::Info);
+    return true;
+  }
   int first = std::max(1, center - 5);
   int last = std::min(total, first + 10);
   first = std::max(1, last - 10);
-  const FrameInfo* cur = current_frame();
 
   for (int ln = first; ln <= last; ++ln) {
     bool is_pc = paused_ && cur && to_mudlib_path(cur->path) == src->path && cur->line == ln;
