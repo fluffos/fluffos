@@ -36,11 +36,13 @@ int64_t get_eval() {
 
 EvalLimitSnapshot eval_limit_save() {
   EvalLimitSnapshot snap{};
-  int fired = 0;
 #ifdef __linux__
+  int fired = 0;
   snap.timer_ns = posix_eval_timer_disarm_and_drain_ns(&fired);
-#endif
   snap.outoftime = (outoftime || fired) ? 1 : 0;
+#else
+  snap.outoftime = outoftime ? 1 : 0;
+#endif
   snap.hook_state = hooks_save_and_clear_eval_state();
   return snap;
 }

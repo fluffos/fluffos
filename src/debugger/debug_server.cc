@@ -817,21 +817,27 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
   }
   send_event("stopped", std::move(body));
 
-  s.stopped = true;
-  s.resume = false;
-  DEFER {
-    s.stopped = false;
-    s.resume = false;
-    s.handles.clear();
-    s.handle_dedup.clear();
-    if (!saved_eval.outoftime && saved_eval.hook_state.exempt == 0) {
-      uint64_t const fresh_us = max_eval_cost > 0 ? max_eval_cost : 1000000;
-      constexpr uint64_t kMaxUsForNs = UINT64_MAX / 1000ull;
-      saved_eval.timer_ns = (fresh_us < kMaxUsForNs ? fresh_us : kMaxUsForNs) * 1000ull;
+  struct StoppedGuard {
+    Session& sess;
+    EvalLimitSnapshot& eval_snap;
+    StoppedGuard(Session& target, EvalLimitSnapshot& ev) : sess(target), eval_snap(ev) {
+      sess.stopped = true;
+      sess.resume = false;
     }
-    eval_limit_restore(saved_eval);
-    update_flags();
-  };
+    ~StoppedGuard() {
+      sess.stopped = false;
+      sess.resume = false;
+      sess.handles.clear();
+      sess.handle_dedup.clear();
+      if (!eval_snap.outoftime && eval_snap.hook_state.exempt == 0) {
+        uint64_t const fresh_us = max_eval_cost > 0 ? max_eval_cost : 1000000;
+        constexpr uint64_t kMaxUsForNs = UINT64_MAX / 1000ull;
+        eval_snap.timer_ns = (fresh_us < kMaxUsForNs ? fresh_us : kMaxUsForNs) * 1000ull;
+      }
+      eval_limit_restore(eval_snap);
+      update_flags();
+    }
+  } stopped_guard(s, saved_eval);
   while (!s.resume && s.client && !s.pending_close) {
     if (!transport_wait()) {
       break;
@@ -974,13 +980,19 @@ void lpc_debugger_on_error(const char* err, int caught) {
   if (!(s.break_all || (s.break_uncaught && !caught))) {
     return;
   }
-  s.in_error_hook = true;
-  bool const prev_post_fetch = s.stopped_post_fetch;
-  s.stopped_post_fetch = true;
-  DEFER {
-    s.stopped_post_fetch = prev_post_fetch;
-    s.in_error_hook = false;
-  };
+  struct ErrorHookGuard {
+    dbg::Session& sess;
+    bool prev_post_fetch;
+    explicit ErrorHookGuard(dbg::Session& target)
+        : sess(target), prev_post_fetch(target.stopped_post_fetch) {
+      sess.in_error_hook = true;
+      sess.stopped_post_fetch = true;
+    }
+    ~ErrorHookGuard() {
+      sess.stopped_post_fetch = prev_post_fetch;
+      sess.in_error_hook = false;
+    }
+  } error_hook_guard(s);
   s.last_error = err ? err : "";
   s.last_error_caught = caught != 0;
   dbg::enter_stopped("exception", nullptr, caught ? "Caught LPC error" : "Uncaught LPC error", err);

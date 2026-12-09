@@ -532,6 +532,7 @@ void bind_source_files(const std::unordered_set<std::string>& canons,
       }
 
       int inc_line = -1;
+      bool bound_inc = false;
       if (iit != include_by_canon.end() && !iit->second.empty()) {
         const auto& inc_runs = iit->second;
         auto it = std::lower_bound(inc_runs.begin(), inc_runs.end(), bp.req_line,
@@ -546,6 +547,7 @@ void bind_source_files(const std::unordered_set<std::string>& canons,
           }
           if (inc_bound) {
             inc_line = best_inc;
+            bound_inc = true;
           }
         }
       }
@@ -553,7 +555,7 @@ void bind_source_files(const std::unordered_set<std::string>& canons,
       if (bound_primary) {
         bp.verified = true;
         bp.actual_line = (live_line >= 0) ? live_line : min_primary_line;
-      } else if (inc_line >= 0) {
+      } else if (bound_inc) {
         bp.verified = true;
         bp.actual_line = inc_line;
       }

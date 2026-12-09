@@ -1032,7 +1032,7 @@ djson build_coroutine_stack(int tid, int start, int levels) {
   bool const has_frame = get_frame(kCoroFrameBase + tid, f);
   int const total = has_frame ? 1 : 0;
   start = page_start(start);
-  if (has_frame && start == 0 && (levels <= 0 || levels >= 1)) {
+  if (has_frame && start == 0) {
     frames.push_back(render_frame(kCoroFrameBase + tid, f));
   }
   return djson{{"stackFrames", std::move(frames)}, {"totalFrames", total}};

@@ -19,8 +19,6 @@ const childProcess = require("child_process");
 const repoRoot = path.resolve(__dirname, "..");
 const driverPath = path.resolve(process.argv.at(2) || path.join(repoRoot, "build/src/driver"));
 const suiteDir = path.resolve(process.argv.at(3) || path.join(repoRoot, "testsuite"));
-const baseConfigRel = "etc/config.test";
-const dapConfigRel = "etc/config.dap-smoke.test";
 
 const DEBUGGER_PORT = 47110;
 const DEBUGGER_PASSWORD = "dap-smoke-secret";
@@ -54,9 +52,9 @@ function killProc(proc) {
   runSilent(() => proc.kill("SIGKILL"));
 }
 
-function unlinkQuiet(filePath) {
-  if (fs.existsSync(filePath)) {
-    runSilent(() => fs.unlinkSync(filePath));
+function unlinkDapConfig() {
+  if (fs.existsSync("etc/config.dap-smoke.test")) {
+    runSilent(() => fs.unlinkSync("etc/config.dap-smoke.test"));
   }
 }
 
@@ -76,7 +74,7 @@ function findMarkerLine(lines, marker, label) {
 }
 
 function resolveMasterBpLine() {
-  const lines = fs.readFileSync(path.join(suiteDir, "single/master.lpc"), "utf8").split("\n");
+  const lines = fs.readFileSync("single/master.lpc", "utf8").split("\n");
   return findMarkerLine(lines, "err = catch(login_ob = new(LOGIN_OB))", "master.lpc connect()");
 }
 
@@ -132,7 +130,7 @@ function formatCheckDetail(detail) {
 }
 
 function check(name, ok, detail) {
-  results.push({ name: name, ok: Boolean(ok) });
+  results.push({ name, ok: Boolean(ok) });
   const label = ok ? "PASS" : "FAIL";
   logLine(`${label}  ${name}${formatCheckDetail(detail)}`);
 }
@@ -238,7 +236,7 @@ function rawExchange(port, bytes) {
     });
     const done = (closed) => {
       destroyQuiet(sock);
-      resolve({ got: got, closed: closed });
+      resolve({ got, closed });
     };
     sock.on("close", () => done(true));
     sock.on("error", () => done(true));
@@ -277,7 +275,7 @@ class DapClient {
   }
 
   send(command, args) {
-    const msg = { seq: this.seq++, type: "request", command: command, arguments: args || {} };
+    const msg = { seq: this.seq++, type: "request", command, arguments: args || {} };
     this.transport.sendText(JSON.stringify(msg));
     return msg.seq;
   }
@@ -290,7 +288,7 @@ class DapClient {
     return new Promise((resolve, reject) => {
       const to = setTimeout(() => reject(new Error("dap timeout waiting for " + what)), ms || 10000);
       this.waiters.push({
-        pred: pred,
+        pred,
         resolve: (m) => {
           clearTimeout(to);
           resolve(m);
@@ -366,12 +364,16 @@ async function fetchTopFrame(c) {
 
 function spawnDriverProcess(configRel) {
   const proc = childProcess.spawn(driverPath, [configRel], { cwd: suiteDir, stdio: ["ignore", "pipe", "pipe"] });
-  const state = { proc: proc, log: "" };
+  const state = { proc, log: "", spawnErr: null };
   proc.stdout.on("data", (d) => {
     state.log += d;
   });
   proc.stderr.on("data", (d) => {
     state.log += d;
+  });
+  proc.on("error", (err) => {
+    state.spawnErr = err;
+    state.log += String(err) + "\n";
   });
   process.on("exit", () => killProc(proc));
   return state;
@@ -423,6 +425,10 @@ function hasMasterGlobals(varsResp) {
 function hasMasterLocals(varsResp) {
   const names = (varsResp.body.variables || []).map((v) => v.name);
   return names.includes("login_ob") && names.includes("err");
+}
+
+function hasSourceText(src, needle) {
+  return Boolean(src && src.success && src.body.content.includes(needle));
 }
 
 async function verifyMasterBreakVars(c, bpLine) {
@@ -542,7 +548,7 @@ async function testInitialSession(port, tPort, bpLine) {
 
   const sources = await c.request("loadedSources", {});
   check("loadedSources lists at least one program", sources.body.sources.length > 0);
-  return { c: c, telnet: telnet };
+  return { c, telnet };
 }
 
 function hasMasterObjectInfo(info) {
@@ -554,10 +560,6 @@ function hasMasterObjectInfo(info) {
 
 function listsMasterObject(objList) {
   return isSuccessBody(objList) && objList.body.objects.some((o) => o.name === "/single/master");
-}
-
-function hasSourceText(src, needle) {
-  return Boolean(src && src.success && src.body.content.includes(needle));
 }
 
 function wasClosedEmpty(res) {
@@ -608,10 +610,10 @@ async function testHitCondition(c, tPort, bpLine) {
 }
 
 function makeFixtureContext(c, telnet) {
-  const fixLines = fs.readFileSync(path.join(suiteDir, "clone/dap_fixture.lpc"), "utf8").split("\n");
+  const fixLines = fs.readFileSync("clone/dap_fixture.lpc", "utf8").split("\n");
   const ctx = {
-    c: c,
-    telnet: telnet,
+    c,
+    telnet,
     fixturePath: "/clone/dap_fixture.lpc",
     out: "",
     fixLine: (marker) => findMarkerLine(fixLines, marker, "dap_fixture.lpc"),
@@ -683,39 +685,6 @@ async function checkHoverValues(ev) {
   check("hover never evaluates an expression", !h2.success, JSON.stringify(h2));
 }
 
-async function checkMemoryCleanAfterEval(ctx) {
-  ctx.out = "";
-  ctx.telnet.write("eval return \"/clone/dap_fixture\"->check_mem_clean()\r\n");
-  const got = await waitFor(() => ctx.out.includes("Result = "), 10000);
-  const clean = got && ctx.out.includes("Result = \"\"");
-  check("check_memory reports clean refs after debugger session activity", clean, ctx.out.slice(-200));
-}
-
-async function testFixtureEvaluateAndHover(ctx) {
-  const c = ctx.c;
-  await ctx.setBp({ line: ctx.fixLine("DAP_STEP_INTO_TARGET") });
-  ctx.runCaller();
-  const inAdd = await waitEvent(c, "stopped", 15000);
-  const fe = await fetchTopFrame(c);
-  check("stops in add() for hover and disassembly", inAdd && frameStartsWith(fe, "add ("), JSON.stringify(fe));
-
-  const ev = (expr, mode) => c.request("evaluate", { expression: expr, frameId: fe.id, context: mode || "watch" });
-  await checkHoverValues(ev);
-
-  const eWatch = await ev("a + b", "watch");
-  check("watch evaluate reports disabled", isDisabledError(eWatch), JSON.stringify(eWatch));
-  const eRepl = await ev("a = 40", "repl");
-  check("repl evaluate reports disabled", isDisabledError(eRepl), JSON.stringify(eRepl));
-
-  await testDisassemblyWindow(ctx, fe, ctx.fixLine("DAP_STEP_INTO_TARGET"));
-
-  await c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [] });
-  await c.request("continue", { threadId: 1 });
-  check("the resumed code completes with normal value", await waitFor(() => ctx.out.includes("Result = 50"), 10000), ctx.out.slice(-200));
-
-  await checkMemoryCleanAfterEval(ctx);
-}
-
 function strictlyIncreasingAddrs(ins) {
   for (let i = 1; i < ins.length; i++) {
     if (compareHex(ins.at(i).address, ins.at(i - 1).address) <= 0) {
@@ -771,6 +740,39 @@ async function testDisassemblyWindow(ctx, fc, target) {
   check("instructions carry their source line", hasInstructionAtLine(ins, ctx.fixturePath, target));
 
   await verifyDisassembleEdges(c, ip, target);
+}
+
+async function checkMemoryCleanAfterEval(ctx) {
+  ctx.out = "";
+  ctx.telnet.write("eval return \"/clone/dap_fixture\"->check_mem_clean()\r\n");
+  const got = await waitFor(() => ctx.out.includes("Result = "), 10000);
+  const clean = got && ctx.out.includes("Result = \"\"");
+  check("check_memory reports clean refs after debugger session activity", clean, ctx.out.slice(-200));
+}
+
+async function testFixtureEvaluateAndHover(ctx) {
+  const c = ctx.c;
+  await ctx.setBp({ line: ctx.fixLine("DAP_STEP_INTO_TARGET") });
+  ctx.runCaller();
+  const inAdd = await waitEvent(c, "stopped", 15000);
+  const fe = await fetchTopFrame(c);
+  check("stops in add() for hover and disassembly", inAdd && frameStartsWith(fe, "add ("), JSON.stringify(fe));
+
+  const ev = (expr, mode) => c.request("evaluate", { expression: expr, frameId: fe.id, context: mode || "watch" });
+  await checkHoverValues(ev);
+
+  const eWatch = await ev("a + b", "watch");
+  check("watch evaluate reports disabled", isDisabledError(eWatch), JSON.stringify(eWatch));
+  const eRepl = await ev("a = 40", "repl");
+  check("repl evaluate reports disabled", isDisabledError(eRepl), JSON.stringify(eRepl));
+
+  await testDisassemblyWindow(ctx, fe, ctx.fixLine("DAP_STEP_INTO_TARGET"));
+
+  await c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [] });
+  await c.request("continue", { threadId: 1 });
+  check("the resumed code completes with normal value", await waitFor(() => ctx.out.includes("Result = 50"), 10000), ctx.out.slice(-200));
+
+  await checkMemoryCleanAfterEval(ctx);
 }
 
 async function testConditionsAndLogpointsDisabled(ctx) {
@@ -864,13 +866,13 @@ async function addScopeVariables(c, scope, byName) {
 }
 
 async function collectFrameScopeVars(c, frameId) {
-  const sc = await c.request("scopes", { frameId: frameId });
+  const sc = await c.request("scopes", { frameId });
   const scopeList = sc.body.scopes || [];
   const byName = new Map();
   for (const scope of scopeList) {
     await addScopeVariables(c, scope, byName);
   }
-  return { scopes: scopeList, byName: byName };
+  return { scopes: scopeList, byName };
 }
 
 async function inspectParkedThread(ctx, ct) {
@@ -961,11 +963,15 @@ async function testDisconnectSafety(ctx, drvState, port) {
   c2.transport.close();
 }
 
+function isDriverBootFinished(drvState) {
+  return Boolean(drvState.spawnErr) || drvState.log.includes("Initializations complete");
+}
+
 async function bootAndWaitDriver(tPort) {
-  logLine(`booting ${driverPath} ${dapConfigRel} (debugger port ${DEBUGGER_PORT}, telnet ${tPort})`);
-  const drvState = spawnDriverProcess(dapConfigRel);
-  const up = await waitFor(() => drvState.log.includes("Initializations complete"), 60000);
-  if (!up) {
+  logLine(`booting ${driverPath} etc/config.dap-smoke.test (debugger port ${DEBUGGER_PORT}, telnet ${tPort})`);
+  const drvState = spawnDriverProcess("etc/config.dap-smoke.test");
+  const ready = await waitFor(() => isDriverBootFinished(drvState), 60000);
+  if (!ready || drvState.spawnErr) {
     errLine("driver did not boot; log tail:\n" + drvState.log.slice(-2000));
     process.exit(2);
   }
@@ -987,17 +993,14 @@ async function runFixtureSuite(ctx) {
 }
 
 async function main() {
-  if (!fs.existsSync(driverPath)) {
-    errLine("driver not found: " + driverPath);
-    process.exit(2);
-  }
+  process.chdir(suiteDir);
 
   const bpLine = resolveMasterBpLine();
-  const baseConfig = fs.readFileSync(path.join(suiteDir, baseConfigRel), "utf8");
+  const baseConfig = fs.readFileSync("etc/config.test", "utf8");
   const dapConfig = baseConfig + `\ndebugger port : ${DEBUGGER_PORT}\ndebugger password : ${escapeConfigValue(DEBUGGER_PASSWORD)}\n`;
-  fs.writeFileSync(path.join(suiteDir, dapConfigRel), dapConfig);
+  fs.writeFileSync("etc/config.dap-smoke.test", dapConfig);
   const tPort = telnetPort(dapConfig);
-  process.on("exit", () => unlinkQuiet(path.join(suiteDir, dapConfigRel)));
+  process.on("exit", unlinkDapConfig);
 
   const drvState = await bootAndWaitDriver(tPort);
   await testTcpSecurity(DEBUGGER_PORT);
@@ -1011,7 +1014,7 @@ async function main() {
 
   killProc(drvState.proc);
   await waitFor(() => hasExited(drvState.proc), 10000);
-  unlinkQuiet(path.join(suiteDir, dapConfigRel));
+  unlinkDapConfig();
 
   const failed = results.filter((r) => !r.ok);
   logLine(`\n${results.length - failed.length}/${results.length} debugger smoke checks passed`);

@@ -48,22 +48,23 @@ struct CallbackScope {
 };
 
 std::string format_peer_ip(const struct sockaddr* addr) {
+  if (!addr) {
+    return "unknown";
+  }
   char buf[64] = {0};
-  if (addr) {
-    if (addr->sa_family == AF_INET) {
-      auto const* sin = reinterpret_cast<const struct sockaddr_in*>(addr);
-      if (evutil_inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+  if (addr->sa_family == AF_INET) {
+    auto const* sin = reinterpret_cast<const struct sockaddr_in*>(addr);
+    if (evutil_inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+      return buf;
+    }
+  } else if (addr->sa_family == AF_INET6) {
+    auto const* sin6 = reinterpret_cast<const struct sockaddr_in6*>(addr);
+    if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+      if (evutil_inet_ntop(AF_INET, &sin6->sin6_addr.s6_addr[12], buf, sizeof(buf))) {
         return buf;
       }
-    } else if (addr->sa_family == AF_INET6) {
-      auto const* sin6 = reinterpret_cast<const struct sockaddr_in6*>(addr);
-      if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
-        if (evutil_inet_ntop(AF_INET, &sin6->sin6_addr.s6_addr[12], buf, sizeof(buf))) {
-          return buf;
-        }
-      } else if (evutil_inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf))) {
-        return buf;
-      }
+    } else if (evutil_inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf))) {
+      return buf;
     }
   }
   return "unknown";
