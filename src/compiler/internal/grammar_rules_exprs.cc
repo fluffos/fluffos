@@ -194,13 +194,17 @@ parse_node_t* rule_opt_class_init(parse_node_t* list, parse_node_t* class_init) 
 }
 
 LPC_INT rule_efun_override(const ScratchString* identifier) {
+  if (g_compile.debugger_eval) {
+    yyerror("efun:: override is not allowed in debugger expressions");
+    return -1;
+  }
   LPC_INT res;
   ident_hash_elem_t* ihe;
 
   res = (ihe = lookup_ident(identifier->c_str())) ? ihe->dn.efun_num : -1;
   if (res == -1) {
     yyerror("Unknown efun: %s", identifier->c_str());
-  } else {
+  } else if (compiler_vm_context) {
     push_malloced_string(the_file_name(current_file));
     share_and_push_string(identifier->c_str());
     push_malloced_string(add_slash(main_file_name()));
@@ -214,16 +218,21 @@ LPC_INT rule_efun_override(const ScratchString* identifier) {
 }
 
 LPC_INT rule_efun_override_new() {
-  push_malloced_string(the_file_name(current_file));
-  push_constant_string("new");
-  push_malloced_string(add_slash(main_file_name()));
-  svalue_t* res = safe_apply_master_ob(APPLY_VALID_OVERRIDE, 3);
-  if (!master_approved(res, "valid_override")) {
-    yyerror("Invalid simulated efunction override");
+  if (g_compile.debugger_eval) {
+    yyerror("efun:: override is not allowed in debugger expressions");
     return -1;
-  } else {
-    return new_efun;
   }
+  if (compiler_vm_context) {
+    push_malloced_string(the_file_name(current_file));
+    push_constant_string("new");
+    push_malloced_string(add_slash(main_file_name()));
+    svalue_t* res = safe_apply_master_ob(APPLY_VALID_OVERRIDE, 3);
+    if (!master_approved(res, "valid_override")) {
+      yyerror("Invalid simulated efunction override");
+      return -1;
+    }
+  }
+  return new_efun;
 }
 
 ScratchString* rule_function_name_colon_colon(ScratchString* identifier) {
@@ -591,6 +600,14 @@ void rule_primary_expr_post_dec(parse_node_t** result, parse_node_t* lval) {
   }
 }
 
+static bool debugger_eval_forbids_func(int func_idx, const char* name) {
+  if (!g_compile.debugger_eval || !g_compile.debugger_eval_started) {
+    return false;
+  }
+  return !(FUNCTION_FLAGS(func_idx) & FUNC_INHERITED) ||
+         (name != nullptr && strcmp(name, "__dbg_eval") == 0);
+}
+
 void rule_primary_expr_defined_name(parse_node_t** result, ident_hash_elem_t* ihe) {
   int i;
   if ((i = ihe->dn.local_num) != -1) {
@@ -613,8 +630,7 @@ void rule_primary_expr_defined_name(parse_node_t** result, ident_hash_elem_t* ih
       yyerror("%s", buf);
     }
   } else if (ihe->dn.function_num != -1) {
-    if (g_compile.debugger_eval && g_compile.debugger_eval_started &&
-        !(FUNCTION_FLAGS(ihe->dn.function_num) & FUNC_INHERITED)) {
+    if (debugger_eval_forbids_func(ihe->dn.function_num, ihe->name)) {
       yyerror("Cannot reference '%s' in debugger expression", ihe->name);
       CREATE_ERROR(*result);
       return;
@@ -1006,8 +1022,7 @@ LPC_INT rule_functional_ref(struct ident_hash_elem_t* ihe) {
   if ((idx = ihe->dn.local_num) >= 0) return ((LPC_INT)idx << 8) | FP_L_VAR;
   if ((idx = ihe->dn.global_num) >= 0) return ((LPC_INT)idx << 8) | FP_G_VAR;
   if ((idx = ihe->dn.function_num) >= 0) {
-    if (g_compile.debugger_eval && g_compile.debugger_eval_started &&
-        !(FUNCTION_FLAGS(idx) & FUNC_INHERITED)) {
+    if (debugger_eval_forbids_func(idx, ihe->name)) {
       yyerror("Cannot reference '%s' in debugger expression",
               ihe->name != nullptr ? ihe->name : "?");
       return FP_FUNCTIONAL;
@@ -1242,8 +1257,7 @@ void rule_function_call_defined_name(parse_node_t** result, ident_hash_elem_t* i
   context = saved_context;
   *result = opt_arg_list;
   if ((f = ihe->dn.function_num) != -1) {
-    if (g_compile.debugger_eval && g_compile.debugger_eval_started &&
-        !(FUNCTION_FLAGS(f) & FUNC_INHERITED)) {
+    if (debugger_eval_forbids_func(f, ihe->name)) {
       yyerror("Cannot call '%s' in debugger expression", ihe->name);
       CREATE_ERROR(*result);
     } else {
@@ -1391,8 +1405,7 @@ void rule_function_call_name(parse_node_t** result, const ScratchString* name,
     }
 
     if (f != -1) {
-      if (g_compile.debugger_eval && g_compile.debugger_eval_started &&
-          !(FUNCTION_FLAGS(f) & FUNC_INHERITED)) {
+      if (debugger_eval_forbids_func(f, name->c_str())) {
         yyerror("Cannot call '%s' in debugger expression", name->c_str());
         CREATE_ERROR(*result);
       } else {

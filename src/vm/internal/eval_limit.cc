@@ -4,7 +4,7 @@
 #include "posix_timers.h"
 #include "vm/internal/hooks.h"
 
-volatile int outoftime = 0;
+volatile sig_atomic_t outoftime = 0;
 uint64_t max_eval_cost;
 
 void init_eval() {
@@ -36,29 +36,21 @@ int64_t get_eval() {
 
 EvalLimitSnapshot eval_limit_save() {
   EvalLimitSnapshot snap{};
+  int fired = 0;
 #ifdef __linux__
-  snap.timer_ns = posix_eval_timer_disarm_ns();
+  snap.timer_ns = posix_eval_timer_disarm_and_drain_ns(&fired);
 #endif
-  snap.outoftime = outoftime;
+  snap.outoftime = (outoftime || fired) ? 1 : 0;
   snap.hook_state = hooks_save_and_clear_eval_state();
   return snap;
 }
 
 void eval_limit_restore(const EvalLimitSnapshot& snap) {
-#ifdef __linux__
-  // Disarm any timer from the nested eval before restoring outoftime or
-  // hook state so a late SIGVTALRM cannot clobber the outer state.
-  posix_eval_timer_disarm_ns();
-#endif
   hooks_restore_eval_state(snap.hook_state);
-  if (snap.outoftime) {
-    outoftime = snap.outoftime;
-  } else if (snap.timer_ns > 0) {
-    outoftime = 0;
 #ifdef __linux__
-    posix_eval_timer_set_ns(snap.timer_ns);
+  posix_eval_timer_restore_ns(snap.outoftime ? 0 : snap.timer_ns, &outoftime,
+                              snap.outoftime ? 1 : 0);
+#else
+  outoftime = snap.outoftime ? 1 : 0;
 #endif
-  } else {
-    outoftime = 0;
-  }
 }

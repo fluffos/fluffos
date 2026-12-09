@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include "vm/internal/base/value.h"
 #include "vm/internal/base/vm_stack.h"
 #include "vm/internal/eval_limit.h"
+#include "vm/internal/hooks.h"
 #include "vm/internal/master.h"
 #include "vm/internal/otable.h"
 #include "vm/internal/simul_efun.h"
@@ -51,6 +53,35 @@ namespace {
 constexpr size_t kStringPreviewCap = 200;
 constexpr int kDefaultPage = 1000;
 constexpr size_t kMaxSourceBytes = 2u << 20;
+
+bool stack_has_lvalue(const svalue_t* start, const svalue_t* end_inclusive) {
+  if (!start || !end_inclusive) {
+    return false;
+  }
+  for (const svalue_t* p = start; p <= end_inclusive; ++p) {
+    if (p->type == T_LVALUE || p->type == T_LVALUE_BYTE || p->type == T_LVALUE_RANGE ||
+        p->type == T_LVALUE_CODEPOINT) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool has_inflight_lvalue() {
+  if (stack_has_lvalue(start_of_stack, sp)) {
+    return true;
+  }
+  bool found = false;
+  hooks_for_each_suspended_stack(
+      [](svalue_t* s, svalue_t* e, void* ctx) {
+        auto* flag = static_cast<bool*>(ctx);
+        if (!*flag && stack_has_lvalue(s, e)) {
+          *flag = true;
+        }
+      },
+      nullptr, &found);
+  return found;
+}
 
 inline int page_end(int size, int start, int count) {
   long long const e = static_cast<long long>(start) + count;
@@ -2021,6 +2052,10 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
     err = "evaluation stack full";
     return false;
   }
+  if (has_inflight_lvalue()) {
+    err = "cannot evaluate while an lvalue assignment is in progress";
+    return false;
+  }
 
   vm::Value ob_pin = vm::Value::addref(ob);
   program_t* const expected_prog = ob->prog;
@@ -2067,9 +2102,40 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
     debug_eval_restore_vm_state(&vm_state);
   };
 
-  EvalLimitSnapshot const saved_eval = eval_limit_save();
-  set_eval(max_eval_cost > 0 ? max_eval_cost : 1000000);
-  DEFER { eval_limit_restore(saved_eval); };
+  EvalLimitSnapshot saved_eval = eval_limit_save();
+  bool const non_stopping_hook = !g_session.stopped && g_session.in_hook;
+  auto const eval_start = std::chrono::steady_clock::now();
+  uint64_t eval_budget = max_eval_cost > 0 ? max_eval_cost : 1000000;
+  if (non_stopping_hook) {
+    constexpr uint64_t kMaxNonStoppingBpEvalUs = 500000;  // 0.5s per hit cap
+    if (eval_budget > kMaxNonStoppingBpEvalUs) {
+      eval_budget = kMaxNonStoppingBpEvalUs;
+    }
+  }
+  set_eval(eval_budget);
+  DEFER {
+    if (non_stopping_hook) {
+      int64_t const elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - eval_start)
+                                     .count();
+      if (elapsed_ns > 0 && saved_eval.timer_ns > 0 && !saved_eval.outoftime) {
+        uint64_t const spent = static_cast<uint64_t>(elapsed_ns);
+        if (spent >= saved_eval.timer_ns) {
+          saved_eval.timer_ns = 0;
+          saved_eval.outoftime = 1;
+        } else {
+          saved_eval.timer_ns -= spent;
+        }
+      }
+      // Do not shift g_hook_t0 for automated non-stopping condition/logpoint evals
+      // so hook wall-clock budgets still bound them.
+      saved_eval.hook_state.saved_at_ns = 0;
+      if (elapsed_ns >= 5000000) {
+        g_lpc_debug_poll_countdown = 1;
+      }
+    }
+    eval_limit_restore(saved_eval);
+  };
 
   int runtime_index = -1;
   bool cached = false;

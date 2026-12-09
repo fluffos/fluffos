@@ -96,6 +96,7 @@ struct HookEvalState {
   int64_t credit = 0;
   int64_t allow_used = 0;
   int exempt = 0;
+  int64_t saved_at_ns = 0;
 };
 HookEvalState hooks_save_and_clear_eval_state();
 void hooks_restore_eval_state(const HookEvalState& st);

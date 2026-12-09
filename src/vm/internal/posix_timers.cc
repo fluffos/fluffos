@@ -5,10 +5,15 @@
 
 #include "vm/internal/posix_timers.h"
 
+#include <cerrno>
+#include <csignal>
 #include <cstdio>   // for perror()
 #include <cstdlib>  // for exit()
+#include <pthread.h>
 #include <sys/signal.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "vm/internal/eval_limit.h"
 
@@ -28,7 +33,12 @@ void init_posix_timers(void) {
   /* This mimics the behavior of setitimer in uvalarm.c */
   memset(&sev, 0, sizeof(sev));
   sev.sigev_signo = SIGVTALRM;
+#ifdef SIGEV_THREAD_ID
+  sev.sigev_notify = SIGEV_THREAD_ID;
+  sev._sigev_un._tid = static_cast<pid_t>(syscall(SYS_gettid));
+#else
   sev.sigev_notify = SIGEV_SIGNAL;
+#endif
   sev.sigev_value.sival_ptr = NULL;
 
   int i = -1;
@@ -46,6 +56,18 @@ void init_posix_timers(void) {
   if (i < 0) {
     i = timer_create(CLOCK_REALTIME, &sev, &eval_timer_id);
   }
+#ifdef SIGEV_THREAD_ID
+  if (i < 0 && sev.sigev_notify != SIGEV_SIGNAL) {
+    sev.sigev_notify = SIGEV_SIGNAL;
+    sev._sigev_un._tid = 0;
+#if defined(CLOCK_MONOTONIC)
+    i = timer_create(CLOCK_MONOTONIC, &sev, &eval_timer_id);
+#endif
+    if (i < 0) {
+      i = timer_create(CLOCK_REALTIME, &sev, &eval_timer_id);
+    }
+  }
+#endif
   if (i < 0) {
     perror("init_posix_timers: timer_create");
     exit(-1);
@@ -86,21 +108,61 @@ uint64_t posix_eval_timer_get(void) {
   return it.it_value.tv_sec * static_cast<uint64_t>(1000000) + it.it_value.tv_nsec / 1000;
 }
 
-uint64_t posix_eval_timer_disarm_ns(void) {
+uint64_t posix_eval_timer_disarm_and_drain_ns(int* out_fired) {
+  if (out_fired) {
+    *out_fired = 0;
+  }
+  sigset_t mask;
+  sigset_t oldmask;
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGVTALRM);
+  pthread_sigmask(SIG_BLOCK, &mask, &oldmask);
+
   struct itimerspec zero{};
   struct itimerspec old_it{};
-  if (timer_settime(eval_timer_id, 0, &zero, &old_it) < 0) {
-    return 0;
+  int const rc = timer_settime(eval_timer_id, 0, &zero, &old_it);
+  uint64_t const rem_ns =
+      (rc < 0) ? 0
+               : (static_cast<uint64_t>(old_it.it_value.tv_sec) * 1000000000ull +
+                  static_cast<uint64_t>(old_it.it_value.tv_nsec));
+
+  struct timespec zero_ts{};
+  int sig = 0;
+  while ((sig = sigtimedwait(&mask, nullptr, &zero_ts)) == SIGVTALRM ||
+         (sig < 0 && errno == EINTR)) {
+    if (sig == SIGVTALRM && out_fired) {
+      *out_fired = 1;
+    }
   }
-  return static_cast<uint64_t>(old_it.it_value.tv_sec) * 1000000000ull +
-         static_cast<uint64_t>(old_it.it_value.tv_nsec);
+  pthread_sigmask(SIG_SETMASK, &oldmask, nullptr);
+  return rem_ns;
 }
 
-void posix_eval_timer_set_ns(uint64_t nanos) {
-  struct itimerspec it{};
-  it.it_value.tv_sec = static_cast<time_t>(nanos / 1000000000ull);
-  it.it_value.tv_nsec = static_cast<long>(nanos % 1000000000ull);
-  timer_settime(eval_timer_id, 0, &it, NULL);
+void posix_eval_timer_restore_ns(uint64_t nanos, volatile sig_atomic_t* outoftime_flag,
+                                 sig_atomic_t desired_outoftime) {
+  sigset_t mask;
+  sigset_t oldmask;
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGVTALRM);
+  pthread_sigmask(SIG_BLOCK, &mask, &oldmask);
+
+  struct itimerspec zero{};
+  timer_settime(eval_timer_id, 0, &zero, NULL);
+
+  struct timespec zero_ts{};
+  int sig = 0;
+  while ((sig = sigtimedwait(&mask, nullptr, &zero_ts)) == SIGVTALRM ||
+         (sig < 0 && errno == EINTR)) {
+  }
+
+  *outoftime_flag = desired_outoftime;
+  if (!desired_outoftime && nanos > 0) {
+    struct itimerspec it{};
+    it.it_value.tv_sec = static_cast<time_t>(nanos / 1000000000ull);
+    it.it_value.tv_nsec = static_cast<long>(nanos % 1000000000ull);
+    timer_settime(eval_timer_id, 0, &it, NULL);
+  }
+  pthread_sigmask(SIG_SETMASK, &oldmask, nullptr);
 }
 
 #endif  // __linux__

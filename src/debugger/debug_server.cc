@@ -848,8 +848,8 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
   s.pause_pending = false;
   update_flags();
 
-  // Disarm the wall-clock eval timer while paused; re-arm a fresh budget on resume.
-  set_eval(0);
+  // Pause and snapshot the eval timer / outoftime / hook state while stopped.
+  EvalLimitSnapshot saved_eval = eval_limit_save();
 
   djson body = {{"reason", reason}, {"threadId", 1}, {"allThreadsStopped", true}};
   if (hit_bp_ids && !hit_bp_ids->empty()) {
@@ -871,7 +871,12 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
     s.handles.clear();
     s.handle_dedup.clear();
     release_stop_pinned();
-    set_eval(max_eval_cost > 0 ? max_eval_cost : 1000000);
+    if (!saved_eval.outoftime && saved_eval.hook_state.exempt == 0) {
+      uint64_t const fresh_us = max_eval_cost > 0 ? max_eval_cost : 1000000;
+      constexpr uint64_t kMaxUsForNs = UINT64_MAX / 1000ull;
+      saved_eval.timer_ns = (fresh_us < kMaxUsForNs ? fresh_us : kMaxUsForNs) * 1000ull;
+    }
+    eval_limit_restore(saved_eval);
     update_flags();
   };
   while (!s.resume && s.client && !s.pending_close) {

@@ -1146,7 +1146,7 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
   }
 
   if (exempt) {
-    int64_t const h = us_since(t0);
+    int64_t const h = std::max<int64_t>(0, us_since(g_hook_t0));
     g_hook_exempt--;
     a->eval_us += h;
     int64_t uncharged = h;
@@ -3049,7 +3049,13 @@ void hooks_on_set_eval() {
 int64_t hooks_eval_credit() { return g_hook_eval_credit; }
 
 HookEvalState hooks_save_and_clear_eval_state() {
-  HookEvalState st{g_hook_eval_credit, g_hook_allow_used, g_hook_exempt};
+  int64_t saved_at_ns = 0;
+  if (g_hook_exempt > 0) {
+    saved_at_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+  }
+  HookEvalState st{g_hook_eval_credit, g_hook_allow_used, g_hook_exempt, saved_at_ns};
   g_hook_eval_credit = 0;
   g_hook_allow_used = 0;
   g_hook_exempt = 0;
@@ -3058,6 +3064,14 @@ HookEvalState hooks_save_and_clear_eval_state() {
 }
 
 void hooks_restore_eval_state(const HookEvalState& st) {
+  if (st.exempt > 0 && st.saved_at_ns > 0) {
+    int64_t const now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    if (now_ns > st.saved_at_ns) {
+      g_hook_t0 += std::chrono::nanoseconds(now_ns - st.saved_at_ns);
+    }
+  }
   g_hook_eval_credit = st.credit;
   g_hook_allow_used = st.allow_used;
   g_hook_exempt = st.exempt;

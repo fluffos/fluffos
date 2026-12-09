@@ -2834,7 +2834,7 @@ void yyerror(const char* fmt, ...) {
   }
   report_compile_diagnostic(capture_diagnostic(/*is_warning=*/false, buf));
 #ifdef PACKAGE_MUDLIB_STATS
-  if (compiler_vm_context) {
+  if (compiler_vm_context && !g_compile.debugger_eval) {
     add_errors_for_file(current_file, 1);
   }
 #endif

@@ -1,13 +1,14 @@
 #ifndef EVAL_LIMIT_H
 #define EVAL_LIMIT_H
 
+#include <csignal>
 #include <cstdint>
 
 #include "vm/internal/hooks.h"
 
 // Use to indicate VM execution limits are met. this variable is accessed through signal handler, so
 // it must be volatile.
-extern volatile int outoftime;
+extern volatile sig_atomic_t outoftime;
 
 // TODO: we should simply remove this variable and directly read from RC.
 // Stores the current maximum eval cost, this is only changed through set_eval_limit efun and
@@ -25,7 +26,7 @@ int64_t get_eval();
 
 struct EvalLimitSnapshot {
   uint64_t timer_ns = 0;
-  int outoftime = 0;
+  sig_atomic_t outoftime = 0;
   HookEvalState hook_state{};
 };
 

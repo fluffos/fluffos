@@ -244,6 +244,11 @@ struct RawFrameState {
   size_t hdr_line_pos = 0;
 };
 
+struct BpAddrMeta {
+  program_t* prog = nullptr;
+  size_t prog_idx = 0;
+};
+
 struct Session {
   // ---- transport ----
   struct event_base* base = nullptr;  // private event base (never the main one)
@@ -330,7 +335,9 @@ struct Session {
   std::unordered_map<const program_t*, std::vector<DisasmRow>> disasm_cache;
   uint32_t next_prog_id = 1;
   std::unordered_map<char*, std::vector<int>> bp_addrs;  // live code address -> bp ids
-  std::unordered_map<char*, std::unordered_set<int>> bp_addr_sets;
+  std::unordered_map<char*, BpAddrMeta> bp_addr_meta;
+  std::unordered_map<char*, std::unordered_map<int, size_t>> bp_addr_pos;
+  std::unordered_map<int, std::vector<char*>> bp_bound_addrs;
   std::unordered_map<program_t*, ProgBpEntry> bp_by_prog;
   std::unordered_map<int, SrcBp*> bp_by_id;
 

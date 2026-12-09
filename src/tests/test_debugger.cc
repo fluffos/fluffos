@@ -4,6 +4,7 @@
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
 #include <event2/event.h>
+#include <event2/listener.h>
 #include <event2/util.h>
 
 #include <climits>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <fstream>
 #ifndef _WIN32
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -4112,10 +4114,11 @@ TEST_F(DebuggerTest, DebuggerEvalPreservesOutoftimeAndHookEvalState) {
   EXPECT_EQ(outoftime, 1);
   eval_budget_reset();
 
-  hooks_restore_eval_state(HookEvalState{123, 456, 1});
+  hooks_restore_eval_state(HookEvalState{123, 456, 1, 0});
   EvalLimitSnapshot const snap = eval_limit_save();
   EXPECT_EQ(hooks_eval_credit(), 0);
   EXPECT_EQ(g_hook_eval_active, 0);
+  EXPECT_GT(snap.hook_state.saved_at_ns, 0);
   set_eval(10000);
   eval_limit_restore(snap);
   EXPECT_EQ(hooks_eval_credit(), 123);
@@ -4125,6 +4128,7 @@ TEST_F(DebuggerTest, DebuggerEvalPreservesOutoftimeAndHookEvalState) {
   EXPECT_EQ(restored.allow_used, 456);
   EXPECT_EQ(restored.exempt, 1);
 
+#ifdef __linux__
   auto& s = dbg::g_session;
   s.attached = true;
   s.authed = true;
@@ -4161,6 +4165,7 @@ TEST_F(DebuggerTest, DebuggerEvalPreservesOutoftimeAndHookEvalState) {
       {{"object", ob->obname}, {"expression", "hits"}}, err);
   ASSERT_FALSE(hits_res.is_null()) << err;
   EXPECT_GT(std::stoll(hits_res["result"].get<std::string>()), 0);
+#endif
 }
 
 TEST_F(DebuggerTest, RunCaughtTracksSavedCatchValueInCheckMemory) {
@@ -4280,7 +4285,9 @@ TEST_F(DebuggerTest, RegisterAddrHighFanoutDeduplicatesAndCleansUp) {
   for (const auto& b : res["breakpoints"]) {
     EXPECT_TRUE(b["verified"].get<bool>());
   }
-  EXPECT_FALSE(s.bp_addr_sets.empty());
+  EXPECT_FALSE(s.bp_addr_pos.empty());
+  EXPECT_FALSE(s.bp_bound_addrs.empty());
+  EXPECT_FALSE(s.bp_addr_meta.empty());
 
   const function_t* fcreate = nullptr;
   for (int i = 0; i < ob->prog->num_functions_defined; i++) {
@@ -4297,7 +4304,9 @@ TEST_F(DebuggerTest, RegisterAddrHighFanoutDeduplicatesAndCleansUp) {
 
   dbg::djson cleared = dbg::set_function_breakpoints_request({{"breakpoints", dbg::djson::array()}});
   EXPECT_TRUE(cleared["breakpoints"].empty());
-  EXPECT_TRUE(s.bp_addr_sets.empty());
+  EXPECT_TRUE(s.bp_addr_pos.empty());
+  EXPECT_TRUE(s.bp_bound_addrs.empty());
+  EXPECT_TRUE(s.bp_addr_meta.empty());
 }
 
 TEST_F(DebuggerTest, HoverPathCapsLengthAndDepth) {
@@ -4361,4 +4370,232 @@ TEST_F(DebuggerTest, HoverPathCapsLengthAndDepth) {
       {{"frameId", frame_id}, {"context", "hover"}, {"expression", std::string(5000, 'a')}}, err);
   EXPECT_TRUE(bad_len.is_null());
   EXPECT_EQ(err, "hover expression too long");
+}
+
+TEST_F(DebuggerTest, DebuggerEvalBlocksTargetDefinedDbgEvalAndEfunOverride) {
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  DEFER {
+    CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval;
+    free_svalue(&apply_ret_value, "DebuggerTest");
+    apply_ret_value = const0;
+  };
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+
+  object_t* ob = LoadFixture(
+      "int g = 42;\n"
+      "void set_g(int v) { g = v; }\n"
+      "int get_g() { return g; }\n"
+      "int __dbg_eval() { return 777; }\n",
+      "dbgtest_target_dbg_eval", /*callcreate=*/true);
+  ASSERT_NE(ob, nullptr);
+  {
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      vm::Call(99).apply("set_g", ob, ORIGIN_DRIVER);
+    } catch (...) {
+      restore_context(&econ);
+      FAIL() << "set_g threw";
+    }
+    pop_context(&econ);
+  }
+
+  free_svalue(&apply_ret_value, "DebuggerTest");
+  apply_ret_value.type = T_NUMBER;
+  apply_ret_value.subtype = 0;
+  apply_ret_value.u.number = 987654;
+
+  const char* blocked[] = {
+      "__dbg_eval()",
+      "(: __dbg_eval :)",
+      "evaluate((: __dbg_eval :))",
+      "efun::write(1)",
+      "efun::new(\"/single/master\")",
+      "(: efun::write :)",
+  };
+  std::string err;
+  for (const char* expr : blocked) {
+    err.clear();
+    dbg::djson res = dbg::evaluate_object_request(
+        {{"object", ob->obname}, {"expression", expr}}, err);
+    EXPECT_TRUE(res.is_null()) << "expr unexpectedly succeeded: " << expr << " -> " << res.dump();
+    EXPECT_FALSE(err.empty()) << "missing error for: " << expr;
+  }
+
+  EXPECT_EQ(apply_ret_value.type, T_NUMBER);
+  EXPECT_EQ(apply_ret_value.u.number, 987654);
+
+  err.clear();
+  dbg::djson check_g = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "get_g()"}}, err);
+  ASSERT_FALSE(check_g.is_null()) << err;
+  EXPECT_EQ(check_g["result"].get<std::string>(), "99");
+}
+
+TEST_F(DebuggerTest, DebuggerEvalRefusesInflightStackLvalue) {
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  DEFER { CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval; };
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+
+  object_t* ob = LoadFixture(
+      "int *ga = ({ 10, 20 });\n"
+      "int get0() { return ga[0]; }\n",
+      "dbgtest_inflight_lv", /*callcreate=*/true);
+  ASSERT_NE(ob, nullptr);
+  ASSERT_LT(sp + 4, end_of_stack);
+
+  {
+    svalue_t* const saved_sp = sp;
+    DEFER { sp = saved_sp; };
+
+    unsigned char dummy_byte = 65;
+    sp++;
+    sp->type = T_LVALUE;
+    sp->subtype = 0;
+    sp->u.lvalue = &ob->variables[0];
+
+    std::string err;
+    dbg::djson bad1 = dbg::evaluate_object_request(
+        {{"object", ob->obname}, {"expression", "ga = 0"}}, err);
+    EXPECT_TRUE(bad1.is_null());
+    EXPECT_NE(err.find("lvalue"), std::string::npos) << err;
+
+    sp->type = T_LVALUE_BYTE;
+    sp->subtype = 0;
+    sp->u.lvalue_byte = &dummy_byte;
+
+    err.clear();
+    dbg::djson bad2 = dbg::evaluate_object_request(
+        {{"object", ob->obname}, {"expression", "ga = 0"}}, err);
+    EXPECT_TRUE(bad2.is_null());
+    EXPECT_NE(err.find("lvalue"), std::string::npos) << err;
+  }
+
+  std::string err;
+  dbg::djson ok = dbg::evaluate_object_request(
+      {{"object", ob->obname}, {"expression", "ga[0]"}}, err);
+  ASSERT_FALSE(ok.is_null()) << err;
+  EXPECT_EQ(ok["result"].get<std::string>(), "10");
+}
+
+#ifndef _WIN32
+TEST_F(DebuggerTest, EnterStoppedPreservesOutoftimeAndHookCredit) {
+  auto& s = dbg::g_session;
+  ASSERT_TRUE(dbg::transport_init({0, "127.0.0.1", true}));
+  ASSERT_FALSE(s.listeners.empty());
+
+  evutil_socket_t lfd = evconnlistener_get_fd(s.listeners[0]);
+  ASSERT_NE(lfd, -1);
+  struct sockaddr_in sin{};
+  socklen_t slen = sizeof(sin);
+  ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
+
+  evutil_socket_t cfd = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_NE(cfd, -1);
+  DEFER {
+    dbg::detach_client(true);
+    dbg::transport_shutdown();
+    if (cfd != -1) {
+      evutil_closesocket(cfd);
+    }
+    set_eval(0);
+    eval_budget_reset();
+    hooks_restore_eval_state(HookEvalState{});
+    s.outq.clear();
+  };
+
+  struct sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = sin.sin_port;
+  dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(connect(cfd, reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst)), 0);
+
+  for (int i = 0; i < 50 && !s.client; i++) {
+    dbg::transport_pump();
+    if (!s.client) {
+      usleep(1000);
+    }
+  }
+  ASSERT_NE(s.client, nullptr);
+
+  s.attached = true;
+  s.authed = true;
+  std::string const body = "{\"type\":\"request\",\"seq\":1,\"command\":\"continue\"}";
+  std::string const wire = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+  size_t sent = 0;
+  while (sent < wire.size()) {
+    ssize_t const n = send(cfd, wire.data() + sent, wire.size() - sent, 0);
+    ASSERT_GT(n, 0);
+    sent += static_cast<size_t>(n);
+  }
+
+  outoftime = 1;
+  hooks_restore_eval_state(HookEvalState{123, 456, 0, 0});
+  dbg::enter_stopped("breakpoint", nullptr, nullptr, nullptr);
+
+  EXPECT_EQ(outoftime, 1);
+  EXPECT_EQ(hooks_eval_credit(), 123);
+  HookEvalState const st = hooks_save_and_clear_eval_state();
+  EXPECT_EQ(st.credit, 123);
+  EXPECT_EQ(st.allow_used, 456);
+  EXPECT_EQ(st.exempt, 0);
+}
+#endif
+
+TEST_F(DebuggerTest, UnbindSingleIdIsTargetedNotFullScan) {
+  object_t* ob_fn = LoadFixture("void create() {}\n", "dbgtest_unbind_fn");
+  object_t* ob_src = LoadFixture("int foo() {\n  return 1;\n}\n", "dbgtest_unbind_src");
+  ASSERT_NE(ob_fn, nullptr);
+  ASSERT_NE(ob_src, nullptr);
+
+  auto& s = dbg::g_session;
+  bool const was_attached = s.attached;
+  s.attached = true;
+  DEFER {
+    dbg::breakpoints_clear_all();
+    s.attached = was_attached;
+  };
+
+  dbg::djson fbps = dbg::djson::array();
+  for (int i = 0; i < 100; i++) {
+    fbps.push_back({{"name", "create"}});
+  }
+  dbg::djson fres = dbg::set_function_breakpoints_request({{"breakpoints", std::move(fbps)}});
+  ASSERT_EQ(fres["breakpoints"].size(), 100u);
+  size_t const fn_bound_before = s.bp_bound_addrs.size();
+  EXPECT_EQ(fn_bound_before, 100u);
+
+  // Setting/replacing an unloaded file never populates bp_bound_addrs.
+  dbg::djson pending = dbg::set_breakpoints_request(
+      {{"source", {{"path", "/dbgtest_never_loaded_target"}}},
+       {"breakpoints", dbg::djson::array({{{"line", 5}}})}});
+  ASSERT_EQ(pending["breakpoints"].size(), 1u);
+  EXPECT_FALSE(pending["breakpoints"][0]["verified"].get<bool>());
+  EXPECT_EQ(s.bp_bound_addrs.size(), 100u);
+
+  // Repeatedly replace/clear a single loaded source breakpoint while 100 fn BPs stay live.
+  for (int iter = 0; iter < 200; iter++) {
+    dbg::djson set_one = dbg::set_breakpoints_request(
+        {{"source", {{"path", "/dbgtest_unbind_src"}}},
+         {"breakpoints", dbg::djson::array({{{"line", 2}}})}});
+    ASSERT_EQ(set_one["breakpoints"].size(), 1u);
+    ASSERT_TRUE(set_one["breakpoints"][0]["verified"].get<bool>());
+
+    dbg::djson clr_one = dbg::set_breakpoints_request(
+        {{"source", {{"path", "/dbgtest_unbind_src"}}},
+         {"breakpoints", dbg::djson::array()}});
+    EXPECT_TRUE(clr_one["breakpoints"].empty());
+  }
+
+  EXPECT_EQ(s.bp_bound_addrs.size(), 100u);
+  EXPECT_FALSE(s.bp_addrs.empty());
+  EXPECT_FALSE(s.bp_addr_meta.empty());
+  EXPECT_FALSE(s.bp_addr_pos.empty());
+
+  dbg::breakpoints_clear_all();
+  EXPECT_TRUE(s.bp_addrs.empty());
+  EXPECT_TRUE(s.bp_addr_meta.empty());
+  EXPECT_TRUE(s.bp_addr_pos.empty());
+  EXPECT_TRUE(s.bp_bound_addrs.empty());
+  EXPECT_TRUE(s.bp_by_prog.empty());
 }

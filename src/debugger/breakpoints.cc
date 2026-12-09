@@ -144,27 +144,56 @@ void register_addr(program_t* p, int offset, int bp_id) {
       if (addr > entry.hi) entry.hi = addr;
     }
     entry.pc_mask |= (1ull << (reinterpret_cast<uintptr_t>(addr) & 63));
+    size_t const pidx = entry.addrs.size();
     entry.addrs.push_back(addr);
+    s.bp_addr_meta[addr] = {p, pidx};
   }
   auto& ids = it->second;
-  auto sit = s.bp_addr_sets.find(addr);
+  auto pit = s.bp_addr_pos.find(addr);
   bool added = false;
-  if (sit != s.bp_addr_sets.end()) {
-    added = sit->second.insert(bp_id).second;
+  if (pit != s.bp_addr_pos.end()) {
+    added = pit->second.emplace(bp_id, ids.size()).second;
   } else if (std::find(ids.begin(), ids.end(), bp_id) == ids.end()) {
     added = true;
     if (ids.size() + 1 >= kBpAddrSetThreshold) {
-      auto& id_set = s.bp_addr_sets[addr];
-      id_set.reserve(ids.size() + 1);
-      id_set.insert(ids.begin(), ids.end());
-      id_set.insert(bp_id);
+      auto& id_pos = s.bp_addr_pos[addr];
+      id_pos.reserve(ids.size() + 1);
+      for (size_t k = 0; k < ids.size(); k++) {
+        id_pos.emplace(ids[k], k);
+      }
+      id_pos.emplace(bp_id, ids.size());
     }
   }
   if (added) {
     ids.push_back(bp_id);
+    int cur_bound = 1;
     auto bpit = s.bp_by_id.find(bp_id);
     if (bpit != s.bp_by_id.end() && bpit->second) {
       bpit->second->bound_count++;
+      cur_bound = bpit->second->bound_count;
+    }
+    auto& bound = s.bp_bound_addrs[bp_id];
+    bound.push_back(addr);
+    if (bound.size() > static_cast<size_t>(cur_bound) * 2 + 64) {
+      std::unordered_set<char*> seen;
+      seen.reserve(static_cast<size_t>(cur_bound) + 4);
+      size_t write_idx = 0;
+      for (char* a : bound) {
+        auto ait = s.bp_addrs.find(a);
+        if (ait == s.bp_addrs.end()) {
+          continue;
+        }
+        bool has_id = false;
+        if (auto apit = s.bp_addr_pos.find(a); apit != s.bp_addr_pos.end()) {
+          has_id = apit->second.count(bp_id) > 0;
+        } else {
+          has_id = std::find(ait->second.begin(), ait->second.end(), bp_id) != ait->second.end();
+        }
+        if (has_id && seen.insert(a).second) {
+          bound[write_idx++] = a;
+        }
+      }
+      bound.resize(write_idx);
     }
   }
 }
@@ -174,48 +203,92 @@ void unbind_ids(const std::unordered_set<int>& remove_ids) {
     return;
   }
   auto& s = g_session;
-  for (auto pit = s.bp_by_prog.begin(); pit != s.bp_by_prog.end();) {
-    ProgBpEntry& entry = pit->second;
-    for (size_t i = 0; i < entry.addrs.size();) {
-      char* addr = entry.addrs[i];
+  std::unordered_set<program_t*> dirty_progs;
+  for (int rid : remove_ids) {
+    auto bit = s.bp_bound_addrs.find(rid);
+    if (bit == s.bp_bound_addrs.end()) {
+      continue;
+    }
+    std::vector<char*> addrs = std::move(bit->second);
+    s.bp_bound_addrs.erase(bit);
+
+    for (char* addr : addrs) {
       auto ait = s.bp_addrs.find(addr);
-      if (ait != s.bp_addrs.end()) {
-        auto& ids = ait->second;
-        auto sit = s.bp_addr_sets.find(addr);
-        for (size_t k = 0; k < ids.size();) {
-          if (remove_ids.count(ids[k])) {
-            int const rid = ids[k];
-            if (sit != s.bp_addr_sets.end()) {
-              sit->second.erase(rid);
-            }
-            auto bpit = s.bp_by_id.find(rid);
-            if (bpit != s.bp_by_id.end() && bpit->second && bpit->second->bound_count > 0) {
-              bpit->second->bound_count--;
-            }
-            ids[k] = ids.back();
-            ids.pop_back();
-          } else {
-            k++;
-          }
-        }
-        if (sit != s.bp_addr_sets.end() && (ids.empty() || ids.size() < kBpAddrSetThreshold)) {
-          s.bp_addr_sets.erase(sit);
-        }
-        if (ids.empty()) {
-          s.bp_addrs.erase(ait);
-          entry.addrs[i] = entry.addrs.back();
-          entry.addrs.pop_back();
-          continue;
-        }
-      } else {
-        entry.addrs[i] = entry.addrs.back();
-        entry.addrs.pop_back();
+      if (ait == s.bp_addrs.end()) {
         continue;
       }
-      i++;
+      auto& ids = ait->second;
+      auto pit = s.bp_addr_pos.find(addr);
+      bool removed = false;
+      if (pit != s.bp_addr_pos.end()) {
+        auto id_it = pit->second.find(rid);
+        if (id_it != pit->second.end()) {
+          size_t const idx = id_it->second;
+          pit->second.erase(id_it);
+          int const last_id = ids.back();
+          if (idx + 1 < ids.size()) {
+            ids[idx] = last_id;
+            pit->second[last_id] = idx;
+          }
+          ids.pop_back();
+          removed = true;
+        }
+      } else {
+        for (size_t k = 0; k < ids.size(); k++) {
+          if (ids[k] == rid) {
+            ids[k] = ids.back();
+            ids.pop_back();
+            removed = true;
+            break;
+          }
+        }
+      }
+      if (!removed) {
+        continue;
+      }
+      auto bpit = s.bp_by_id.find(rid);
+      if (bpit != s.bp_by_id.end() && bpit->second && bpit->second->bound_count > 0) {
+        bpit->second->bound_count--;
+      }
+      if (pit != s.bp_addr_pos.end() && ids.size() < kBpAddrSetThreshold) {
+        s.bp_addr_pos.erase(pit);
+      }
+      if (ids.empty()) {
+        s.bp_addrs.erase(ait);
+        s.bp_addr_pos.erase(addr);
+        auto mit = s.bp_addr_meta.find(addr);
+        if (mit != s.bp_addr_meta.end()) {
+          program_t* owner = mit->second.prog;
+          size_t const pidx = mit->second.prog_idx;
+          s.bp_addr_meta.erase(mit);
+          auto pgit = s.bp_by_prog.find(owner);
+          if (pgit != s.bp_by_prog.end()) {
+            auto& paddrs = pgit->second.addrs;
+            if (pidx < paddrs.size() && paddrs[pidx] == addr) {
+              char* moved = paddrs.back();
+              if (pidx + 1 < paddrs.size()) {
+                paddrs[pidx] = moved;
+                auto moved_it = s.bp_addr_meta.find(moved);
+                if (moved_it != s.bp_addr_meta.end()) {
+                  moved_it->second.prog_idx = pidx;
+                }
+              }
+              paddrs.pop_back();
+              dirty_progs.insert(owner);
+            }
+          }
+        }
+      }
     }
+  }
+  for (program_t* owner : dirty_progs) {
+    auto pgit = s.bp_by_prog.find(owner);
+    if (pgit == s.bp_by_prog.end()) {
+      continue;
+    }
+    ProgBpEntry& entry = pgit->second;
     if (entry.addrs.empty()) {
-      pit = s.bp_by_prog.erase(pit);
+      s.bp_by_prog.erase(pgit);
     } else {
       entry.lo = entry.addrs[0];
       entry.hi = entry.addrs[0];
@@ -225,7 +298,6 @@ void unbind_ids(const std::unordered_set<int>& remove_ids) {
         if (a > entry.hi) entry.hi = a;
         entry.pc_mask |= (1ull << (reinterpret_cast<uintptr_t>(a) & 63));
       }
-      ++pit;
     }
   }
 }
@@ -471,7 +543,9 @@ void rebind_source_files(const std::unordered_set<std::string>& canons,
       continue;
     }
     for (auto& bp : sit->second) {
-      remove_ids.insert(bp.id);
+      if (bp.bound_count > 0 || s.bp_bound_addrs.count(bp.id)) {
+        remove_ids.insert(bp.id);
+      }
       s.bp_by_id[bp.id] = &bp;
       bp.verified = false;
       bp.actual_line = bp.req_line;
@@ -684,7 +758,9 @@ djson set_breakpoints_request(const djson& args, std::string* err) {
   std::unordered_set<int> old_ids;
   if (auto old_it = s.bps.find(canon); old_it != s.bps.end()) {
     for (const auto& bp : old_it->second) {
-      old_ids.insert(bp.id);
+      if (bp.bound_count > 0 || s.bp_bound_addrs.count(bp.id)) {
+        old_ids.insert(bp.id);
+      }
       s.bp_by_id.erase(bp.id);
     }
   }
@@ -783,7 +859,9 @@ djson set_function_breakpoints_request(const djson& args, std::string* err) {
   }
   std::unordered_set<int> old_ids;
   for (const auto& fb : s.fbps) {
-    old_ids.insert(fb.bp.id);
+    if (fb.bp.bound_count > 0 || s.bp_bound_addrs.count(fb.bp.id)) {
+      old_ids.insert(fb.bp.id);
+    }
     s.bp_by_id.erase(fb.bp.id);
   }
   unbind_ids(old_ids);
@@ -1103,12 +1181,14 @@ void breakpoints_on_program_freed(program_t* prog) {
       if (bpit != s.bp_by_id.end() && bpit->second) {
         if (--bpit->second->bound_count <= 0) {
           bpit->second->bound_count = 0;
+          s.bp_bound_addrs.erase(id);
           dropped_ids.insert(id);
         }
       }
     }
     s.bp_addrs.erase(ait);
-    s.bp_addr_sets.erase(addr);
+    s.bp_addr_pos.erase(addr);
+    s.bp_addr_meta.erase(addr);
   }
 
   std::unordered_set<std::string> affected_canons;
@@ -1169,7 +1249,9 @@ void breakpoints_clear_all() {
   s.fbps.clear();
   s.fbps_by_fn.clear();
   s.bp_addrs.clear();
-  s.bp_addr_sets.clear();
+  s.bp_addr_meta.clear();
+  s.bp_addr_pos.clear();
+  s.bp_bound_addrs.clear();
   s.bp_by_prog.clear();
   s.bp_by_id.clear();
   invalidate_bp_cache();

@@ -758,6 +758,9 @@ void i_generate_node(parse_node_t* expr) {
       end_pushes();
       if (expr->v.number == F_CALL_FUNCTION_BY_ADDRESS) {
         expr->l.number = comp_def_index_map[expr->l.number];
+        if (g_compile.debugger_eval && expr->l.number >= comp_last_inherited) {
+          yyerror("Cannot call wrapper function in debugger expression");
+        }
       }
       ins_byte(expr->v.number);
       ins_short(expr->l.number);
@@ -1046,9 +1049,14 @@ void i_generate_node(parse_node_t* expr) {
         case FP_SIMUL:
           ins_short(expr->v.number >> 8);
           break;
-        case FP_LOCAL:
-          ins_short(comp_def_index_map[expr->v.number >> 8]);
+        case FP_LOCAL: {
+          int const mapped = comp_def_index_map[expr->v.number >> 8];
+          if (g_compile.debugger_eval && mapped >= comp_last_inherited) {
+            yyerror("Cannot reference wrapper function in debugger expression");
+          }
+          ins_short(mapped);
           break;
+        }
         case FP_EFUN:
           ins_short(predefs[expr->v.number >> 8].token);
           break;
