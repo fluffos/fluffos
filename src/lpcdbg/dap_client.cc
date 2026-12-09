@@ -1,10 +1,10 @@
 #include "lpcdbg/dap_client.h"
 
-#include <algorithm>
-#include <cctype>
-#include <cerrno>
-#include <chrono>
-#include <cstring>
+#include <event2/buffer.h>
+#include <event2/bufferevent.h>
+#include <event2/event.h>
+#include <event2/thread.h>
+#include <event2/util.h>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -16,147 +16,134 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
-#include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <sys/socket.h>
-#include <sys/types.h>
-#include <sys/uio.h>
 #include <unistd.h>
 #endif
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <limits>
+#include <utility>
 
 namespace lpcdbg {
 
 namespace {
 
+struct LibeventGlobalInit {
 #ifdef _WIN32
-struct WinsockInit {
-  WinsockInit() {
+  bool wsa_ok = false;
+#endif
+  LibeventGlobalInit() {
+#ifdef _WIN32
     WSADATA wsa{};
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    evthread_use_windows_threads();
+#else
+    evthread_use_pthreads();
+#endif
   }
-  ~WinsockInit() { WSACleanup(); }
+  ~LibeventGlobalInit() {
+#ifdef _WIN32
+    if (wsa_ok) {
+      WSACleanup();
+    }
+#endif
+  }
 };
 
-void ensure_winsock() {
-  static WinsockInit const init;
+void ensure_libevent_init() {
+  static LibeventGlobalInit const init;
+  (void)init;
 }
 
-using SocketHandle = SOCKET;
-constexpr SocketHandle kInvalidSock = INVALID_SOCKET;
+std::string json_str_or(const nlohmann::json& obj, const char* key, std::string_view def = "") {
+  if (!obj.is_object()) return std::string(def);
+  auto it = obj.find(key);
+  if (it == obj.end() || !it->is_string()) return std::string(def);
+  return it->get_ref<const std::string&>();
+}
 
-SocketHandle to_handle(intptr_t s) { return s < 0 ? kInvalidSock : static_cast<SocketHandle>(s); }
-intptr_t from_handle(SocketHandle s) { return s == kInvalidSock ? -1 : static_cast<intptr_t>(s); }
+int json_int_or(const nlohmann::json& obj, const char* key, int def = 0) {
+  if (!obj.is_object()) return def;
+  auto it = obj.find(key);
+  if (it == obj.end() || !it->is_number_integer()) return def;
+  int64_t v = it->get<int64_t>();
+  if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) return def;
+  return static_cast<int>(v);
+}
 
-void close_native_socket(SocketHandle s) {
-  if (s != kInvalidSock) {
-    closesocket(s);
+bool json_bool_or(const nlohmann::json& obj, const char* key, bool def = false) {
+  if (!obj.is_object()) return def;
+  auto it = obj.find(key);
+  if (it == obj.end() || !it->is_boolean()) return def;
+  return it->get<bool>();
+}
+
+bool ascii_iequals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
   }
+  return true;
 }
 
-void shutdown_native_socket(SocketHandle s) {
-  if (s != kInvalidSock) {
-    shutdown(s, SD_BOTH);
-  }
-}
-
-bool set_nonblocking(SocketHandle s, bool nb) {
-  u_long mode = nb ? 1 : 0;
-  return ioctlsocket(s, FIONBIO, &mode) == 0;
-}
-
-int last_sock_err() { return WSAGetLastError(); }
-bool is_in_progress(int err) { return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS; }
-std::string format_sock_err(int err) { return "Winsock error " + std::to_string(err); }
-#else
-using SocketHandle = int;
-constexpr SocketHandle kInvalidSock = -1;
-
-SocketHandle to_handle(intptr_t s) { return static_cast<int>(s); }
-intptr_t from_handle(SocketHandle s) { return static_cast<intptr_t>(s); }
-
-void close_native_socket(SocketHandle s) {
-  if (s >= 0) {
-    ::close(s);
-  }
-}
-
-void shutdown_native_socket(SocketHandle s) {
-  if (s >= 0) {
-    ::shutdown(s, SHUT_RDWR);
-  }
-}
-
-bool set_nonblocking(SocketHandle s, bool nb) {
-  int flags = fcntl(s, F_GETFL, 0);
-  if (flags < 0) return false;
-  if (nb) {
-    flags |= O_NONBLOCK;
-  } else {
-    flags &= ~O_NONBLOCK;
-  }
-  return fcntl(s, F_SETFL, flags) == 0;
-}
-
-int last_sock_err() { return errno; }
-bool is_in_progress(int err) { return err == EINPROGRESS; }
-std::string format_sock_err(int err) { return std::strerror(err); }
-#endif
-
-std::string to_lower_ascii(std::string_view sv) {
-  std::string out(sv.size(), '\0');
-  for (size_t i = 0; i < sv.size(); ++i) {
-    out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(sv[i])));
-  }
-  return out;
-}
-
-std::string_view trim_ows(std::string_view sv) {
-  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
-  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
-  return sv;
-}
-
-bool parse_content_length_header(std::string_view header, size_t& out_len, std::string& err) {
+bool parse_content_length_header(std::string_view hdr, size_t& content_len, std::string& err) {
   bool found = false;
   size_t pos = 0;
-  while (pos <= header.size()) {
-    size_t nl = header.find("\r\n", pos);
-    std::string_view line = (nl == std::string_view::npos) ? header.substr(pos)
-                                                           : header.substr(pos, nl - pos);
+  while (pos <= hdr.size()) {
+    size_t nl = hdr.find("\r\n", pos);
+    std::string_view line =
+        (nl == std::string_view::npos) ? hdr.substr(pos) : hdr.substr(pos, nl - pos);
+    if (line.find('\n') != std::string_view::npos) {
+      err = "Malformed DAP header line ending";
+      return false;
+    }
     if (!line.empty()) {
       size_t colon = line.find(':');
-      if (colon != std::string_view::npos) {
-        std::string key = to_lower_ascii(trim_ows(line.substr(0, colon)));
-        if (key == "content-length") {
-          std::string_view val = trim_ows(line.substr(colon + 1));
-          if (val.empty()) {
-            err = "Empty Content-Length header";
-            return false;
-          }
-          size_t parsed = 0;
-          for (char ch : val) {
-            if (ch < '0' || ch > '9') {
-              err = "Invalid Content-Length value";
-              return false;
-            }
-            size_t digit = static_cast<size_t>(ch - '0');
-            if (parsed > (kMaxDapBodyBytes - digit) / 10) {
-              err = "Content-Length exceeds maximum frame size";
-              return false;
-            }
-            parsed = parsed * 10 + digit;
-          }
-          if (found && parsed != out_len) {
-            err = "Conflicting Content-Length headers";
-            return false;
-          }
-          out_len = parsed;
-          found = true;
+      if (colon == std::string_view::npos) {
+        err = "Malformed DAP header line";
+        return false;
+      }
+      std::string_view key = line.substr(0, colon);
+      while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.remove_suffix(1);
+      std::string_view val = line.substr(colon + 1);
+      while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+      while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
+
+      if (ascii_iequals(key, "content-length")) {
+        if (found) {
+          err = "Duplicate Content-Length header";
+          return false;
         }
+        if (val.empty()) {
+          err = "Empty Content-Length header";
+          return false;
+        }
+        uint64_t parsed = 0;
+        for (char c : val) {
+          if (c < '0' || c > '9') {
+            err = "Invalid Content-Length value";
+            return false;
+          }
+          parsed = parsed * 10 + static_cast<uint64_t>(c - '0');
+          if (parsed > kMaxDapBodyBytes) {
+            err = "DAP frame exceeds maximum payload size";
+            return false;
+          }
+        }
+        content_len = static_cast<size_t>(parsed);
+        found = true;
       }
     }
     if (nl == std::string_view::npos) break;
@@ -169,378 +156,595 @@ bool parse_content_length_header(std::string_view header, size_t& out_len, std::
   return true;
 }
 
-bool wait_connect_complete(SocketHandle s, int timeout_ms, int& out_err) {
-#ifdef _WIN32
-  fd_set wfds, efds;
-  FD_ZERO(&wfds);
-  FD_ZERO(&efds);
-  FD_SET(s, &wfds);
-  FD_SET(s, &efds);
-  timeval tv{};
-  tv.tv_sec = timeout_ms / 1000;
-  tv.tv_usec = (timeout_ms % 1000) * 1000;
-  int rc = select(0, nullptr, &wfds, &efds, timeout_ms >= 0 ? &tv : nullptr);
-  if (rc == 0) {
-    out_err = WSAETIMEDOUT;
-    return false;
-  }
-  if (rc < 0) {
-    out_err = last_sock_err();
-    return false;
-  }
-  int so_err = 0;
-  int slen = sizeof(so_err);
-  if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &slen) != 0) {
-    out_err = last_sock_err();
-    return false;
-  }
-  if (so_err != 0) {
-    out_err = so_err;
-    return false;
-  }
-  return true;
-#else
-  pollfd pfd{};
-  pfd.fd = s;
-  pfd.events = POLLOUT;
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-  while (true) {
-    int rem = -1;
-    if (timeout_ms >= 0) {
-      auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-          deadline - std::chrono::steady_clock::now());
-      if (left.count() <= 0) {
-        out_err = ETIMEDOUT;
+// Fast iterative bracket-depth check so deeply nested payloads cannot trigger recursive copy UB.
+bool check_json_depth(std::string_view sv, size_t max_depth) {
+  size_t depth = 0;
+  bool in_string = false;
+  bool escape = false;
+  for (char c : sv) {
+    if (in_string) {
+      if (escape) {
+        escape = false;
+      } else if (c == '\\') {
+        escape = true;
+      } else if (c == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_string = true;
+    } else if (c == '{' || c == '[') {
+      if (++depth > max_depth) {
         return false;
       }
-      rem = static_cast<int>(left.count());
+    } else if (c == '}' || c == ']') {
+      if (depth > 0) --depth;
     }
-    int rc = ::poll(&pfd, 1, rem);
-    if (rc < 0 && errno == EINTR) continue;
-    if (rc == 0) {
-      out_err = ETIMEDOUT;
-      return false;
-    }
-    if (rc < 0) {
-      out_err = errno;
-      return false;
-    }
-    int so_err = 0;
-    socklen_t slen = sizeof(so_err);
-    if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0) {
-      out_err = errno;
-      return false;
-    }
-    if (so_err != 0) {
-      out_err = so_err;
-      return false;
-    }
-    return true;
+  }
+  return true;
+}
+
+void configure_connected_socket(evutil_socket_t fd) {
+  if (fd < 0) return;
+  int nodelay = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
+             sizeof(nodelay));
+#ifdef SO_NOSIGPIPE
+  int nosig = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&nosig), sizeof(nosig));
+#endif
+#ifndef _WIN32
+  int flags = fcntl(fd, F_GETFD, 0);
+  if (flags >= 0) {
+    fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
   }
 #endif
+}
+
+struct TimeoutFlag {
+  struct event_base* base = nullptr;
+  bool fired = false;
+};
+
+void on_wait_timeout(evutil_socket_t /*fd*/, short /*what*/, void* arg) {
+  auto* tf = static_cast<TimeoutFlag*>(arg);
+  tf->fired = true;
+  if (tf->base) {
+    event_base_loopbreak(tf->base);
+  }
+}
+
+class ScopedTimer {
+ public:
+  ScopedTimer(struct event_base* base, int64_t ms, TimeoutFlag& flag) {
+    flag.base = base;
+    flag.fired = false;
+    ev_ = evtimer_new(base, on_wait_timeout, &flag);
+    if (ev_) {
+      int64_t clamped = std::max<int64_t>(0, ms);
+      struct timeval tv{};
+      tv.tv_sec = static_cast<decltype(tv.tv_sec)>(clamped / 1000);
+      tv.tv_usec = static_cast<decltype(tv.tv_usec)>((clamped % 1000) * 1000);
+      evtimer_add(ev_, &tv);
+    }
+  }
+  ~ScopedTimer() {
+    if (ev_) {
+      event_del(ev_);
+      event_free(ev_);
+    }
+  }
+
+  ScopedTimer(const ScopedTimer&) = delete;
+  ScopedTimer& operator=(const ScopedTimer&) = delete;
+
+ private:
+  struct event* ev_ = nullptr;
+};
+
+struct ConnectState {
+  struct event_base* base = nullptr;
+  bool done = false;
+  bool ok = false;
+  int sock_err = 0;
+};
+
+void on_connect_event(struct bufferevent* /*bev*/, short what, void* ctx) {
+  auto* st = static_cast<ConnectState*>(ctx);
+  if (what & BEV_EVENT_CONNECTED) {
+    st->done = true;
+    st->ok = true;
+  } else if (what & (BEV_EVENT_ERROR | BEV_EVENT_EOF)) {
+    st->done = true;
+    st->ok = false;
+    st->sock_err = EVUTIL_SOCKET_ERROR();
+  }
+  if (st->done && st->base) {
+    event_base_loopbreak(st->base);
+  }
 }
 
 }  // namespace
 
 std::string encode_dap_frame(const nlohmann::json& msg) {
-  std::string body = msg.dump();
-  std::string out = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+  std::string body = msg.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+  std::string out;
+  out.reserve(32 + body.size());
+  out += "Content-Length: ";
+  out += std::to_string(body.size());
+  out += "\r\n\r\n";
   out += body;
   return out;
 }
 
-bool DapFrameParser::feed(std::string_view chunk, std::vector<nlohmann::json>& out, std::string& err) {
+bool DapFrameParser::feed(std::string_view chunk, std::vector<nlohmann::json>& out,
+                          std::string& err) {
   buf_.append(chunk.data(), chunk.size());
+
   while (true) {
-    size_t hdr_end = buf_.find("\r\n\r\n");
-    if (hdr_end == std::string::npos) {
-      if (buf_.size() > kMaxDapHeaderBytes) {
+    if (!has_header_) {
+      size_t avail = buf_.size() - pos_;
+      size_t hdr_abs = buf_.find("\r\n\r\n", pos_);
+      if (hdr_abs == std::string::npos) {
+        if (avail > kMaxDapHeaderBytes) {
+          err = "DAP header exceeds maximum size";
+          return false;
+        }
+        break;
+      }
+      size_t rel_hdr_end = hdr_abs - pos_;
+      if (rel_hdr_end > kMaxDapHeaderBytes) {
         err = "DAP header exceeds maximum size";
         return false;
       }
-      return true;
+      size_t content_len = 0;
+      if (!parse_content_length_header(std::string_view(buf_.data() + pos_, rel_hdr_end),
+                                       content_len, err)) {
+        return false;
+      }
+      body_off_ = rel_hdr_end + 4;
+      body_len_ = content_len;
+      has_header_ = true;
+      if (pos_ + body_off_ + body_len_ > buf_.capacity()) {
+        buf_.reserve(pos_ + body_off_ + body_len_);
+      }
     }
-    if (hdr_end > kMaxDapHeaderBytes) {
-      err = "DAP header exceeds maximum size";
+
+    if (buf_.size() - pos_ < body_off_ + body_len_) {
+      break;
+    }
+
+    std::string_view body(buf_.data() + pos_ + body_off_, body_len_);
+    if (!check_json_depth(body, kMaxDapJsonDepth)) {
+      err = "DAP JSON exceeds maximum nesting depth";
       return false;
     }
-    size_t content_len = 0;
-    if (!parse_content_length_header(std::string_view(buf_.data(), hdr_end), content_len, err)) {
-      return false;
-    }
-    size_t payload_off = hdr_end + 4;
-    if (buf_.size() - payload_off < content_len) {
-      return true;
-    }
-    std::string_view body(buf_.data() + payload_off, content_len);
     nlohmann::json parsed = nlohmann::json::parse(body.begin(), body.end(), nullptr, false);
-    if (parsed.is_discarded()) {
-      err = "Malformed JSON in DAP frame";
+    if (parsed.is_discarded() || !parsed.is_object()) {
+      err = "Malformed JSON object in DAP frame";
       return false;
     }
     out.push_back(std::move(parsed));
-    buf_.erase(0, payload_off + content_len);
+    pos_ += body_off_ + body_len_;
+    has_header_ = false;
+    body_off_ = 0;
+    body_len_ = 0;
   }
+
+  if (pos_ >= buf_.size()) {
+    buf_.clear();
+    pos_ = 0;
+    if (buf_.capacity() > 65536) {
+      std::string().swap(buf_);
+    }
+  } else if (pos_ > 0) {
+    buf_.erase(0, pos_);
+    pos_ = 0;
+  }
+  return true;
 }
 
 DapClient::DapClient() {
-#ifdef _WIN32
-  ensure_winsock();
-#endif
+  ensure_libevent_init();
+  base_ = event_base_new();
 }
 
-DapClient::~DapClient() { close(); }
-
-int DapClient::wake_fd() const { return wake_read_fd_; }
-
-void DapClient::signal_wake() {
-#ifndef _WIN32
-  if (wake_write_fd_ >= 0) {
-    char b = 1;
-    ssize_t unused = ::write(wake_write_fd_, &b, 1);
-    (void)unused;
+DapClient::~DapClient() {
+  close();
+  if (base_) {
+    event_base_free(base_);
+    base_ = nullptr;
   }
-#endif
 }
 
-void DapClient::drain_wake() {
-#ifndef _WIN32
-  if (wake_read_fd_ >= 0) {
-    char buf[64];
-    iovec iov{buf, sizeof(buf)};
-    while (::readv(wake_read_fd_, &iov, 1) > 0) {
+void DapClient::close_bev_only() {
+  if (bev_) {
+    bufferevent_setcb(bev_, nullptr, nullptr, nullptr, nullptr);
+    bufferevent_free(bev_);
+    bev_ = nullptr;
+  }
+  connected_ = false;
+}
+
+void DapClient::on_read(struct bufferevent* /*bev*/, void* ctx) {
+  static_cast<DapClient*>(ctx)->handle_read();
+}
+
+void DapClient::on_event(struct bufferevent* /*bev*/, short what, void* ctx) {
+  static_cast<DapClient*>(ctx)->handle_bev_event(what);
+}
+
+void DapClient::enqueue_event(nlohmann::json&& evt) {
+  if (events_.size() >= kMaxQueuedEvents) {
+    bool evicted = false;
+    for (auto it = events_.begin(); it != events_.end(); ++it) {
+      std::string ev_name = json_str_or(*it, "event");
+      if (ev_name != "stopped" && ev_name != "terminated" && ev_name != "_closed") {
+        events_.erase(it);
+        evicted = true;
+        break;
+      }
+    }
+    if (!evicted) {
+      events_.pop_front();
     }
   }
-#endif
+  events_.push_back(std::move(evt));
 }
 
-void DapClient::close_socket_only() {
-  SocketHandle s = to_handle(sock_);
-  sock_ = -1;
-  close_native_socket(s);
+void DapClient::handle_read() {
+  if (!bev_) return;
+  try {
+    struct evbuffer* in = bufferevent_get_input(bev_);
+    std::vector<nlohmann::json> msgs;
+    while (bev_) {
+      size_t avail = evbuffer_get_length(in);
+      if (avail == 0) break;
+      char buf[16384];
+      size_t n = bufferevent_read(bev_, buf, std::min(avail, sizeof(buf)));
+      if (n == 0) break;
+      std::string perr;
+      if (!parser_.feed(std::string_view(buf, n), msgs, perr)) {
+        read_err_ = std::move(perr);
+        close_bev_only();
+        if (!closing_) {
+          enqueue_event(
+              nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}});
+        }
+        if (base_) event_base_loopbreak(base_);
+        return;
+      }
+    }
+
+    for (auto& msg : msgs) {
+      std::string mtype = json_str_or(msg, "type");
+      if (mtype == "response") {
+        int rseq = json_int_or(msg, "request_seq", -1);
+        auto req_it = inflight_reqs_.find(rseq);
+        if (req_it != inflight_reqs_.end()) {
+          std::string cmd = json_str_or(msg, "command");
+          bool ok = json_bool_or(msg, "success", false);
+          if (!ok || cmd.empty() || cmd == req_it->second) {
+            responses_[rseq] = std::move(msg);
+          }
+        }
+      } else if (mtype == "event") {
+        std::string ev_name = json_str_or(msg, "event");
+        if (!ev_name.empty() && ev_name.front() != '_') {
+          enqueue_event(std::move(msg));
+        }
+      }
+    }
+
+    if (!msgs.empty() && base_) {
+      event_base_loopbreak(base_);
+    }
+  } catch (const std::exception& e) {
+    read_err_ = std::string("Protocol error: ") + e.what();
+    close_bev_only();
+    if (!closing_) {
+      enqueue_event(
+          nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}});
+    }
+    if (base_) event_base_loopbreak(base_);
+  }
+}
+
+void DapClient::handle_bev_event(short what) {
+  if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR)) {
+    if ((what & BEV_EVENT_ERROR) && read_err_.empty()) {
+      int sock_err = EVUTIL_SOCKET_ERROR();
+      if (sock_err != 0) {
+        read_err_ = std::string("Read error: ") + evutil_socket_error_to_string(sock_err);
+      }
+    }
+    close_bev_only();
+    if (!closing_) {
+      enqueue_event(
+          nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}});
+    }
+    if (base_) {
+      event_base_loopbreak(base_);
+    }
+  }
 }
 
 bool DapClient::connect(const std::string& host, int port, std::string& err, int connect_timeout_ms) {
   close();
+  if (!base_) {
+    base_ = event_base_new();
+    if (!base_) {
+      err = "Failed to initialize libevent loop";
+      return false;
+    }
+  }
+
   closing_ = false;
   read_err_.clear();
+  parser_.reset();
 
-#ifndef _WIN32
-  int fds[2] = {-1, -1};
-  if (::pipe(fds) == 0) {
-    for (int i = 0; i < 2; ++i) {
-      int fl = fcntl(fds[i], F_GETFL, 0);
-      if (fl >= 0) fcntl(fds[i], F_SETFL, fl | O_NONBLOCK);
-      int fdfl = fcntl(fds[i], F_GETFD, 0);
-      if (fdfl >= 0) fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
-    }
-    wake_read_fd_ = fds[0];
-    wake_write_fd_ = fds[1];
-  }
-#endif
-
-  struct addrinfo hints {};
+  struct evutil_addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
-  struct addrinfo* res = nullptr;
+  struct evutil_addrinfo* res = nullptr;
   std::string port_str = std::to_string(port);
-  int gai = getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
+  int gai = evutil_getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
   if (gai != 0 || !res) {
-    err = std::string("Cannot resolve ") + host + ":" + port_str + ": " + gai_strerror(gai);
-    close();
+    err = "Cannot resolve " + host + ":" + port_str + ": " + evutil_gai_strerror(gai);
     return false;
   }
 
-  SocketHandle s = kInvalidSock;
-  int last_err = 0;
-  for (struct addrinfo* p = res; p; p = p->ai_next) {
-    SocketHandle cand = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-    if (cand == kInvalidSock) {
-      last_err = last_sock_err();
-      continue;
-    }
-    set_nonblocking(cand, true);
-    int rc = ::connect(cand, p->ai_addr, static_cast<int>(p->ai_addrlen));
-    if (rc == 0) {
-      set_nonblocking(cand, false);
-      s = cand;
+  auto deadline = std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(std::max(1, connect_timeout_ms));
+  struct bufferevent* chosen = nullptr;
+  std::string last_err_str;
+
+  for (struct evutil_addrinfo* p = res; p; p = p->ai_next) {
+    if (interrupt_check_ && interrupt_check_()) {
+      last_err_str = "Interrupted";
       break;
     }
-    int ce = last_sock_err();
-    if (is_in_progress(ce)) {
-      int werr = 0;
-      if (wait_connect_complete(cand, connect_timeout_ms, werr)) {
-        set_nonblocking(cand, false);
-        s = cand;
+    auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      deadline - std::chrono::steady_clock::now())
+                      .count();
+    if (rem_ms <= 0) {
+      last_err_str = "Timed out";
+      break;
+    }
+
+    struct bufferevent* cand = bufferevent_socket_new(base_, -1, BEV_OPT_CLOSE_ON_FREE);
+    if (!cand) {
+      last_err_str = "Failed to allocate socket bufferevent";
+      continue;
+    }
+
+    ConnectState cst;
+    cst.base = base_;
+    bufferevent_setcb(cand, nullptr, nullptr, on_connect_event, &cst);
+
+    if (bufferevent_socket_connect(cand, p->ai_addr, static_cast<int>(p->ai_addrlen)) < 0) {
+      int se = EVUTIL_SOCKET_ERROR();
+      last_err_str = se ? evutil_socket_error_to_string(se) : "connect failed";
+      bufferevent_setcb(cand, nullptr, nullptr, nullptr, nullptr);
+      bufferevent_free(cand);
+      continue;
+    }
+
+    TimeoutFlag tf;
+    ScopedTimer timer(base_, rem_ms, tf);
+    while (!cst.done && !tf.fired) {
+      if (interrupt_check_ && interrupt_check_()) {
         break;
       }
-      last_err = werr;
-    } else {
-      last_err = ce;
+      int rc = event_base_loop(base_, EVLOOP_ONCE);
+      if (rc < 0) break;
     }
-    close_native_socket(cand);
-  }
-  freeaddrinfo(res);
 
-  if (s == kInvalidSock) {
-    err = "Cannot connect to " + host + ":" + port_str + ": " + format_sock_err(last_err);
-    close();
+    if (cst.done && cst.ok) {
+      chosen = cand;
+      break;
+    }
+
+    if (cst.done && cst.sock_err != 0) {
+      last_err_str = evutil_socket_error_to_string(cst.sock_err);
+    } else if (tf.fired) {
+      last_err_str = "Timed out";
+    } else {
+      last_err_str = "Connection failed";
+    }
+    bufferevent_setcb(cand, nullptr, nullptr, nullptr, nullptr);
+    bufferevent_free(cand);
+  }
+
+  evutil_freeaddrinfo(res);
+
+  if (!chosen) {
+    err = "Cannot connect to " + host + ":" + port_str + ": " +
+          (last_err_str.empty() ? "unknown error" : last_err_str);
     return false;
   }
 
-  int nodelay = 1;
-  setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-
-  sock_ = from_handle(s);
+  configure_connected_socket(bufferevent_getfd(chosen));
+  bev_ = chosen;
+  bufferevent_setcb(bev_, on_read, nullptr, on_event, this);
+  bufferevent_enable(bev_, EV_READ | EV_WRITE);
   connected_ = true;
-  reader_thread_ = std::thread(&DapClient::reader_loop, this);
   return true;
 }
 
 void DapClient::close() {
   closing_ = true;
-  {
-    std::lock_guard<std::mutex> lk(send_mu_);
-    SocketHandle s = to_handle(sock_);
-    if (s != kInvalidSock) {
-      shutdown_native_socket(s);
-    }
-  }
-  if (reader_thread_.joinable()) {
-    reader_thread_.join();
-  }
-  close_socket_only();
-  connected_ = false;
-#ifndef _WIN32
-  if (wake_read_fd_ >= 0) {
-    ::close(wake_read_fd_);
-    wake_read_fd_ = -1;
-  }
-  if (wake_write_fd_ >= 0) {
-    ::close(wake_write_fd_);
-    wake_write_fd_ = -1;
-  }
-#endif
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    responses_.clear();
-    events_.clear();
-  }
-  cv_.notify_all();
+  close_bev_only();
+  inflight_reqs_.clear();
+  responses_.clear();
+  events_.clear();
+  parser_.reset();
 }
 
 int DapClient::next_seq() { return seq_++; }
 
-bool DapClient::send_async(const std::string& command, const nlohmann::json& arguments,
-                           std::string& err) {
-  std::lock_guard<std::mutex> lk(send_mu_);
-  SocketHandle s = to_handle(sock_);
-  if (s == kInvalidSock || !connected_.load()) {
+bool DapClient::write_frame(const nlohmann::json& msg, std::string& err) {
+  if (!bev_ || !connected_) {
     err = "Not connected";
     return false;
   }
+  std::string frame = encode_dap_frame(msg);
+  if (bufferevent_write(bev_, frame.data(), frame.size()) != 0) {
+    err = "Failed to queue DAP frame for send";
+    close_bev_only();
+    return false;
+  }
+  return true;
+}
+
+bool DapClient::send_async(const std::string& command, const nlohmann::json& arguments,
+                           std::string& err) {
   nlohmann::json msg = {
       {"seq", next_seq()},
       {"type", "request"},
       {"command", command},
       {"arguments", arguments.is_null() ? nlohmann::json::object() : arguments},
   };
-  std::string frame = encode_dap_frame(msg);
-  size_t off = 0;
-  while (off < frame.size()) {
-    int left = static_cast<int>(std::min<size_t>(frame.size() - off, 65536));
-#ifdef _WIN32
-    int n = ::send(s, frame.data() + off, left, 0);
-#else
-    ssize_t n = ::send(s, frame.data() + off, static_cast<size_t>(left), MSG_NOSIGNAL);
-#endif
-    if (n <= 0) {
-#ifndef _WIN32
-      if (n < 0 && errno == EINTR) continue;
-#endif
-      err = "Send failed: " + format_sock_err(last_sock_err());
-      return false;
-    }
-    off += static_cast<size_t>(n);
-  }
-  return true;
+  return write_frame(msg, err);
 }
 
 bool DapClient::request(const std::string& command, const nlohmann::json& arguments, int timeout_ms,
                         nlohmann::json& out_resp, std::string& err) {
-  int req_seq = 0;
-  std::string frame;
-  {
-    std::lock_guard<std::mutex> lk(send_mu_);
-    SocketHandle s = to_handle(sock_);
-    if (s == kInvalidSock || !connected_.load()) {
-      err = "Not connected";
-      return false;
-    }
-    req_seq = next_seq();
-    nlohmann::json msg = {
-        {"seq", req_seq},
-        {"type", "request"},
-        {"command", command},
-        {"arguments", arguments.is_null() ? nlohmann::json::object() : arguments},
-    };
-    frame = encode_dap_frame(msg);
-    size_t off = 0;
-    while (off < frame.size()) {
-      int left = static_cast<int>(std::min<size_t>(frame.size() - off, 65536));
-#ifdef _WIN32
-      int n = ::send(s, frame.data() + off, left, 0);
-#else
-      ssize_t n = ::send(s, frame.data() + off, static_cast<size_t>(left), MSG_NOSIGNAL);
-#endif
-      if (n <= 0) {
-#ifndef _WIN32
-        if (n < 0 && errno == EINTR) continue;
-#endif
-        err = "Send failed: " + format_sock_err(last_sock_err());
-        return false;
-      }
-      off += static_cast<size_t>(n);
-    }
-  }
-
-  std::unique_lock<std::mutex> lk(mu_);
-  auto pred = [&]() {
-    return responses_.find(req_seq) != responses_.end() || !connected_.load() || closing_.load();
-  };
-  if (timeout_ms >= 0) {
-    if (!cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), pred)) {
-      err = "Timed out waiting for DAP response to '" + command + "'";
-      return false;
-    }
-  } else {
-    cv_.wait(lk, pred);
-  }
-
-  auto it = responses_.find(req_seq);
-  if (it == responses_.end()) {
-    err = read_err_.empty() ? ("Connection closed waiting for '" + command + "'") : read_err_;
+  out_resp = nlohmann::json();
+  if (!bev_ || !connected_ || !base_) {
+    err = "Not connected";
     return false;
   }
-  out_resp = std::move(it->second);
-  responses_.erase(it);
-  return true;
+
+  int req_seq = next_seq();
+  inflight_reqs_[req_seq] = command;
+  struct Cleanup {
+    std::unordered_map<int, std::string>& inflight;
+    std::unordered_map<int, nlohmann::json>& resps;
+    int seq;
+    ~Cleanup() {
+      inflight.erase(seq);
+      resps.erase(seq);
+    }
+  } cleanup{inflight_reqs_, responses_, req_seq};
+
+  nlohmann::json msg = {
+      {"seq", req_seq},
+      {"type", "request"},
+      {"command", command},
+      {"arguments", arguments.is_null() ? nlohmann::json::object() : arguments},
+  };
+  if (!write_frame(msg, err)) {
+    return false;
+  }
+
+  bool has_deadline = timeout_ms >= 0;
+  auto deadline = std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(has_deadline ? timeout_ms : 0);
+
+  while (true) {
+    auto it = responses_.find(req_seq);
+    if (it != responses_.end()) {
+      out_resp = std::move(it->second);
+      responses_.erase(it);
+      return true;
+    }
+    if (!connected_ || closing_) {
+      err = read_err_.empty() ? ("Connection closed waiting for '" + command + "'") : read_err_;
+      return false;
+    }
+    if (interrupt_check_ && interrupt_check_()) {
+      err = "Interrupted";
+      return false;
+    }
+
+    int64_t wait_ms = 60000;
+    if (has_deadline) {
+      wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now())
+                    .count();
+      if (wait_ms <= 0) {
+        err = "Timed out waiting for DAP response to '" + command + "'";
+        return false;
+      }
+    }
+
+    TimeoutFlag tf;
+    ScopedTimer timer(base_, wait_ms, tf);
+    int rc = event_base_loop(base_, EVLOOP_ONCE);
+    if (rc < 0) {
+      err = "Event loop failed waiting for '" + command + "'";
+      return false;
+    }
+  }
 }
 
 bool DapClient::pop_event(nlohmann::json& out_evt) {
-  std::lock_guard<std::mutex> lk(mu_);
   if (events_.empty()) return false;
   out_evt = std::move(events_.front());
   events_.pop_front();
   return true;
 }
 
+bool DapClient::wait_any_event(int timeout_ms, nlohmann::json& out_evt, std::string& err) {
+  out_evt = nlohmann::json();
+  if (!events_.empty()) {
+    out_evt = std::move(events_.front());
+    events_.pop_front();
+    return true;
+  }
+  if (!base_) {
+    err = "Event loop not initialized";
+    return false;
+  }
+
+  bool has_deadline = timeout_ms >= 0;
+  auto deadline = std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(has_deadline ? timeout_ms : 0);
+
+  while (true) {
+    if (!events_.empty()) {
+      out_evt = std::move(events_.front());
+      events_.pop_front();
+      return true;
+    }
+    if (!connected_ || closing_) {
+      err = read_err_.empty() ? "Connection closed waiting for event" : read_err_;
+      return false;
+    }
+    if (interrupt_check_ && interrupt_check_()) {
+      err = "Interrupted";
+      return false;
+    }
+
+    int64_t wait_ms = 60000;
+    if (has_deadline) {
+      wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now())
+                    .count();
+      if (wait_ms <= 0) {
+        err = "Timed out waiting for event";
+        return false;
+      }
+    }
+
+    TimeoutFlag tf;
+    ScopedTimer timer(base_, wait_ms, tf);
+    int rc = event_base_loop(base_, EVLOOP_ONCE);
+    if (rc < 0) {
+      err = "Event loop failed waiting for event";
+      return false;
+    }
+  }
+}
+
 bool DapClient::wait_event(const std::string& event_name, int timeout_ms, nlohmann::json& out_evt,
                            std::string& err) {
-  std::unique_lock<std::mutex> lk(mu_);
-  auto find_event = [&]() -> bool {
+  out_evt = nlohmann::json();
+  auto find_in_queue = [&]() -> bool {
     for (auto it = events_.begin(); it != events_.end(); ++it) {
-      if (it->value("event", "") == event_name) {
+      if (json_str_or(*it, "event") == event_name) {
         out_evt = std::move(*it);
         events_.erase(it);
         return true;
@@ -548,83 +752,49 @@ bool DapClient::wait_event(const std::string& event_name, int timeout_ms, nlohma
     }
     return false;
   };
-  auto pred = [&]() {
-    return find_event() || !connected_.load() || closing_.load();
-  };
 
-  if (timeout_ms >= 0) {
-    if (!cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), pred)) {
-      err = "Timed out waiting for event '" + event_name + "'";
+  if (find_in_queue()) return true;
+  if (!base_) {
+    err = "Event loop not initialized";
+    return false;
+  }
+
+  bool has_deadline = timeout_ms >= 0;
+  auto deadline = std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(has_deadline ? timeout_ms : 0);
+
+  while (true) {
+    if (find_in_queue()) {
+      return true;
+    }
+    if (!connected_ || closing_) {
+      err = read_err_.empty() ? ("Connection closed waiting for event '" + event_name + "'")
+                              : read_err_;
       return false;
     }
-  } else {
-    cv_.wait(lk, pred);
-  }
+    if (interrupt_check_ && interrupt_check_()) {
+      err = "Interrupted";
+      return false;
+    }
 
-  if (out_evt.is_object() && out_evt.value("event", "") == event_name) {
-    return true;
-  }
-  err = read_err_.empty() ? ("Connection closed waiting for event '" + event_name + "'") : read_err_;
-  return false;
-}
-
-void DapClient::reader_loop() {
-  DapFrameParser parser;
-  char buf[16384];
-  SocketHandle s = to_handle(sock_);
-  while (!closing_.load()) {
-    int n = static_cast<int>(::recv(s, buf, sizeof(buf), 0));
-    if (n < 0) {
-#ifndef _WIN32
-      if (errno == EINTR) continue;
-#endif
-      if (!closing_.load()) {
-        std::lock_guard<std::mutex> lk(mu_);
-        read_err_ = "Read error: " + format_sock_err(last_sock_err());
+    int64_t wait_ms = 60000;
+    if (has_deadline) {
+      wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now())
+                    .count();
+      if (wait_ms <= 0) {
+        err = "Timed out waiting for event '" + event_name + "'";
+        return false;
       }
-      break;
     }
-    if (n == 0) {
-      break;
-    }
-    std::vector<nlohmann::json> msgs;
-    std::string perr;
-    if (!parser.feed(std::string_view(buf, static_cast<size_t>(n)), msgs, perr)) {
-      std::lock_guard<std::mutex> lk(mu_);
-      read_err_ = std::move(perr);
-      break;
-    }
-    if (!msgs.empty()) {
-      {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (auto& msg : msgs) {
-          std::string mtype = msg.value("type", "");
-          if (mtype == "response") {
-            int rseq = msg.value("request_seq", -1);
-            if (rseq >= 0) {
-              responses_[rseq] = std::move(msg);
-            }
-          } else if (mtype == "event") {
-            events_.push_back(std::move(msg));
-          }
-        }
-      }
-      cv_.notify_all();
-      signal_wake();
-    }
-  }
 
-  connected_ = false;
-  if (!closing_.load()) {
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      events_.push_back(
-          nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}});
+    TimeoutFlag tf;
+    ScopedTimer timer(base_, wait_ms, tf);
+    int rc = event_base_loop(base_, EVLOOP_ONCE);
+    if (rc < 0) {
+      err = "Event loop failed waiting for event '" + event_name + "'";
+      return false;
     }
-    cv_.notify_all();
-    signal_wake();
-  } else {
-    cv_.notify_all();
   }
 }
 

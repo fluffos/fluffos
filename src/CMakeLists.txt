@@ -888,10 +888,11 @@ else ()
     "lpcdbg/tui.cc"
   )
   target_include_directories(liblpcdbg PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(liblpcdbg PUBLIC event_core_static)
   if (WIN32)
     target_link_libraries(liblpcdbg PUBLIC ws2_32)
   else ()
-    target_link_libraries(liblpcdbg PUBLIC Threads::Threads)
+    target_link_libraries(liblpcdbg PUBLIC event_pthreads_static Threads::Threads)
   endif ()
 
   add_executable(lpcdbg "main_lpcdbg.cc")

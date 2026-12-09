@@ -6,6 +6,7 @@
 #include "lpcdbg/tui.h"
 
 #include <atomic>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -23,11 +24,13 @@
 #define NOMINMAX
 #endif
 #include <direct.h>
+#include <process.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -61,7 +64,10 @@ class MockDapServer {
   using Handler = std::function<void(const nlohmann::json& req, SockFd client_fd)>;
 
   explicit MockDapServer(Handler handler) : handler_(std::move(handler)) {
-    // Ensure Winsock initialized on Windows via a temporary DapClient object.
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    // Ensure global socket/libevent init is run before test socket creation.
     lpcdbg::DapClient winsock_anchor;
     (void)winsock_anchor;
 
@@ -87,32 +93,38 @@ class MockDapServer {
   }
 
   ~MockDapServer() {
-    stop_ = true;
-    shutdown_sock(listen_fd_);
-    close_sock(listen_fd_);
-    listen_fd_ = kBadSock;
+    stop_.store(true);
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (client_fd_ != kBadSock) {
         shutdown_sock(client_fd_);
-        close_sock(client_fd_);
-        client_fd_ = kBadSock;
       }
     }
-    if (th_.joinable()) th_.join();
+    if (th_.joinable()) {
+      th_.join();
+    }
+    close_sock(listen_fd_);
+    listen_fd_ = kBadSock;
   }
 
   int port() const { return port_; }
 
-  static void send_msg(SockFd fd, const nlohmann::json& msg) {
-    std::string wire = lpcdbg::encode_dap_frame(msg);
+  static void send_raw(SockFd fd, std::string_view wire) {
     size_t off = 0;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
     while (off < wire.size()) {
       int n = static_cast<int>(
-          ::send(fd, wire.data() + off, static_cast<int>(wire.size() - off), 0));
+          ::send(fd, wire.data() + off, static_cast<int>(wire.size() - off), flags));
       if (n <= 0) break;
       off += static_cast<size_t>(n);
     }
+  }
+
+  static void send_msg(SockFd fd, const nlohmann::json& msg) {
+    send_raw(fd, lpcdbg::encode_dap_frame(msg));
   }
 
   static void send_resp(SockFd fd, const nlohmann::json& req, bool ok, const nlohmann::json& body,
@@ -144,6 +156,19 @@ class MockDapServer {
  private:
   void run() {
     while (!stop_.load()) {
+      fd_set rfds;
+      FD_ZERO(&rfds);
+      FD_SET(listen_fd_, &rfds);
+      struct timeval tv{0, 40000};
+#ifdef _WIN32
+      int sret = ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
+      int sret = ::select(listen_fd_ + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+      if (sret <= 0) {
+        continue;
+      }
+
       sockaddr_in cli{};
       socklen_t clen = sizeof(cli);
       SockFd c = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&cli), &clen);
@@ -156,6 +181,18 @@ class MockDapServer {
       lpcdbg::DapFrameParser parser;
       char buf[4096];
       while (!stop_.load()) {
+        fd_set crfds;
+        FD_ZERO(&crfds);
+        FD_SET(c, &crfds);
+        struct timeval ctv{0, 40000};
+#ifdef _WIN32
+        int cret = ::select(0, &crfds, nullptr, nullptr, &ctv);
+#else
+        int cret = ::select(c + 1, &crfds, nullptr, nullptr, &ctv);
+#endif
+        if (cret < 0) break;
+        if (cret == 0) continue;
+
         int n = static_cast<int>(::recv(c, buf, sizeof(buf), 0));
         if (n <= 0) break;
         std::vector<nlohmann::json> msgs;
@@ -185,6 +222,63 @@ class MockDapServer {
   std::thread th_;
 };
 
+struct TempMudlibGuard {
+  std::string root;
+  std::string demo;
+  std::string combat;
+  std::string missing;
+
+  TempMudlibGuard() {
+    std::string base = ::testing::TempDir();
+    while (!base.empty() && (base.back() == '/' || base.back() == '\\')) {
+      base.pop_back();
+    }
+#ifdef _WIN32
+    static std::atomic<int> counter{0};
+    root = base + "/lpcdbg_dap_" + std::to_string(_getpid()) + "_" +
+           std::to_string(++counter);
+    ::_mkdir(root.c_str());
+#else
+    std::string tmpl = base + "/lpcdbg_dap_XXXXXX";
+    std::vector<char> mutable_tmpl(tmpl.begin(), tmpl.end());
+    mutable_tmpl.push_back('\0');
+    char* created = ::mkdtemp(mutable_tmpl.data());
+    root = created ? std::string(created) : (base + "/lpcdbg_dap_fallback");
+    if (!created) {
+      ::mkdir(root.c_str(), 0700);
+    }
+#endif
+    demo = root + "/demo";
+    combat = demo + "/combat.lpc";
+    missing = demo + "/missing.lpc";
+#ifdef _WIN32
+    ::_mkdir(demo.c_str());
+#else
+    ::mkdir(demo.c_str(), 0755);
+#endif
+    {
+      std::ofstream ofs(combat, std::ios::binary);
+      ofs << "LOCAL_DISK_SENTINEL\n";
+    }
+    {
+      std::ofstream ofs(missing, std::ios::binary);
+      ofs << "LOCAL_FALLBACK_MUST_NOT_BE_READ\n";
+    }
+  }
+
+  ~TempMudlibGuard() {
+    std::remove(combat.c_str());
+    std::remove(missing.c_str());
+#ifdef _WIN32
+    ::_rmdir(demo.c_str());
+    ::_rmdir(root.c_str());
+#else
+    ::rmdir(demo.c_str());
+    ::rmdir(root.c_str());
+#endif
+  }
+};
+
 TEST(DapFramingTest, IncrementalAndMultiFrameParsing) {
   nlohmann::json m1 = {{"seq", 1}, {"type", "event"}, {"event", "initialized"}};
   nlohmann::json m2 = {{"seq", 2},
@@ -197,7 +291,6 @@ TEST(DapFramingTest, IncrementalAndMultiFrameParsing) {
                        "content-length: " + std::to_string(m2.dump().size()) + "\r\n" +
                        "X-Extra: yes\r\n\r\n" + m2.dump();
 
-  // Feed 1 byte at a time to verify partial-header and partial-body handling.
   lpcdbg::DapFrameParser parser;
   std::vector<nlohmann::json> parsed;
   std::string err;
@@ -209,7 +302,7 @@ TEST(DapFramingTest, IncrementalAndMultiFrameParsing) {
   EXPECT_EQ(parsed[1]["body"]["result"], "line1\r\n\r\nline2");
 }
 
-TEST(DapFramingTest, RejectsMalformedHeadersAndOversizedPayload) {
+TEST(DapFramingTest, RejectsMalformedHeadersAndOversizedOrDeepPayload) {
   lpcdbg::DapFrameParser parser;
   std::vector<nlohmann::json> out;
   std::string err;
@@ -224,6 +317,26 @@ TEST(DapFramingTest, RejectsMalformedHeadersAndOversizedPayload) {
   parser.reset();
   err.clear();
   EXPECT_FALSE(parser.feed("Content-Length: 4\r\n\r\n{bad", out, err));
+
+  parser.reset();
+  err.clear();
+  EXPECT_FALSE(parser.feed("Content-Length: 5\n\r\n\r\nhello", out, err));
+
+  parser.reset();
+  err.clear();
+  EXPECT_FALSE(
+      parser.feed("Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}", out, err));
+
+  parser.reset();
+  err.clear();
+  std::string deep = "{\"a\":" + std::string(80, '[') + "1" + std::string(80, ']') + "}";
+  EXPECT_FALSE(parser.feed(
+      "Content-Length: " + std::to_string(deep.size()) + "\r\n\r\n" + deep, out, err));
+  EXPECT_NE(err.find("depth"), std::string::npos);
+
+  parser.reset();
+  err.clear();
+  EXPECT_FALSE(parser.feed("Content-Length: 4\r\n\r\nnull", out, err));
 }
 
 TEST(SyntaxTest, HighlightsMultilineCommentsKeywordsAndStrings) {
@@ -246,9 +359,10 @@ TEST(SyntaxTest, HighlightsMultilineCommentsKeywordsAndStrings) {
   bool saw_call_out = false;
   bool saw_str = false;
   for (const auto& sp : hl[3]) {
-    if (sp.text == "async" && sp.kind == lpcdbg::TokenKind::Keyword) saw_async = true;
-    if (sp.text == "call_out" && sp.kind == lpcdbg::TokenKind::Function) saw_call_out = true;
-    if (sp.text == "\"hi \\\"quoted\\\"\"" && sp.kind == lpcdbg::TokenKind::String) saw_str = true;
+    std::string_view txt = lpcdbg::span_text(lines[3], sp);
+    if (txt == "async" && sp.kind == lpcdbg::TokenKind::Keyword) saw_async = true;
+    if (txt == "call_out" && sp.kind == lpcdbg::TokenKind::Function) saw_call_out = true;
+    if (txt == "\"hi \\\"quoted\\\"\"" && sp.kind == lpcdbg::TokenKind::String) saw_str = true;
   }
   EXPECT_TRUE(saw_async);
   EXPECT_TRUE(saw_call_out);
@@ -347,8 +461,8 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
       MockDapServer::send_resp(
           fd, req, true,
           {{"scopes",
-            {{{"name", "Locals"}, {"variablesReference", 101}},
-             {{"name", "Object variables"}, {"variablesReference", 102}}}}});
+            {{{"name", "Locals"}, {"variablesReference", 101}, {"namedVariables", 2}},
+             {{"name", "Object variables"}, {"variablesReference", 102}, {"namedVariables", 1}}}}});
     } else if (cmd == "variables") {
       int vref = args.value("variablesReference", 0);
       if (vref == 101) {
@@ -389,10 +503,16 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
              {{"address", "0x14000001b"},
               {"instructionBytes", "6B 01"},
               {"instruction", "assign_local r"},
+              {"line", 4},
+              {"location", {{"path", "/demo/combat.lpc"}}}},
+             {{"address", "0x14000001d"},
+              {"instructionBytes", "2F"},
+              {"instruction", "return"},
+              {"line", 5},
               {"location", {{"path", "/demo/combat.lpc"}}}}}}});
-    } else if (cmd == "next") {
+    } else if (cmd == "stepIn" || cmd == "next") {
       if (args.value("granularity", "") == "instruction") {
-        pc = "0x14000001b";
+        pc = (cmd == "stepIn") ? "0x14000001b" : "0x14000001d";
       }
       MockDapServer::send_resp(fd, req, true, {});
       MockDapServer::send_event(fd, "stopped", {{"reason", "step"}, {"threadId", 1}});
@@ -417,6 +537,7 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
   opts.timeout_ms = 5000;
 
   lpcdbg::DebugSession session(opts);
+  session.set_eager_source_fetch(true);
   std::vector<std::string> logged;
   session.set_line_sink([&](const lpcdbg::OutputLine& ol) { logged.push_back(ol.text); });
 
@@ -445,6 +566,10 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
   EXPECT_TRUE(session.execute_command("i threads"));
   EXPECT_TRUE(session.execute_command("thread 2"));
   EXPECT_TRUE(stopped_on_thread2);
+  // Stepping on parked async thread 2 is refused safely.
+  EXPECT_TRUE(session.execute_command("n"));
+  EXPECT_FALSE(session.last_command_ok());
+
   EXPECT_TRUE(session.execute_command("thread 1"));
   EXPECT_FALSE(stopped_on_thread2);
 
@@ -453,7 +578,11 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
   EXPECT_TRUE(session.execute_command("si"));
   EXPECT_EQ(session.current_frame()->ip_ref, "0x14000001b");
 
-  // Empty line repeats `si` -> sends next(instruction) again without error.
+  // `ni` steps over at instruction granularity cleanly.
+  EXPECT_TRUE(session.execute_command("ni"));
+  EXPECT_EQ(session.current_frame()->ip_ref, "0x14000001d");
+
+  // Empty line repeats `ni` -> sends next(instruction) again without error.
   EXPECT_TRUE(session.execute_command(""));
 
   EXPECT_TRUE(session.execute_command("catch uncaught"));
@@ -461,7 +590,6 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
   EXPECT_TRUE(session.execute_command("d 1"));
   EXPECT_TRUE(session.line_breakpoints().empty());
 
-  // Render TUI across normal and narrow terminal sizes.
   std::string frame_normal = lpcdbg::render_tui_frame(session, "p r", 3, 100, 30, 0);
   EXPECT_NE(frame_normal.find("/demo/combat.lpc"), std::string::npos);
   EXPECT_NE(frame_normal.find("assign_local r"), std::string::npos);
@@ -470,9 +598,9 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
   std::string frame_narrow = lpcdbg::render_tui_frame(session, "long command here", 17, 60, 20, 0);
   EXPECT_FALSE(frame_narrow.empty());
 
-  // Quit returns false and disconnects cleanly.
   EXPECT_FALSE(session.execute_command("q"));
   EXPECT_TRUE(session.is_detached());
+  EXPECT_TRUE(session.is_clean_detach());
 }
 
 TEST(DebugSessionTest, LocalRootCanonicalizesPathsAndGutterMarkers) {
@@ -515,6 +643,7 @@ TEST(DebugSessionTest, LocalRootCanonicalizesPathsAndGutterMarkers) {
   opts.timeout_ms = 5000;
 
   lpcdbg::DebugSession session(opts);
+  session.set_eager_source_fetch(true);
   EXPECT_EQ(session.to_mudlib_path(root + "\\demo\\combat.lpc"), "/demo/combat.lpc");
 
   std::string err;
@@ -527,51 +656,6 @@ TEST(DebugSessionTest, LocalRootCanonicalizesPathsAndGutterMarkers) {
   EXPECT_NE(tui.find("B+"), std::string::npos);
   EXPECT_FALSE(session.execute_command("q"));
 }
-
-struct TempMudlibGuard {
-  std::string root;
-  std::string demo;
-  std::string combat;
-  std::string missing;
-
-  TempMudlibGuard() {
-    std::string base = ::testing::TempDir();
-    while (!base.empty() && (base.back() == '/' || base.back() == '\\')) {
-      base.pop_back();
-    }
-    root = base + "/lpcdbg_dap_only_test";
-    demo = root + "/demo";
-    combat = demo + "/combat.lpc";
-    missing = demo + "/missing.lpc";
-#ifdef _WIN32
-    ::_mkdir(root.c_str());
-    ::_mkdir(demo.c_str());
-#else
-    ::mkdir(root.c_str(), 0755);
-    ::mkdir(demo.c_str(), 0755);
-#endif
-    {
-      std::ofstream ofs(combat, std::ios::binary);
-      ofs << "LOCAL_DISK_SENTINEL\n";
-    }
-    {
-      std::ofstream ofs(missing, std::ios::binary);
-      ofs << "LOCAL_FALLBACK_MUST_NOT_BE_READ\n";
-    }
-  }
-
-  ~TempMudlibGuard() {
-    std::remove(combat.c_str());
-    std::remove(missing.c_str());
-#ifdef _WIN32
-    ::_rmdir(demo.c_str());
-    ::_rmdir(root.c_str());
-#else
-    ::rmdir(demo.c_str());
-    ::rmdir(root.c_str());
-#endif
-  }
-};
 
 TEST(DebugSessionTest, SourceReadingAlwaysUsesDapNeverLocalDisk) {
   TempMudlibGuard tmp;
@@ -627,6 +711,7 @@ TEST(DebugSessionTest, SourceReadingAlwaysUsesDapNeverLocalDisk) {
   opts.timeout_ms = 5000;
 
   lpcdbg::DebugSession session(opts);
+  session.set_eager_source_fetch(true);
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
   EXPECT_TRUE(session.execute_command("pause"));
@@ -650,6 +735,195 @@ TEST(DebugSessionTest, SourceReadingAlwaysUsesDapNeverLocalDisk) {
     }
   }
   EXPECT_TRUE(saw_other);
+  EXPECT_FALSE(session.execute_command("q"));
+}
+
+TEST(DebugSessionTest, CanonicalBreakpointsFuncStopsAndFifoEvents) {
+  std::vector<size_t> bp_batch_sizes;
+  bool fail_next_bp_sync = false;
+  int next_bp_id = 1;
+
+  MockDapServer server([&](const nlohmann::json& req, SockFd fd) {
+    std::string cmd = req.value("command", "");
+    const auto args = req.value("arguments", nlohmann::json::object());
+    if (cmd == "initialize" || cmd == "attach" || cmd == "configurationDone") {
+      MockDapServer::send_resp(fd, req, true, {});
+      if (cmd == "attach") MockDapServer::send_event(fd, "initialized", {});
+    } else if (cmd == "threads") {
+      MockDapServer::send_resp(fd, req, true, {{"threads", {{{"id", 1}, {"name", "LPC"}}}}});
+    } else if (cmd == "setBreakpoints") {
+      if (fail_next_bp_sync) {
+        MockDapServer::send_resp(fd, req, false, nullptr, "sync refused");
+        return;
+      }
+      bp_batch_sizes.push_back(args["breakpoints"].size());
+      nlohmann::json res_bps = nlohmann::json::array();
+      for (const auto& b : args["breakpoints"]) {
+        res_bps.push_back({{"id", next_bp_id++}, {"line", b["line"]}, {"verified", true}});
+      }
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+    } else if (cmd == "setFunctionBreakpoints") {
+      nlohmann::json res_bps = nlohmann::json::array();
+      res_bps.push_back({{"id", 77}, {"verified", true}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+    } else if (cmd == "source") {
+      MockDapServer::send_resp(
+          fd, req, true,
+          {{"content", "int l1;\nint l2;\nint l3;\nvoid create() {}\n"}});
+    } else if (cmd == "stackTrace") {
+      MockDapServer::send_resp(
+          fd, req, true,
+          {{"stackFrames",
+            {{{"id", 0},
+              {"name", "create (/demo/foo)"},
+              {"line", 4},
+              {"source", {{"path", "/demo/foo.lpc"}, {"sourceReference", 1}}}}}}});
+    } else if (cmd == "pause") {
+      MockDapServer::send_resp(fd, req, true, {});
+      // Emit breakpoint verified + output + function breakpoint stopped in FIFO order.
+      MockDapServer::send_event(
+          fd, "breakpoint",
+          {{"reason", "changed"}, {"breakpoint", {{"id", 1}, {"verified", true}, {"line", 2}}}});
+      MockDapServer::send_event(fd, "output", {{"category", "console"}, {"output", "Server note"}});
+      MockDapServer::send_event(
+          fd, "stopped",
+          {{"reason", "function breakpoint"}, {"threadId", 1}, {"hitBreakpointIds", {77}}});
+    } else {
+      MockDapServer::send_resp(fd, req, true, {});
+    }
+  });
+
+  lpcdbg::SessionOptions opts;
+  opts.host = "127.0.0.1";
+  opts.port = server.port();
+  lpcdbg::DebugSession session(opts);
+  session.set_eager_source_fetch(true);
+  std::string err;
+  ASSERT_TRUE(session.connect_and_attach(err)) << err;
+
+  // Same canonical program referenced without and with .lpc must send BOTH breakpoints together.
+  EXPECT_TRUE(session.execute_command("b /demo/foo:2"));
+  EXPECT_TRUE(session.execute_command("b /demo/foo.lpc:4"));
+  ASSERT_EQ(bp_batch_sizes.size(), 2u);
+  EXPECT_EQ(bp_batch_sizes[0], 1u);
+  EXPECT_EQ(bp_batch_sizes[1], 2u);
+
+  EXPECT_TRUE(session.execute_command("fb create"));
+  EXPECT_TRUE(session.execute_command("pause"));
+
+  bool saw_func_bp = false;
+  bool saw_output = false;
+  for (const auto& ol : session.output_lines()) {
+    if (ol.text.find("Function breakpoint 3") != std::string::npos) saw_func_bp = true;
+    if (ol.text.find("Server note") != std::string::npos) saw_output = true;
+  }
+  EXPECT_TRUE(saw_func_bp);
+  EXPECT_TRUE(saw_output);
+
+  // Source pane must still be populated and show both B+ markers on /demo/foo.lpc.
+  std::string tui = lpcdbg::render_tui_frame(session, "", 0, 90, 24, 0);
+  EXPECT_NE(tui.find("void create()"), std::string::npos);
+  EXPECT_NE(tui.find("B+"), std::string::npos);
+
+  // Failed delete rolls back local breakpoints.
+  fail_next_bp_sync = true;
+  EXPECT_TRUE(session.execute_command("d 1"));
+  EXPECT_FALSE(session.last_command_ok());
+  EXPECT_EQ(session.line_breakpoints().size(), 2u);
+  fail_next_bp_sync = false;
+
+  EXPECT_FALSE(session.execute_command("q"));
+}
+
+TEST(DebugSessionTest, AdversarialJsonSanitizerAndBoundarySafety) {
+  // Terminal escape / C1 / UTF-8 smuggling / BiDi neutralization.
+  EXPECT_EQ(lpcdbg::sanitize_cli_text("\x1b[31mred\x07"), " [31mred ");
+  EXPECT_EQ(lpcdbg::sanitize_cli_text("\xC2\x1B]52;c;abcd\x07"), "? ]52;c;abcd ");
+  EXPECT_EQ(lpcdbg::sanitize_cli_text("\xC2\x9B" "31m"), " 31m");
+  EXPECT_EQ(lpcdbg::sanitize_cli_text("a\xE2\x80\xAE" "b"), "a b");
+  EXPECT_EQ(lpcdbg::sanitize_cli_text("中文ok"), "中文ok");
+
+  std::string clipped;
+  int used = 0;
+  lpcdbg::append_sanitized_clipped(clipped, "中文A", 4, used);
+  EXPECT_EQ(clipped, "中文");
+  EXPECT_EQ(used, 4);
+
+  MockDapServer server([&](const nlohmann::json& req, SockFd fd) {
+    std::string cmd = req.value("command", "");
+    if (cmd == "initialize" || cmd == "attach" || cmd == "configurationDone") {
+      MockDapServer::send_resp(fd, req, true, {});
+      if (cmd == "attach") MockDapServer::send_event(fd, "initialized", {});
+    } else if (cmd == "threads") {
+      MockDapServer::send_resp(fd, req, true, {{"threads", {{{"id", 1}, {"name", "LPC"}}}}});
+    } else if (cmd == "fluffos/objects" || cmd == "fluffos/files") {
+      // Missing expected array keys must NOT trigger nlohmann::json const operator[] UB.
+      MockDapServer::send_resp(fd, req, true, nlohmann::json::object());
+    } else if (cmd == "pause") {
+      MockDapServer::send_resp(fd, req, true, {});
+      // Spoofed internal _closed event must be ignored; mistyped hitBreakpointIds must not throw.
+      MockDapServer::send_event(fd, "_closed", {{"reason", "spoof"}});
+      MockDapServer::send_event(
+          fd, "stopped",
+          {{"reason", "breakpoint"}, {"threadId", 1}, {"hitBreakpointIds", {nullptr}}});
+    } else if (cmd == "stackTrace") {
+      MockDapServer::send_resp(
+          fd, req, true,
+          {{"stackFrames",
+            {{{"id", 0},
+              {"name", "fn"},
+              {"line", 1005},
+              {"instructionPointerReference", "0x[bad]"},
+              {"source", {{"path", "/demo/long.lpc"}}}}}}});
+    } else if (cmd == "disassemble") {
+      MockDapServer::send_resp(
+          fd, req, true,
+          {{"instructions",
+            {{{"address", "0x]weird["},
+              {"instructionBytes", "FF"},
+              {"instruction", "bad_addr_brackets"},
+              {"line", 1005}}}}});
+    } else if (cmd == "source") {
+      std::string big;
+      for (int i = 1; i <= 1020; ++i) {
+        big += "int v" + std::to_string(i) + " = " + std::to_string(i) + ";\n";
+      }
+      MockDapServer::send_resp(fd, req, true, {{"content", big}});
+    } else {
+      MockDapServer::send_resp(fd, req, true, {});
+    }
+  });
+
+  lpcdbg::SessionOptions opts;
+  opts.host = "127.0.0.1";
+  opts.port = server.port();
+  lpcdbg::DebugSession session(opts);
+  session.set_eager_source_fetch(true);
+  std::string err;
+  ASSERT_TRUE(session.connect_and_attach(err)) << err;
+
+  EXPECT_TRUE(session.execute_command("objects"));
+  EXPECT_TRUE(session.execute_command("files /"));
+  EXPECT_TRUE(session.execute_command("pause"));
+  EXPECT_TRUE(session.is_connected());
+  EXPECT_TRUE(session.is_paused());
+
+  // Numeric boundary / UB guards.
+  EXPECT_TRUE(session.execute_command("list 2147483647"));
+  EXPECT_TRUE(session.execute_command("wait inf"));
+  EXPECT_FALSE(session.last_command_ok());
+  EXPECT_TRUE(session.execute_command("wait nan"));
+  EXPECT_FALSE(session.last_command_ok());
+  EXPECT_TRUE(session.execute_command("d 4294967297"));
+  EXPECT_FALSE(session.last_command_ok());
+
+  EXPECT_TRUE(session.execute_command("layout split"));
+  // Large dimension clamp, >=1000-line gutter, and weird ']' in disasm address must not crash.
+  std::string big_frame = lpcdbg::render_tui_frame(session, "", 0, 2000, 1000, 0);
+  EXPECT_FALSE(big_frame.empty());
+  std::string compact_split = lpcdbg::render_tui_frame(session, "", 0, 80, 12, 0);
+  EXPECT_FALSE(compact_split.empty());
+
   EXPECT_FALSE(session.execute_command("q"));
 }
 

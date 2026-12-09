@@ -3,9 +3,12 @@
 #include "lpcdbg/dap_client.h"
 #include "lpcdbg/syntax.h"
 
+#include <cstddef>
 #include <deque>
 #include <functional>
+#include <list>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +27,8 @@ struct LineBp {
   int num = 0;
   int dap_id = 0;
   std::string path;
+  std::string bp_key;
+  int req_line = 0;
   int line = 0;
   bool verified = false;
   std::string hit_condition;
@@ -64,8 +69,18 @@ struct DisasmInsn {
 
 struct CachedSource {
   std::string path;
+  std::string bp_key;
+  size_t raw_bytes = 0;
   std::vector<std::string> lines;
-  std::vector<std::vector<StyledSpan>> highlights;
+  mutable std::vector<std::vector<StyledSpan>> highlights;
+  mutable bool highlighted = false;
+
+  void ensure_highlighted() const {
+    if (!highlighted) {
+      highlights = highlight_lpc_lines(lines);
+      highlighted = true;
+    }
+  }
 };
 
 struct SessionOptions {
@@ -98,17 +113,20 @@ class DebugSession {
 
   bool pause_target();
   void set_layout(LayoutMode mode);
+  void set_eager_source_fetch(bool on);
 
-  // Event wakeup fd on POSIX (-1 on Windows or when disconnected).
-  int wake_fd() const { return client_.wake_fd(); }
-  void drain_wake() { client_.drain_wake(); }
-
+  struct event_base* event_base() const { return client_.event_base(); }
+  void set_interrupt_check(DapClient::InterruptCheck fn) {
+    client_.set_interrupt_check(std::move(fn));
+  }
   void set_line_sink(LineSink sink) { line_sink_ = std::move(sink); }
 
   const SessionOptions& options() const { return opts_; }
   bool is_connected() const { return client_.is_connected(); }
   bool is_attached() const { return attached_; }
   bool is_detached() const { return detached_; }
+  bool is_clean_detach() const { return clean_detach_; }
+  const std::string& disconnect_reason() const { return disconnect_reason_; }
   bool is_paused() const { return paused_; }
   bool last_command_ok() const { return last_cmd_ok_; }
 
@@ -127,6 +145,8 @@ class DebugSession {
   const std::deque<OutputLine>& output_lines() const { return output_; }
   std::string to_mudlib_path(std::string path) const;
 
+  static std::string canonical_bp_key(std::string_view mudlib_path);
+
   // Available command prefixes for tab completion.
   static std::vector<std::string> complete_command(std::string_view prefix);
 
@@ -142,14 +162,17 @@ class DebugSession {
                          bool& clear_repeat);
   bool dispatch_inspect_cmd(const std::string& verb, const std::string& arg, bool& handled);
 
-  void refresh_threads();
+  bool refresh_threads();
   void refresh_frames(int thread_id);
-  void refresh_disasm(int count = 16);
+  bool refresh_disasm(int count, bool allow_cache, std::string& err);
   const CachedSource* ensure_source(const std::string& path, int source_ref,
                                     bool force_refresh = false);
   bool fetch_source_via_dap(const std::string& path, int source_ref, std::string& out_content);
+  void touch_source(const std::string& key);
+  void evict_sources_if_needed();
+  void clear_source_cache();
 
-  bool sync_line_breakpoints(const std::string& path);
+  bool sync_line_breakpoints(const std::string& bp_key);
   bool sync_func_breakpoints();
   bool cmd_break(const std::string& arg, bool force_func);
   bool cmd_delete(const std::string& arg);
@@ -171,17 +194,21 @@ class DebugSession {
   bool cmd_wait(const std::string& arg);
   bool cmd_help(const std::string& topic);
 
-  void print_scopes_filtered(const std::string& filter_scope);
+  bool print_scopes_filtered(const std::string& filter_scope);
 
   SessionOptions opts_;
+  std::string normalized_local_root_;
   DapClient client_;
   LineSink line_sink_;
 
   bool attached_ = false;
   bool detached_ = false;
+  bool clean_detach_ = false;
   bool paused_ = false;
   bool last_cmd_ok_ = true;
   bool show_pc_on_stop_ = false;
+  bool eager_source_fetch_ = false;
+  std::string disconnect_reason_;
   LayoutMode layout_ = LayoutMode::Src;
 
   int active_thread_id_ = 1;
@@ -198,6 +225,9 @@ class DebugSession {
   std::string current_file_;
   std::string last_repeatable_cmd_;
   std::unordered_map<std::string, CachedSource> source_cache_;
+  std::list<std::string> source_lru_;
+  std::unordered_map<std::string, std::list<std::string>::iterator> source_lru_pos_;
+  size_t source_cache_bytes_ = 0;
   std::deque<OutputLine> output_;
 };
 

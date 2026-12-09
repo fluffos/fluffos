@@ -1,40 +1,56 @@
 #pragma once
 
-#include <atomic>
-#include <condition_variable>
 #include <cstddef>
-#include <cstdint>
 #include <deque>
-#include <mutex>
+#include <functional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+struct bufferevent;
+struct event_base;
+
 namespace lpcdbg {
 
 inline constexpr size_t kMaxDapHeaderBytes = 4096;
 inline constexpr size_t kMaxDapBodyBytes = 16 * 1024 * 1024;
+inline constexpr size_t kMaxDapJsonDepth = 64;
+inline constexpr size_t kMaxQueuedEvents = 4096;
 
 // Serialize a DAP JSON message into a Content-Length framed payload.
 std::string encode_dap_frame(const nlohmann::json& msg);
 
-// Incremental parser for DAP Content-Length framed JSON streams.
+// Incremental parser for DAP Content-Length framed JSON object streams.
 class DapFrameParser {
  public:
   bool feed(std::string_view chunk, std::vector<nlohmann::json>& out, std::string& err);
-  void reset() { buf_.clear(); }
+  void reset() {
+    buf_.clear();
+    if (buf_.capacity() > 65536) {
+      std::string().swap(buf_);
+    }
+    pos_ = 0;
+    has_header_ = false;
+    body_off_ = 0;
+    body_len_ = 0;
+  }
 
  private:
   std::string buf_;
+  size_t pos_ = 0;
+  bool has_header_ = false;
+  size_t body_off_ = 0;
+  size_t body_len_ = 0;
 };
 
-// Thread-safe plain-TCP DAP client with background reader and wakeup pipe.
+// Libevent-driven plain-TCP DAP client sharing an event_base with the terminal loop.
 class DapClient {
  public:
+  using InterruptCheck = std::function<bool()>;
+
   DapClient();
   ~DapClient();
 
@@ -44,37 +60,40 @@ class DapClient {
   bool connect(const std::string& host, int port, std::string& err, int connect_timeout_ms = 5000);
   void close();
 
-  bool is_connected() const { return connected_.load(); }
-  int wake_fd() const;
-  void drain_wake();
+  bool is_connected() const { return connected_; }
+  struct event_base* event_base() const { return base_; }
+  void set_interrupt_check(InterruptCheck fn) { interrupt_check_ = std::move(fn); }
 
   bool send_async(const std::string& command, const nlohmann::json& arguments, std::string& err);
   bool request(const std::string& command, const nlohmann::json& arguments, int timeout_ms,
                nlohmann::json& out_resp, std::string& err);
 
   bool pop_event(nlohmann::json& out_evt);
+  bool wait_any_event(int timeout_ms, nlohmann::json& out_evt, std::string& err);
   bool wait_event(const std::string& event_name, int timeout_ms, nlohmann::json& out_evt,
                   std::string& err);
 
  private:
-  void reader_loop();
-  void signal_wake();
-  void close_socket_only();
+  static void on_read(struct bufferevent* bev, void* ctx);
+  static void on_event(struct bufferevent* bev, short what, void* ctx);
+
+  void handle_read();
+  void handle_bev_event(short what);
+  void enqueue_event(nlohmann::json&& evt);
+  void close_bev_only();
+  bool write_frame(const nlohmann::json& msg, std::string& err);
   int next_seq();
 
-  intptr_t sock_ = -1;
-  int wake_read_fd_ = -1;
-  int wake_write_fd_ = -1;
+  struct event_base* base_ = nullptr;
+  struct bufferevent* bev_ = nullptr;
+  InterruptCheck interrupt_check_;
+  DapFrameParser parser_;
 
-  std::atomic<bool> connected_{false};
-  std::atomic<bool> closing_{false};
-  std::thread reader_thread_;
-
-  std::mutex send_mu_;
+  bool connected_ = false;
+  bool closing_ = false;
   int seq_ = 1;
 
-  std::mutex mu_;
-  std::condition_variable cv_;
+  std::unordered_map<int, std::string> inflight_reqs_;
   std::unordered_map<int, nlohmann::json> responses_;
   std::deque<nlohmann::json> events_;
   std::string read_err_;

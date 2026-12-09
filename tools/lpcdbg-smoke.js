@@ -8,6 +8,7 @@
 
 const net = require("net");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const childProcess = require("child_process");
 
@@ -16,9 +17,8 @@ const driverPath = path.resolve(process.argv.at(2) || path.join(repoRoot, "build
 const lpcdbgPath = path.resolve(process.argv.at(3) || path.join(repoRoot, "build/src/lpcdbg"));
 const suiteDir = path.resolve(process.argv.at(4) || path.join(repoRoot, "testsuite"));
 
-const DEBUGGER_PORT = 47120;
 const DEBUGGER_PASSWORD = "lpcdbg-smoke-secret";
-const TEMP_CFG = "etc/config.lpcdbg-smoke.test";
+const TEMP_CFG = path.join(os.tmpdir(), "fluffos-lpcdbg-smoke-" + process.pid + ".cfg");
 
 const checks = [];
 function check(name, ok, detail) {
@@ -74,6 +74,19 @@ function findMarkerLine(lines, marker) {
   return idx + 1;
 }
 
+function pickFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === "object" ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
 function runBatch(args, envExtra) {
   return new Promise((resolve) => {
     const proc = childProcess.spawn(lpcdbgPath, args, {
@@ -89,19 +102,19 @@ function runBatch(args, envExtra) {
   });
 }
 
-async function testBadToken() {
+async function testBadToken(dbgPort) {
   const bad = await runBatch(
-    ["127.0.0.1:" + DEBUGGER_PORT, "--batch", "--timeout", "4000", "-ex", "sources"],
+    ["127.0.0.1:" + dbgPort, "--batch", "--timeout", "4000", "-ex", "sources"],
     { LPCDBG_TOKEN: "wrong-secret" }
   );
   check("bad token exits non-zero", bad.code !== 0 && bad.err.includes("authentication failed"), bad.err);
   await sleep(1150);
 }
 
-async function testRunningIntrospection() {
+async function testRunningIntrospection(dbgPort) {
   const intro = await runBatch(
     [
-      "127.0.0.1:" + DEBUGGER_PORT,
+      "127.0.0.1:" + dbgPort,
       "--batch",
       "-ex", "objects single/master",
       "-ex", "object /single/master",
@@ -119,8 +132,7 @@ async function testRunningIntrospection() {
     intro.out.includes("/inherit/master/valid"),
     intro.out.includes("Loaded programs:"),
   ];
-  const ok = checksOk.every(Boolean);
-  check("batch objects/files/list/sources succeeds while running", ok, intro.out + "\n" + intro.err);
+  check("batch objects/files/list/sources succeeds while running", checksOk.every(Boolean), intro.out + "\n" + intro.err);
 }
 
 async function sendAndWait(ctx, cmd, needle) {
@@ -154,7 +166,7 @@ async function testInteractiveSession(ctx, bpCallerLine, stepLine) {
   await sendAndWait(ctx, "n", `add () at ${fixFile}:${stepLine + 1}`);
   await sendAndWait(ctx, "p sum", "$2 = 43 (int)");
   await sendAndWait(ctx, "disassemble 6", "0x");
-  await sendAndWait(ctx, "si", "(0x");
+  await sendAndWait(ctx, "ni", "(0x");
   await sendAndWait(ctx, "c", "Continuing.");
 
   check("setVariable mutation took effect in resumed caller()",
@@ -175,21 +187,20 @@ async function testAsyncCoroutine(ctx) {
   const gotAsync = await waitFor(() => ctx.dbgOut.slice(thrStart).includes("parked_waiter"), 10000);
   check("info threads shows parked async coroutine", gotAsync, ctx.dbgOut.slice(thrStart));
 
-  if (gotAsync) {
-    const m = /^\s*\*?\s*(\d+)\s+async parked_waiter/m.exec(ctx.dbgOut.slice(thrStart));
-    if (m) {
-      const tid = m[1];
-      const pauseLen = ctx.dbgOut.length;
-      ctx.dbg.stdin.write("pause\n");
-      await sleep(80);
-      ctx.telnet.write("eval return 1\r\n");
-      check("pause stops on next LPC instruction",
-            await waitFor(() => ctx.dbgOut.slice(pauseLen).includes(" at "), 10000),
-            ctx.dbgOut.slice(pauseLen));
-      await sendAndWait(ctx, `thread ${tid}`, "Switching to thread " + tid);
-      await sendAndWait(ctx, "i locals", "doubled = 42");
-      await sendAndWait(ctx, "c", "Continuing.");
-    }
+  const m = gotAsync ? /^\s*\*?\s*(\d+)\s+async parked_waiter/m.exec(ctx.dbgOut.slice(thrStart)) : null;
+  check("parsed parked async thread id", Boolean(m), ctx.dbgOut.slice(thrStart));
+  if (m) {
+    const tid = m[1];
+    const pauseLen = ctx.dbgOut.length;
+    ctx.dbg.stdin.write("pause\n");
+    await sleep(80);
+    ctx.telnet.write("eval return 1\r\n");
+    check("pause stops on next LPC instruction",
+          await waitFor(() => ctx.dbgOut.slice(pauseLen).includes(" at "), 10000),
+          ctx.dbgOut.slice(pauseLen));
+    await sendAndWait(ctx, `thread ${tid}`, "Switching to thread " + tid);
+    await sendAndWait(ctx, "i locals", "doubled = 42");
+    await sendAndWait(ctx, "c", "Continuing.");
   }
 
   ctx.mudOut = "";
@@ -197,7 +208,7 @@ async function testAsyncCoroutine(ctx) {
   await waitFor(() => ctx.mudOut.includes("Result"), 10000);
 }
 
-function startDriver() {
+function startDriver(dbgPort) {
   const baseCfg = fs.readFileSync("etc/config.test", "utf8");
   const mPort = /^port number\s*:\s*(\d+)/m.exec(baseCfg);
   if (!mPort) {
@@ -207,7 +218,7 @@ function startDriver() {
 
   fs.writeFileSync(
     TEMP_CFG,
-    baseCfg + `\ndebugger port : ${DEBUGGER_PORT}\ndebugger password : ${DEBUGGER_PASSWORD}\n`
+    baseCfg + `\ndebugger port : ${dbgPort}\ndebugger password : ${DEBUGGER_PASSWORD}\n`
   );
   process.on("exit", cleanupCfg);
 
@@ -221,14 +232,14 @@ function startDriver() {
   return { drv, telnetPort, getLog: () => drvLog };
 }
 
-async function runLiveInteractiveSuite(telnetPort) {
+async function runLiveInteractiveSuite(dbgPort, telnetPort) {
   const fixLines = fs.readFileSync("clone/dap_fixture.lpc", "utf8").split("\n");
   const bpCallerLine = findMarkerLine(fixLines, "DAP_CALLER_LINE");
   const stepLine = findMarkerLine(fixLines, "DAP_STEP_INTO_TARGET");
 
   const dbg = childProcess.spawn(
     lpcdbgPath,
-    ["-H", "127.0.0.1", "-p", String(DEBUGGER_PORT), "--local-root", suiteDir],
+    ["-H", "127.0.0.1", "-p", String(dbgPort), "--local-root", suiteDir],
     {
       cwd: suiteDir,
       env: { ...process.env, LPCDBG_TOKEN: DEBUGGER_PASSWORD },
@@ -243,7 +254,7 @@ async function runLiveInteractiveSuite(telnetPort) {
   try {
     check(
       "interactive lpcdbg attaches",
-      await waitFor(() => ctx.dbgOut.includes("connected to 127.0.0.1:" + DEBUGGER_PORT), 10000),
+      await waitFor(() => ctx.dbgOut.includes("connected to 127.0.0.1:" + dbgPort), 10000),
       ctx.dbgOut + ctx.dbgErr
     );
 
@@ -275,12 +286,20 @@ function reportAndExit() {
 
 async function main() {
   process.chdir(suiteDir);
-  const { drv, telnetPort, getLog } = startDriver();
+  const dbgPort = await pickFreePort();
+  const { drv, telnetPort, getLog } = startDriver(dbgPort);
+  const onSig = () => {
+    killQuiet(drv);
+    cleanupCfg();
+    process.exit(130);
+  };
+  process.once("SIGINT", onSig);
+  process.once("SIGTERM", onSig);
 
   try {
     const booted = await waitFor(
       () => getLog().includes("Initializations complete") &&
-            getLog().includes(`127.0.0.1:${DEBUGGER_PORT}`),
+            getLog().includes(`127.0.0.1:${dbgPort}`),
       45000
     );
     check("driver boots with DAP listener", booted, getLog().slice(-400));
@@ -288,10 +307,12 @@ async function main() {
       return;
     }
 
-    await testBadToken();
-    await testRunningIntrospection();
-    await runLiveInteractiveSuite(telnetPort);
+    await testBadToken(dbgPort);
+    await testRunningIntrospection(dbgPort);
+    await runLiveInteractiveSuite(dbgPort, telnetPort);
   } finally {
+    process.removeListener("SIGINT", onSig);
+    process.removeListener("SIGTERM", onSig);
     killQuiet(drv);
     await waitFor(() => drv.exitCode !== null || drv.signalCode !== null, 5000);
     cleanupCfg();

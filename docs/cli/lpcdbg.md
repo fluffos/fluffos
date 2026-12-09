@@ -22,9 +22,9 @@ coroutines, and browse loaded mudlib objects right from an SSH terminal.
 | `[host:]port` / `port` | `127.0.0.1:4711` | Optional target endpoint (`[ipv6]:port`, `host:port`, or bare `port`). |
 | `-H`, `--host <host>` | `127.0.0.1` | Debugger host to connect to. |
 | `-p`, `--port <port>` | `4711` | Debugger TCP port. |
-| `-t`, `--token <secret>` | `$LPCDBG_TOKEN` | Shared `debugger password` from the driver config. Falls back to `LPCDBG_TOKEN`. |
+| `-t`, `--token <secret>` | `$LPCDBG_TOKEN` | Shared `debugger password` from the driver config. Prefer `LPCDBG_TOKEN` on shared hosts so secrets stay out of process listings. |
 | `--local-root <dir>` | *(empty)* | Optional local mudlib path passed as DAP `localRoot` for path display/mapping (source files are still read from the driver over the DAP session). |
-| `--tui` | auto on TTY | Start in the full-screen `gdb -tui` split interface (default when stdin and stdout are terminals). |
+| `--tui` | auto on POSIX TTY | Start in the full-screen `gdb -tui` split interface on POSIX terminals (Windows runs in streaming CLI mode). |
 | `--no-tui` | off | Run in plain line CLI mode even on a TTY. |
 | `-ex`, `--eval-command <cmd>` | *(none)* | Execute a debugger command immediately after attaching (repeatable). |
 | `-x`, `--command <file>` | *(none)* | Execute debugger commands from a script file. |
@@ -48,7 +48,7 @@ console:
 | `Up` / `Down` | Navigate command history. |
 | `PgUp` / `PgDn` | Scroll the TUI source viewport. |
 | `Tab` | Complete debugger command names. |
-| Empty `Enter` | Repeat the previous execution command (`n`, `s`, `si`, `stepi`, `fin`, `c`). |
+| Empty `Enter` | Repeat the previous execution command (`n`, `s`, `si`, `stepi`, `ni`, `nexti`, `fin`, `c`). |
 
 ## Commands
 
@@ -60,7 +60,8 @@ console:
 | `delete [num]` | `d [num]` | Delete one breakpoint by number, or all breakpoints if omitted. |
 | `c` | `continue` | Resume execution (also resumes if you later `quit` while paused). |
 | `n` / `s` / `fin` | `next`, `step`, `finish` | Step over (`n`), step into (`s`), or step out (`fin`). |
-| `si` / `stepi` | `nexti` | Step one LPC bytecode instruction (`granularity: "instruction"`). |
+| `si` / `stepi` | — | Step into one LPC bytecode instruction (`stepIn`, `granularity: "instruction"`). |
+| `ni` / `nexti` | — | Step over one LPC bytecode instruction (`next`, `granularity: "instruction"`). |
 | `pause` / `wait [sec]` | — | Arm an instruction pause, or wait synchronously up to `sec` seconds for a stop event. |
 | `bt` | `backtrace`, `where` | Print the call stack with program names, source paths, and line numbers. |
 | `frame <n>` / `up` / `down` | `f <n>` | Select a frame in the current call stack for variable/source inspection. |

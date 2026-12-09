@@ -3,86 +3,104 @@
 #include "lpcdbg/session.h"
 #include "lpcdbg/tui.h"
 
+#include <csignal>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <argparse/argparse.hpp>
 
 #ifdef _WIN32
 #include <io.h>
-#define isatty _isatty
-#define fileno _fileno
+namespace {
+bool stream_is_tty(FILE* fp) { return _isatty(_fileno(fp)) != 0; }
+}  // namespace
 #else
 #include <unistd.h>
+namespace {
+bool stream_is_tty(FILE* fp) { return ::isatty(::fileno(fp)) != 0; }
+}  // namespace
 #endif
 
 namespace {
 
-bool parse_target_endpoint(const std::string& target, std::string& host, int& port) {
+bool parse_port_strict(std::string_view sv, int& port) {
+  if (sv.empty() || sv.size() > 5) return false;
+  int val = 0;
+  for (char c : sv) {
+    if (c < '0' || c > '9') return false;
+    val = val * 10 + (c - '0');
+  }
+  if (val < 1 || val > 65535) return false;
+  port = val;
+  return true;
+}
+
+bool parse_target_endpoint(std::string_view target, std::string& host, int& port) {
   if (target.empty()) return false;
 
   // `[ipv6]:port`
   if (target.front() == '[') {
     size_t close = target.find(']');
-    if (close == std::string::npos || close + 2 >= target.size() || target[close + 1] != ':') {
+    if (close == std::string_view::npos || close <= 1 || close + 2 >= target.size() ||
+        target[close + 1] != ':') {
       return false;
     }
-    host = target.substr(1, close - 1);
-    try {
-      port = std::stoi(target.substr(close + 2));
-    } catch (...) {
+    if (!parse_port_strict(target.substr(close + 2), port)) {
       return false;
     }
-    return port > 0 && port <= 65535;
+    host = std::string(target.substr(1, close - 1));
+    return true;
   }
 
-  // `host:port`
   size_t colon = target.rfind(':');
-  if (colon != std::string::npos) {
-    host = target.substr(0, colon);
-    if (host.empty()) host = "127.0.0.1";
-    try {
-      port = std::stoi(target.substr(colon + 1));
-    } catch (...) {
+  if (colon != std::string_view::npos) {
+    // Reject unbracketed IPv6 addresses containing multiple colons.
+    if (target.find(':') != colon) {
       return false;
     }
-    return port > 0 && port <= 65535;
+    if (!parse_port_strict(target.substr(colon + 1), port)) {
+      return false;
+    }
+    host = colon == 0 ? "127.0.0.1" : std::string(target.substr(0, colon));
+    return true;
   }
 
   // bare `port`
-  try {
-    port = std::stoi(target);
-  } catch (...) {
-    return false;
-  }
-  return port > 0 && port <= 65535;
+  return parse_port_strict(target, port);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifndef _WIN32
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
+
   argparse::ArgumentParser program("lpcdbg", "1.0");
   program.add_description("FluffOS interactive gdb-TUI and CLI debugger over plain-TCP DAP");
 
   program.add_argument("target")
       .nargs(argparse::nargs_pattern::optional)
       .default_value(std::string(""))
-      .help("Target [host:]port or port (default 127.0.0.1:4711)");
+      .help("Target [host:]port, [ipv6]:port, or port (default 127.0.0.1:4711)");
 
   program.add_argument("-H", "--host")
       .default_value(std::string("127.0.0.1"))
       .help("Debugger host to connect to");
 
   program.add_argument("-p", "--port")
-      .scan<'i', int>()
+      .scan<'d', int>()
       .default_value(4711)
-      .help("Debugger TCP port");
+      .help("Debugger TCP port (1-65535)");
 
   program.add_argument("-t", "--token")
       .default_value(std::string(""))
-      .help("Shared debugger password (falls back to LPCDBG_TOKEN env var)");
+      .help("Shared debugger password (prefer LPCDBG_TOKEN env var on shared hosts)");
 
   program.add_argument("--local-root")
       .default_value(std::string(""))
@@ -105,9 +123,9 @@ int main(int argc, char** argv) {
       .help("Run -ex/-x commands without interactive prompt and exit");
 
   program.add_argument("--timeout")
-      .scan<'i', int>()
+      .scan<'d', int>()
       .default_value(10000)
-      .help("DAP request/wait timeout in milliseconds");
+      .help("DAP request/wait timeout in milliseconds (1-3600000)");
 
   try {
     program.parse_args(argc, argv);
@@ -130,7 +148,20 @@ int main(int argc, char** argv) {
 
   std::string target = program.get<std::string>("target");
   if (!target.empty() && !parse_target_endpoint(target, opts.host, opts.port)) {
-    std::cerr << "lpcdbg: invalid target '" << target << "' (expected [host:]port or port)\n";
+    std::cerr << "lpcdbg: invalid target '" << lpcdbg::sanitize_cli_text(target)
+              << "' (expected [host:]port, [ipv6]:port, or port 1-65535)\n";
+    return 1;
+  }
+  if (opts.host.empty()) {
+    std::cerr << "lpcdbg: host cannot be empty\n";
+    return 1;
+  }
+  if (opts.port < 1 || opts.port > 65535) {
+    std::cerr << "lpcdbg: invalid port " << opts.port << " (expected 1-65535)\n";
+    return 1;
+  }
+  if (opts.timeout_ms < 1 || opts.timeout_ms > 3600000) {
+    std::cerr << "lpcdbg: invalid timeout " << opts.timeout_ms << " ms (expected 1-3600000)\n";
     return 1;
   }
 
@@ -144,30 +175,26 @@ int main(int argc, char** argv) {
 
   auto eval_cmds = program.get<std::vector<std::string>>("--eval-command");
   std::string script_file = program.get<std::string>("--command");
+  bool is_tty = stream_is_tty(stdin) && stream_is_tty(stdout);
+  bool start_in_tui = is_tty && !batch && (force_tui || !no_tui);
 
-  bool is_tty = (isatty(fileno(stdin)) != 0) && (isatty(fileno(stdout)) != 0);
-  lpcdbg::DebugSession session(opts);
-  if (batch || !is_tty || no_tui) {
-    session.set_line_sink([](const lpcdbg::OutputLine& ol) { std::cout << ol.text << "\n" << std::flush; });
-  }
+  try {
+    lpcdbg::DebugSession session(opts);
+    session.set_eager_source_fetch(start_in_tui);
 
-  std::string err;
-  if (!session.connect_and_attach(err)) {
-    std::cerr << "lpcdbg: " << err << "\n";
+    std::string err;
+    if (!session.connect_and_attach(err)) {
+      std::cerr << "lpcdbg: " << lpcdbg::sanitize_cli_text(err) << "\n";
+      return 1;
+    }
+
+    if (batch || !is_tty) {
+      return lpcdbg::run_batch_or_pipe(session, eval_cmds, script_file, batch);
+    }
+
+    return lpcdbg::run_interactive(session, start_in_tui, eval_cmds, script_file);
+  } catch (const std::exception& e) {
+    std::cerr << "lpcdbg: fatal error: " << lpcdbg::sanitize_cli_text(e.what()) << "\n";
     return 1;
   }
-
-  if (batch || !is_tty) {
-    return lpcdbg::run_batch_or_pipe(session, eval_cmds, script_file, batch);
-  }
-
-  if (!eval_cmds.empty() || !script_file.empty()) {
-    int rc = lpcdbg::run_batch_or_pipe(session, eval_cmds, script_file, true, false);
-    if (rc != 0 || !session.is_connected()) {
-      return rc;
-    }
-  }
-
-  bool start_in_tui = force_tui || !no_tui;
-  return lpcdbg::run_interactive(session, start_in_tui);
 }
