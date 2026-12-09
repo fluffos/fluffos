@@ -20,6 +20,8 @@ constexpr size_t kMaxOutputLines = 1000;
 constexpr size_t kMaxOutputLineBytes = 16 * 1024;
 constexpr size_t kMaxOutputBytes = 4 * 1024 * 1024;
 constexpr size_t kMaxCachedSources = 32;
+constexpr size_t kMaxCachedSourceLines = 200000;
+constexpr size_t kCachedSourcePerLineOverhead = 128;
 constexpr size_t kMaxCachedSourceBytes = 16 * 1024 * 1024;
 constexpr int kMaxExpandedVars = 16;
 constexpr size_t kMaxThreads = 1024;
@@ -124,6 +126,10 @@ std::vector<std::string> split_lines_normalized(std::string_view text) {
   }
   size_t start = 0;
   while (start <= text.size()) {
+    if (lines.size() >= kMaxCachedSourceLines) {
+      lines.emplace_back("/* ...[additional lines truncated] */");
+      return lines;
+    }
     size_t nl = text.find('\n', start);
     std::string_view slice =
         (nl == std::string_view::npos) ? text.substr(start) : text.substr(start, nl - start);
@@ -266,28 +272,7 @@ DebugSession::DebugSession(SessionOptions opts) : opts_(std::move(opts)) {
 DebugSession::~DebugSession() { disconnect(); }
 
 void DebugSession::log(const std::string& text, MsgLevel level) {
-  size_t pos = 0;
-  bool any = false;
-  while (pos <= text.size()) {
-    size_t nl = text.find('\n', pos);
-    if (nl == std::string::npos && pos == text.size() && any) {
-      break;
-    }
-    std::string_view slice = (nl == std::string::npos)
-                                 ? std::string_view(text).substr(pos)
-                                 : std::string_view(text).substr(pos, nl - pos);
-    if (!slice.empty() && slice.back() == '\r') {
-      slice.remove_suffix(1);
-    }
-    any = true;
-    std::string line_text;
-    if (slice.size() > kMaxOutputLineBytes) {
-      line_text.assign(slice.data(), kMaxOutputLineBytes);
-      line_text += " ...[truncated]";
-    } else {
-      line_text.assign(slice.data(), slice.size());
-    }
-    OutputLine ol{std::move(line_text), level};
+  auto push_ol = [&](OutputLine ol) {
     while (!output_.empty() && (output_.size() >= kMaxOutputLines ||
                                output_bytes_ + ol.text.size() > kMaxOutputBytes)) {
       output_bytes_ -= output_.front().text.size();
@@ -298,6 +283,34 @@ void DebugSession::log(const std::string& text, MsgLevel level) {
     }
     output_bytes_ += ol.text.size();
     output_.push_back(std::move(ol));
+  };
+
+  size_t pos = 0;
+  size_t emitted = 0;
+  while (pos <= text.size()) {
+    size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos && pos == text.size() && emitted > 0) {
+      break;
+    }
+    if (emitted >= kMaxOutputLines) {
+      push_ol({"...[additional lines truncated]", MsgLevel::Info});
+      break;
+    }
+    std::string_view slice = (nl == std::string::npos)
+                                 ? std::string_view(text).substr(pos)
+                                 : std::string_view(text).substr(pos, nl - pos);
+    if (!slice.empty() && slice.back() == '\r') {
+      slice.remove_suffix(1);
+    }
+    ++emitted;
+    std::string line_text;
+    if (slice.size() > kMaxOutputLineBytes) {
+      line_text.assign(slice.data(), kMaxOutputLineBytes);
+      line_text += " ...[truncated]";
+    } else {
+      line_text.assign(slice.data(), slice.size());
+    }
+    push_ol({std::move(line_text), level});
     if (nl == std::string::npos) break;
     pos = nl + 1;
   }
@@ -319,13 +332,13 @@ void DebugSession::set_eager_source_fetch(bool on) {
 bool DebugSession::send_req(const std::string& cmd, const nlohmann::json& args,
                             nlohmann::json& out_resp, std::string& err) {
   if (!client_.is_connected()) {
-    (void)process_events();
+    (void)process_events(false);
     err = "Not connected to debugger server";
     return false;
   }
   bool ok = client_.request(cmd, args, opts_.timeout_ms, out_resp, err);
   if (!ok && !client_.is_connected()) {
-    (void)process_events();
+    (void)process_events(false);
   }
   return ok;
 }
@@ -411,7 +424,7 @@ bool DebugSession::connect_and_attach(std::string& err) {
 }
 
 void DebugSession::disconnect() {
-  (void)process_events();
+  (void)process_events(false);
   bool was_connected = client_.is_connected();
   if (was_connected) {
     nlohmann::json resp;
@@ -440,6 +453,9 @@ void DebugSession::disconnect() {
 }
 
 void DebugSession::handle_stopped_event(const nlohmann::json& body, bool refresh_state) {
+  if (detached_ || !is_connected()) {
+    return;
+  }
   paused_ = true;
   selected_frame_ = 0;
   active_thread_id_ = j_int(body, "threadId", 1);
@@ -449,10 +465,13 @@ void DebugSession::handle_stopped_event(const nlohmann::json& body, bool refresh
   bool want_pc = show_pc_on_stop_;
   show_pc_on_stop_ = false;
   refresh_threads();
+  if (detached_ || !is_connected()) return;
   refresh_frames(active_thread_id_);
+  if (detached_ || !is_connected()) return;
   if (layout_ == LayoutMode::Split || layout_ == LayoutMode::Asm) {
     std::string derr;
     (void)refresh_disasm(16, true, derr);
+    if (detached_ || !is_connected()) return;
   } else {
     disasm_.clear();
   }
@@ -505,6 +524,7 @@ void DebugSession::handle_stopped_event(const nlohmann::json& body, bool refresh
       if (!edesc.empty()) desc = edesc;
       mode = j_str(eb, "breakMode");
     }
+    if (detached_ || !is_connected()) return;
     log("Exception (" + (mode.empty() ? "caught/uncaught" : mode) + "): " + desc + " at " + fn +
             " (" + loc_str + ")",
         MsgLevel::Error);
@@ -519,7 +539,8 @@ void DebugSession::handle_stopped_event(const nlohmann::json& body, bool refresh
   log(fn + " at " + loc_str + extra, MsgLevel::Normal);
 }
 
-void DebugSession::handle_event(const nlohmann::json& ev) {
+void DebugSession::handle_event(const nlohmann::json& ev, bool allow_rpcs,
+                              bool* need_source_refresh) {
   std::string name = j_str(ev, "event");
   const nlohmann::json& body = j_obj(ev, "body");
 
@@ -531,25 +552,34 @@ void DebugSession::handle_event(const nlohmann::json& ev) {
       int line = j_int(bp, "line", 0);
       std::string msg = j_str(bp, "message");
       if (dap_id > 0) {
+        std::string cur_key =
+            current_file_.empty() ? std::string() : canonical_bp_key(current_file_);
+        bool hit_current_bp = false;
+        std::vector<std::string> non_cur_keys;
         for (auto& lbp : line_bps_) {
           if (lbp.dap_id == dap_id) {
             lbp.verified = ver;
             if (line > 0) lbp.line = line;
             lbp.message = msg;
-            if (eager_source_fetch_ && !current_file_.empty() &&
-                lbp.bp_key == canonical_bp_key(current_file_)) {
-              std::vector<std::string> stale;
-              for (const auto& [k, src] : source_cache_) {
-                if (src.bp_key == lbp.bp_key && k != current_file_) {
-                  stale.push_back(k);
-                }
-              }
-              for (const auto& k : stale) {
-                erase_cached_source(k);
-              }
-              (void)ensure_source(current_file_, 0, true);
+            if (!cur_key.empty() && lbp.bp_key == cur_key) {
+              hit_current_bp = true;
+            } else if (!lbp.bp_key.empty() &&
+                       std::find(non_cur_keys.begin(), non_cur_keys.end(), lbp.bp_key) ==
+                           non_cur_keys.end()) {
+              non_cur_keys.push_back(lbp.bp_key);
+            }
+          }
+        }
+        for (const auto& k : non_cur_keys) {
+          invalidate_sources_by_bp_key(k);
+        }
+        if (hit_current_bp) {
+          invalidate_sources_by_bp_key(cur_key);
+          if (allow_rpcs && eager_source_fetch_) {
+            if (need_source_refresh) {
+              *need_source_refresh = true;
             } else {
-              invalidate_sources_by_bp_key(lbp.bp_key);
+              (void)ensure_source(current_file_, 0, true);
             }
           }
         }
@@ -562,7 +592,7 @@ void DebugSession::handle_event(const nlohmann::json& ev) {
       }
     }
   } else if (name == "stopped") {
-    handle_stopped_event(body);
+    handle_stopped_event(body, allow_rpcs);
   } else if (name == "continued") {
     paused_ = false;
     active_thread_id_ = 1;
@@ -591,7 +621,7 @@ void DebugSession::handle_event(const nlohmann::json& ev) {
   }
 }
 
-bool DebugSession::process_events() {
+bool DebugSession::process_events(bool allow_rpcs) {
   std::vector<nlohmann::json> batch;
   nlohmann::json ev;
   while (batch.size() < kMaxQueuedEvents && client_.pop_event(ev)) {
@@ -615,12 +645,23 @@ bool DebugSession::process_events() {
     }
   }
 
+  bool need_source_refresh = false;
   for (size_t idx = 0; idx < batch.size(); ++idx) {
+    if (detached_) break;
     if (skip_stop_refresh[idx]) {
       handle_stopped_event(j_obj(batch[idx], "body"), false);
     } else {
-      handle_event(batch[idx]);
+      handle_event(batch[idx], allow_rpcs, &need_source_refresh);
+      if (need_source_refresh && allow_rpcs && !current_file_.empty() &&
+          j_str(batch[idx], "event") == "stopped" &&
+          source_cache_.find(current_file_) != source_cache_.end()) {
+        need_source_refresh = false;
+      }
     }
+  }
+  if (allow_rpcs && need_source_refresh && !detached_ && is_connected() && eager_source_fetch_ &&
+      !current_file_.empty()) {
+    (void)ensure_source(current_file_, 0, true);
   }
   return true;
 }
@@ -639,7 +680,7 @@ bool DebugSession::wait_for_stop(int timeout_ms, std::string* out_err) {
     if (client_.pop_event(ev)) {
       std::string ename = j_str(ev, "event");
       handle_event(ev);
-      if (ename == "stopped") return true;
+      if (ename == "stopped") return is_connected() && !detached_;
       if (ename == "_closed" || ename == "terminated") return false;
       continue;
     }
@@ -647,12 +688,12 @@ bool DebugSession::wait_for_stop(int timeout_ms, std::string* out_err) {
     std::string err;
     if (!client_.wait_any_event(static_cast<int>(rem.count()), ev, err)) {
       if (out_err) *out_err = err;
-      process_events();
+      process_events(false);
       return false;
     }
     std::string ename = j_str(ev, "event");
     handle_event(ev);
-    if (ename == "stopped") return true;
+    if (ename == "stopped") return is_connected() && !detached_;
     if (ename == "_closed" || ename == "terminated") return false;
   }
 }
@@ -794,8 +835,8 @@ const CachedSource* DebugSession::ensure_source(const std::string& raw_path, int
   CachedSource src;
   src.path = key;
   src.bp_key = path.empty() ? std::string() : canonical_bp_key(path);
-  src.raw_bytes = content.size();
   src.lines = split_lines_normalized(content);
+  src.raw_bytes = content.size() + src.lines.size() * kCachedSourcePerLineOverhead;
 
   auto existing = source_cache_.find(key);
   if (existing != source_cache_.end()) {

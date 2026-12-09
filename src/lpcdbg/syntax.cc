@@ -183,13 +183,13 @@ std::vector<StyledSpan> highlight_lpc_line(std::string_view line, bool& in_block
 
     if (is_ascii_digit(uc) ||
         (line[i] == '.' && i + 1 < n && is_ascii_digit(static_cast<unsigned char>(line[i + 1])))) {
-      bool seen_dot = (line[i] == '.');
-      bool seen_exp = false;
       size_t start = i++;
       if (line[start] == '0' && i < n && (line[i] == 'x' || line[i] == 'X')) {
         ++i;
         while (i < n && is_ascii_xdigit(static_cast<unsigned char>(line[i]))) ++i;
       } else {
+        bool seen_dot = (line[start] == '.');
+        bool seen_exp = false;
         while (i < n) {
           unsigned char dc = static_cast<unsigned char>(line[i]);
           if (is_ascii_digit(dc)) {

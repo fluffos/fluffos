@@ -105,7 +105,7 @@ class DebugSession {
   void disconnect();
 
   // Pump pending async DAP events (breakpoint bindings, stopped, disconnect).
-  bool process_events();
+  bool process_events(bool allow_rpcs = true);
 
   // Execute one user/script command. Empty line repeats last stepping/continue command.
   // Returns false when the session should exit (e.g. `q` / `quit` / `detach`).
@@ -123,6 +123,7 @@ class DebugSession {
 
   const SessionOptions& options() const { return opts_; }
   bool is_connected() const { return client_.is_connected(); }
+  bool has_pending_events() const { return client_.has_pending_events(); }
   bool is_attached() const { return attached_; }
   bool is_detached() const { return detached_; }
   bool is_clean_detach() const { return clean_detach_; }
@@ -155,7 +156,8 @@ class DebugSession {
   bool send_req(const std::string& cmd, const nlohmann::json& args, nlohmann::json& out_resp,
                 std::string& err);
 
-  void handle_event(const nlohmann::json& ev);
+  void handle_event(const nlohmann::json& ev, bool allow_rpcs = true,
+                    bool* need_source_refresh = nullptr);
   void handle_stopped_event(const nlohmann::json& body, bool refresh_state = true);
   bool wait_for_stop(int timeout_ms, std::string* out_err = nullptr);
   bool dispatch_exec_cmd(const std::string& verb, const std::string& arg, bool& handled,

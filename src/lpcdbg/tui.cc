@@ -1069,7 +1069,7 @@ struct PipeCtx {
   size_t scan_pos = 0;
   bool stdin_eof = false;
   bool running = true;
-  int fatal_sig = 0;
+  std::atomic<int> fatal_sig{0};
 };
 
 void on_pipe_stdin_read(evutil_socket_t fd, short what, void* arg) {
@@ -1098,7 +1098,7 @@ void on_pipe_stdin_read(evutil_socket_t fd, short what, void* arg) {
 
 void on_pipe_term_sig(evutil_socket_t sig, short /*what*/, void* arg) {
   auto* ctx = static_cast<PipeCtx*>(arg);
-  ctx->fatal_sig = static_cast<int>(sig);
+  ctx->fatal_sig.store(static_cast<int>(sig));
   ctx->running = false;
   if (ctx->base) event_base_loopbreak(ctx->base);
 }
@@ -1257,7 +1257,15 @@ std::shared_ptr<WinLoopState> start_win_stdin_reader(struct event_base* base) {
             break;
           }
         }
+        bool hit_eof = false;
         for (DWORD i = 0; i < wread; ++i) {
+          if (wbuf[i] == L'\x1a') {
+            if (!wline.empty() && !line_overflow) {
+              flush_wline();
+            }
+            hit_eof = true;
+            break;
+          }
           if (wbuf[i] == L'\n') {
             flush_wline();
           } else if (wline.size() < kMaxWinLineChars) {
@@ -1266,6 +1274,7 @@ std::shared_ptr<WinLoopState> start_win_stdin_reader(struct event_base* base) {
             line_overflow = true;
           }
         }
+        if (hit_eof) break;
         if (wread == 0 && !wline.empty() && wline.back() == L'\n') {
           wline.pop_back();
           flush_wline();
@@ -1573,7 +1582,7 @@ int run_interactive(DebugSession& session, bool start_in_tui,
         eof = wl->eof;
       }
 
-      if (batch.empty() && !eof && !g_win_ctrl_c.load()) {
+      if (batch.empty() && !eof && !g_win_ctrl_c.load() && !session.has_pending_events()) {
         int rc = event_base_loop(session.event_base(), EVLOOP_ONCE);
         if (rc < 0) break;
         std::lock_guard<std::mutex> lk(wl->mu);
@@ -1726,7 +1735,7 @@ int run_interactive(DebugSession& session, bool start_in_tui,
 
   while (ctx.running && session.is_connected()) {
     bool need_block = !ctx.got_int && !ctx.got_winch && !ctx.toggle_tui &&
-                      ctx.pending_cmds.empty() && !ctx.stdin_eof;
+                      ctx.pending_cmds.empty() && !ctx.stdin_eof && !session.has_pending_events();
     if (need_block) {
       int rc = event_base_loop(ctx.base, EVLOOP_ONCE);
       if (rc < 0 && errno != EINTR) break;
@@ -1849,11 +1858,11 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
   }
   std::cout.flush();
   if (!keep) {
-    return 0;
+    return (session.is_detached() && !session.is_clean_detach()) ? 1 : 0;
   }
 
 #ifndef _WIN32
-  int fatal_sig = 0;
+  std::atomic<int> fatal_sig{0};
 #endif
   if (!batch_mode && session.is_connected()) {
 #ifdef _WIN32
@@ -1868,7 +1877,7 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
         batch.swap(wl->lines);
         eof = wl->eof;
       }
-      if (batch.empty() && !eof) {
+      if (batch.empty() && !eof && !session.has_pending_events()) {
         int rc = event_base_loop(session.event_base(), EVLOOP_ONCE);
         if (rc < 0) break;
         std::lock_guard<std::mutex> lk(wl->mu);
@@ -1929,7 +1938,7 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
     if (int_ev) evsignal_add(int_ev, nullptr);
     if (term_ev) evsignal_add(term_ev, nullptr);
     if (hup_ev) evsignal_add(hup_ev, nullptr);
-    session.set_interrupt_check([&ctx]() { return ctx.fatal_sig != 0; });
+    session.set_interrupt_check([&ctx]() { return ctx.fatal_sig.load() != 0; });
 
     size_t pos = 0;
     auto has_ready_line = [&]() -> bool {
@@ -1942,7 +1951,7 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
 
     while (ctx.running && session.is_connected() && (!ctx.stdin_eof || pos < ctx.pending.size())) {
       bool ready = has_ready_line();
-      if (!ctx.stdin_eof && !ready) {
+      if (!ctx.stdin_eof && !ready && !session.has_pending_events()) {
         if (pollable) {
           int rc = event_base_loop(ctx.base, EVLOOP_ONCE);
           if (rc < 0 && errno != EINTR) break;
@@ -1972,12 +1981,12 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
           std::cout.flush();
         }
       }
-      if (!session.is_connected() || ctx.fatal_sig != 0) break;
+      if (!session.is_connected() || ctx.fatal_sig.load() != 0) break;
 
       if (has_ready_line()) {
         StdinPauseGuard pause_stdin(stdin_ev, pollable && !ctx.stdin_eof);
         while (pos < ctx.pending.size() && ctx.running && session.is_connected() &&
-               ctx.fatal_sig == 0) {
+               ctx.fatal_sig.load() == 0) {
           size_t nl = ctx.pending.find('\n', ctx.scan_pos);
           std::string line;
           if (nl != std::string::npos) {
@@ -2007,7 +2016,7 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
         }
       }
     }
-    fatal_sig = ctx.fatal_sig;
+    fatal_sig.store(ctx.fatal_sig.load());
     int_guard.release();
     guard.release();
 #endif
@@ -2018,9 +2027,10 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
     std::cout.flush();
   }
 #ifndef _WIN32
-  if (fatal_sig != 0) {
-    std::signal(fatal_sig, SIG_DFL);
-    std::raise(fatal_sig);
+  int sig = fatal_sig.load();
+  if (sig != 0) {
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
     return 1;
   }
 #endif

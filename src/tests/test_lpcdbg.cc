@@ -1302,4 +1302,150 @@ TEST(DebugSessionTest, DevNullStdinExitsCleanlyWithoutSpin) {
 }
 #endif
 
+TEST(DebugSessionTest, PendingEventsNotBlockedAndDisconnectDoesNotIssueRpcs) {
+  std::atomic<int> stack_calls{0};
+  std::atomic<int> thread_calls{0};
+
+  MockDapServer server([&](const nlohmann::json& req, SockFd fd) {
+    std::string cmd = req.value("command", "");
+    if (cmd == "initialize" || cmd == "attach" || cmd == "configurationDone" ||
+        cmd == "disconnect") {
+      MockDapServer::send_resp(fd, req, true, {});
+      if (cmd == "attach") MockDapServer::send_event(fd, "initialized", {});
+    } else if (cmd == "threads") {
+      ++thread_calls;
+      MockDapServer::send_resp(fd, req, true, {{"threads", {{{"id", 1}, {"name", "LPC"}}}}});
+    } else if (cmd == "stackTrace") {
+      ++stack_calls;
+      MockDapServer::send_resp(fd, req, true, {{"stackFrames", nlohmann::json::array()}});
+    } else if (cmd == "fluffos/objects") {
+      MockDapServer::send_event(fd, "stopped", {{"reason", "pause"}, {"threadId", 1}});
+      MockDapServer::send_resp(fd, req, true, {{"objects", nlohmann::json::array()}, {"total", 0}});
+    } else {
+      MockDapServer::send_resp(fd, req, true, {});
+    }
+  });
+
+  lpcdbg::SessionOptions opts;
+  opts.host = "127.0.0.1";
+  opts.port = server.port();
+  lpcdbg::DebugSession session(opts);
+  std::string err;
+  ASSERT_TRUE(session.connect_and_attach(err)) << err;
+  int threads_after_attach = thread_calls.load();
+
+  EXPECT_TRUE(session.execute_command("objects"));
+  EXPECT_TRUE(session.has_pending_events());
+
+  session.disconnect();
+  EXPECT_FALSE(session.has_pending_events());
+  EXPECT_EQ(stack_calls.load(), 0);
+  EXPECT_EQ(thread_calls.load(), threads_after_attach);
+  EXPECT_TRUE(session.is_clean_detach());
+}
+
+TEST(DebugSessionTest, BreakpointBurstCoalescesSourceFetchAndLogCapsNewlines) {
+  std::atomic<int> source_calls{0};
+  int next_bp_id = 1;
+  std::vector<int> bp_ids;
+
+  MockDapServer server([&](const nlohmann::json& req, SockFd fd) {
+    std::string cmd = req.value("command", "");
+    const auto args = req.value("arguments", nlohmann::json::object());
+    if (cmd == "initialize" || cmd == "attach" || cmd == "configurationDone") {
+      MockDapServer::send_resp(fd, req, true, {});
+      if (cmd == "attach") MockDapServer::send_event(fd, "initialized", {});
+    } else if (cmd == "threads") {
+      MockDapServer::send_resp(fd, req, true, {{"threads", {{{"id", 1}, {"name", "LPC"}}}}});
+    } else if (cmd == "setBreakpoints") {
+      bp_ids.clear();
+      nlohmann::json res_bps = nlohmann::json::array();
+      for (const auto& b : args["breakpoints"]) {
+        int id = next_bp_id++;
+        bp_ids.push_back(id);
+        res_bps.push_back({{"id", id}, {"line", b.value("line", 1)}, {"verified", false}});
+      }
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+    } else if (cmd == "source") {
+      ++source_calls;
+      MockDapServer::send_resp(fd, req, true, {{"content", "int a;\nint b;\nint c;\nint d;\n"}});
+    } else if (cmd == "pause") {
+      MockDapServer::send_resp(fd, req, true, {});
+      MockDapServer::send_event(fd, "stopped", {{"reason", "pause"}, {"threadId", 1}});
+    } else if (cmd == "stackTrace") {
+      MockDapServer::send_resp(
+          fd, req, true,
+          {{"stackFrames",
+            {{{"id", 0}, {"name", "fn"}, {"line", 2}, {"source", {{"path", "/demo/foo.lpc"}}}}}}});
+    } else if (cmd == "evaluate") {
+      for (int i = 0; i < 15; ++i) {
+        int id = bp_ids.empty() ? 1 : bp_ids[static_cast<size_t>(i) % bp_ids.size()];
+        MockDapServer::send_event(
+            fd, "breakpoint", {{"reason", "changed"}, {"breakpoint", {{"id", id}, {"verified", true}}}});
+      }
+      std::string flood;
+      flood.reserve(5000);
+      for (int i = 0; i < 2500; ++i) {
+        flood += "x\n";
+      }
+      MockDapServer::send_event(fd, "output", {{"category", "console"}, {"output", flood}});
+      MockDapServer::send_resp(fd, req, true, {{"result", "1"}, {"type", "int"}});
+    } else {
+      MockDapServer::send_resp(fd, req, true, {});
+    }
+  });
+
+  lpcdbg::SessionOptions opts;
+  opts.host = "127.0.0.1";
+  opts.port = server.port();
+  lpcdbg::DebugSession session(opts);
+  session.set_eager_source_fetch(true);
+  std::string err;
+  ASSERT_TRUE(session.connect_and_attach(err)) << err;
+
+  EXPECT_TRUE(session.execute_command("b /demo/foo:2"));
+  EXPECT_TRUE(session.execute_command("b /demo/foo:4"));
+  EXPECT_TRUE(session.execute_command("pause"));
+  int sources_before = source_calls.load();
+
+  EXPECT_TRUE(session.execute_command("p 1"));
+  EXPECT_TRUE(session.process_events());
+  EXPECT_EQ(source_calls.load(), sources_before + 1);
+
+  bool saw_trunc = false;
+  for (const auto& ol : session.output_lines()) {
+    if (ol.text.find("[additional lines truncated]") != std::string::npos) {
+      saw_trunc = true;
+    }
+  }
+  EXPECT_TRUE(saw_trunc);
+  EXPECT_FALSE(session.execute_command("q"));
+}
+
+TEST(DebugSessionTest, BatchPipeInitialQuitReturnsNonZeroAfterUncleanDisconnect) {
+  MockDapServer server([&](const nlohmann::json& req, SockFd fd) {
+    std::string cmd = req.value("command", "");
+    if (cmd == "initialize" || cmd == "attach" || cmd == "configurationDone") {
+      MockDapServer::send_resp(fd, req, true, {});
+      if (cmd == "attach") MockDapServer::send_event(fd, "initialized", {});
+    } else if (cmd == "threads") {
+      MockDapServer::send_resp(fd, req, true, {{"threads", {{{"id", 1}, {"name", "LPC"}}}}});
+    } else if (cmd == "fluffos/objects") {
+      shutdown_sock(fd);
+    } else {
+      MockDapServer::send_resp(fd, req, true, {});
+    }
+  });
+
+  lpcdbg::SessionOptions opts;
+  opts.host = "127.0.0.1";
+  opts.port = server.port();
+  lpcdbg::DebugSession session(opts);
+  std::string err;
+  ASSERT_TRUE(session.connect_and_attach(err)) << err;
+
+  int rc = lpcdbg::run_batch_or_pipe(session, {"objects", "q"}, "", false, true);
+  EXPECT_EQ(rc, 1);
+}
+
 }  // namespace

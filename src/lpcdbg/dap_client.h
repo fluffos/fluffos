@@ -65,6 +65,7 @@ class DapClient {
   void close();
 
   bool is_connected() const { return connected_; }
+  bool has_pending_events() const { return !events_.empty(); }
   struct event_base* event_base() const { return base_; }
   void set_interrupt_check(InterruptCheck fn) { interrupt_check_ = std::move(fn); }
 
