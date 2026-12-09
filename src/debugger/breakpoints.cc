@@ -805,31 +805,32 @@ djson set_breakpoints_request(const djson& args, std::string* err) {
       bp.actual_line = req.line;
       bp.canon = canon;
       bp.is_function = false;
-      std::string err;
+      std::string bp_err;
       if (req.hit_condition.size() > kMaxHitConditionBytes) {
         bp.hit_condition_valid = false;
-        err = "hitCondition exceeds maximum length";
+        bp_err = "hitCondition exceeds maximum length";
       } else if (req.condition.size() > kMaxBpExprBytes) {
         bp.hit_condition_valid = false;
-        err = "condition exceeds maximum length";
+        bp_err = "condition exceeds maximum length";
       } else if (req.log_message.size() > kMaxBpExprBytes) {
         bp.hit_condition_valid = false;
-        err = "logMessage exceeds maximum length";
+        bp_err = "logMessage exceeds maximum length";
       } else {
         bp.hit_condition = req.hit_condition;
         bp.condition = req.condition;
         bp.log_message = req.log_message;
-        bp.hit_condition_valid = parse_hit_condition(bp.hit_condition, bp.hit_op, bp.hit_n, err);
+        bp.hit_condition_valid =
+            parse_hit_condition(bp.hit_condition, bp.hit_op, bp.hit_n, bp_err);
         if (bp.hit_condition_valid && (!bp.condition.empty() || !bp.log_message.empty()) &&
             !CONFIG_INT(__RC_DEBUGGER_EVAL__)) {
           bp.hit_condition_valid = false;
-          err = "conditions and logpoints are disabled ('debugger eval : 0')";
+          bp_err = "conditions and logpoints are disabled ('debugger eval : 0')";
         }
         if (bp.hit_condition_valid && !bp.log_message.empty()) {
           bp.compiled_log_expr = logpoint_expression(bp.log_message);
         }
       }
-      hit_errs.push_back(bp.hit_condition_valid ? "" : err);
+      hit_errs.push_back(bp.hit_condition_valid ? "" : bp_err);
       list.push_back(std::move(bp));
     }
     for (auto& bp : list) {
@@ -907,16 +908,16 @@ djson set_function_breakpoints_request(const djson& args, std::string* err) {
       std::string raw_name = json_str(b, "name");
       std::string raw_hit = json_str(b, "hitCondition");
       std::string raw_cond = json_str(b, "condition");
-      std::string err;
+      std::string bp_err;
       if (raw_name.size() > kMaxFuncBpNameBytes) {
         fb.bp.hit_condition_valid = false;
-        err = "function breakpoint name exceeds maximum length";
+        bp_err = "function breakpoint name exceeds maximum length";
       } else if (raw_hit.size() > kMaxHitConditionBytes) {
         fb.bp.hit_condition_valid = false;
-        err = "hitCondition exceeds maximum length";
+        bp_err = "hitCondition exceeds maximum length";
       } else if (raw_cond.size() > kMaxBpExprBytes) {
         fb.bp.hit_condition_valid = false;
-        err = "condition exceeds maximum length";
+        bp_err = "condition exceeds maximum length";
       } else {
         fb.name = std::move(raw_name);
         size_t const sep = fb.name.rfind("::");
@@ -929,18 +930,18 @@ djson set_function_breakpoints_request(const djson& args, std::string* err) {
         fb.bp.hit_condition = std::move(raw_hit);
         fb.bp.condition = std::move(raw_cond);
         fb.bp.hit_condition_valid =
-            parse_hit_condition(fb.bp.hit_condition, fb.bp.hit_op, fb.bp.hit_n, err);
+            parse_hit_condition(fb.bp.hit_condition, fb.bp.hit_op, fb.bp.hit_n, bp_err);
         if (fb.bp.hit_condition_valid && !fb.bp.condition.empty() &&
             !CONFIG_INT(__RC_DEBUGGER_EVAL__)) {
           fb.bp.hit_condition_valid = false;
-          err = "conditions are disabled ('debugger eval : 0')";
+          bp_err = "conditions are disabled ('debugger eval : 0')";
         }
         if (fb.fn.empty()) {
           fb.bp.hit_condition_valid = false;
-          err = "expected a function name, or path::function";
+          bp_err = "expected a function name, or path::function";
         }
       }
-      errs.push_back(fb.bp.hit_condition_valid ? "" : err);
+      errs.push_back(fb.bp.hit_condition_valid ? "" : bp_err);
       s.fbps.push_back(std::move(fb));
     }
   }

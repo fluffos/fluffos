@@ -1141,11 +1141,16 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
    * enclosing handler at its next opcode, and that error unwinds to the
    * enclosing handler's own hook_call(), which contains it. A depth error is
    * catchable everywhere (do_catch()). */
-  bool const had_outoftime = (outoftime != 0);
   if (!ret) {
     eval_note_caught_error();
     if (exempt) {
-      eval_budget_reset();
+      /* Clear only max_eval_error here; never raw-clear outoftime under unmasked
+       * SIGVTALRM. If g_hook_caller_R >= 0 below, raw_timer_set() atomically
+       * clears outoftime and re-arms the clamped timer; if g_hook_caller_R < 0,
+       * leaving outoftime intact lets any concurrent SIGVTALRM enter
+       * hooks_eval_slowpath() on the caller's next opcode instead of leaving
+       * eval_timer_armed == 0 && outoftime == 0. */
+      max_eval_error = 0;
     }
   }
 
@@ -1170,9 +1175,6 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
       refresh_eval_active();
     } else {
       g_hook_eval_credit += uncharged;
-      if (had_outoftime) {
-        outoftime = 1;
-      }
       refresh_eval_active();
     }
   }
