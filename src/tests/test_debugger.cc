@@ -5090,3 +5090,76 @@ TEST_F(DebuggerTest, BreakpointConditionErrorAndSingleBpTimeoutStillReportStopEr
   EXPECT_NE(s.last_error.find("Too long evaluation"), std::string::npos) << s.last_error;
 #endif
 }
+
+#ifdef __linux__
+TEST_F(DebuggerTest, NonStoppingBpHardDeadlineDefeatsCatchAndDeferReset) {
+  auto saved_eval = CONFIG_INT(__RC_DEBUGGER_EVAL__);
+  auto saved_meh = CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__);
+  DEFER {
+    CONFIG_INT(__RC_DEBUGGER_EVAL__) = saved_eval;
+    CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__) = saved_meh;
+    eval_limit_set_hard_deadline_ns(0);
+    set_eval(0);
+    eval_budget_reset();
+    hooks_restore_eval_state(HookEvalState{});
+  };
+  CONFIG_INT(__RC_DEBUGGER_EVAL__) = 1;
+
+  object_t* ob = LoadFixture(
+      "int work() {\n"
+      "  return 1;\n"
+      "}\n",
+      "dbgtest_bp_hard_deadline");
+  ASSERT_NE(ob, nullptr);
+
+  auto& s = dbg::g_session;
+  s.attached = true;
+  s.authed = true;
+  DEFER { dbg::detach_client(false); };
+  s.break_uncaught = true;
+
+  auto run_cond = [&](const char* label, const char* cond) {
+    dbg::djson fbp = dbg::set_function_breakpoints_request(
+        {{"breakpoints", dbg::djson::array({{{"name", "work"}, {"condition", cond}}})}});
+    ASSERT_EQ(fbp["breakpoints"].size(), 1u) << label;
+    ASSERT_TRUE(fbp["breakpoints"][0]["verified"].get<bool>()) << label;
+    dbg::update_flags();
+
+    s.last_error.clear();
+    int64_t const t0_ns = dbg::steady_now_ns();
+    bool threw = false;
+    error_context_t econ{};
+    save_context(&econ);
+    try {
+      set_eval(15000);
+      vm::Call().apply("work", ob, ORIGIN_DRIVER);
+    } catch (...) {
+      restore_context(&econ);
+      threw = true;
+    }
+    pop_context(&econ);
+    int64_t const elapsed_ms = (dbg::steady_now_ns() - t0_ns) / 1000000LL;
+    int const expired = outoftime;
+    std::string const err_text = s.last_error;
+    set_eval(0);
+    eval_budget_reset();
+
+    EXPECT_TRUE(threw) << label;
+    EXPECT_EQ(expired, 1) << label;
+    EXPECT_LT(elapsed_ms, 500) << label;
+    EXPECT_NE(err_text.find("Too long evaluation"), std::string::npos) << label << ": " << err_text;
+  };
+
+  // Subtest A: catch(error(...)) with mudlib error handler enabled cannot reset budget.
+  CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__) = 1;
+  run_cond("catch_reset",
+           "evaluate(function() { int i; while (1) { catch(error(\"x\")); "
+           "for (i = 0; i < 1000; i++); } })");
+
+  // Subtest B: defer() handlers queued before expiry cannot re-arm max_eval_cost on unwind.
+  CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__) = 0;
+  run_cond("defer_reset",
+           "evaluate(function() { int k; for (k = 0; k < 5; k++) "
+           "defer(function() { int i; while (1) i++; }); while (1) k++; })");
+}
+#endif

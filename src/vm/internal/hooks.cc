@@ -405,7 +405,7 @@ void raw_timer_set(int64_t us) {
 #ifdef __linux__
   posix_eval_timer_set(us > 0 ? static_cast<uint64_t>(us) : 1);
 #else
-  outoftime = 0;
+  outoftime = eval_limit_hard_deadline_expired() ? 1 : 0;
 #endif
 }
 
@@ -1510,6 +1510,9 @@ void hooks_clear() {
 }
 
 bool hooks_eval_slowpath() {
+  if (eval_limit_hard_deadline_expired()) {
+    return false;
+  }
   if (g_hook_exempt) {
     int64_t const el = us_since(g_hook_t0);
     if (g_hook_caller_R < 0) {

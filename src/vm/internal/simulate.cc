@@ -2588,16 +2588,19 @@ void _error_handler(char* err) {
         num_error--;
         num_mudlib_error = 0;
       } else {
-        if (max_eval_error) {
-          set_eval(max_eval_cost);
-          outoftime = 0;
-        }
+        if (eval_limit_hard_deadline_expired()) {
+          outoftime = 1;
+        } else {
+          if (max_eval_error) {
+            set_eval(max_eval_cost);
+          }
 
-        if (!too_deep_error) {
-          num_mudlib_error++;
-          mudlib_error_handler(err, 1);
-          num_mudlib_error--;
-          set_eval(max_eval_cost);
+          if (!too_deep_error && !eval_limit_hard_deadline_expired()) {
+            num_mudlib_error++;
+            mudlib_error_handler(err, 1);
+            num_mudlib_error--;
+            set_eval(max_eval_cost);
+          }
         }
       }
     }
@@ -2634,15 +2637,19 @@ void _error_handler(char* err) {
 
   // Error occured while running mudlib error handler.
   if (!num_mudlib_error) {
-    num_mudlib_error++;
-    num_error--;
-    outoftime = 0;
-    mudlib_error_handler(err, 0);
-    if (max_eval_error) {
+    if (eval_limit_hard_deadline_expired()) {
       outoftime = 1;
+    } else {
+      num_mudlib_error++;
+      num_error--;
+      outoftime = 0;
+      mudlib_error_handler(err, 0);
+      if (max_eval_error) {
+        outoftime = 1;
+      }
+      num_mudlib_error--;
+      num_error++;
     }
-    num_mudlib_error--;
-    num_error++;
   } else if (num_mudlib_error > 10) {
     num_mudlib_error = 0;
     // stop recurse errors

@@ -119,8 +119,13 @@ void init_posix_timers(void) {
 /* Set the eval_timer to the given number of microseconds */
 void posix_eval_timer_set(uint64_t micros) {
   constexpr uint64_t kMaxUsForNs = std::numeric_limits<uint64_t>::max() / 1000ull;
-  uint64_t const nanos = (micros < kMaxUsForNs ? micros : kMaxUsForNs) * 1000ull;
-  posix_eval_timer_restore_ns(nanos, &outoftime, 0);
+  uint64_t const requested_ns = (micros < kMaxUsForNs ? micros : kMaxUsForNs) * 1000ull;
+  uint64_t clamped_ns = requested_ns;
+  if (!eval_limit_clamp_timer_ns(requested_ns, &clamped_ns)) {
+    posix_eval_timer_restore_ns(0, &outoftime, 1);
+    return;
+  }
+  posix_eval_timer_restore_ns(clamped_ns, &outoftime, 0);
 }
 
 /* Return the number of microseconds remaining on the eval_timer */
@@ -220,9 +225,15 @@ void posix_eval_timer_restore_ns(uint64_t nanos, volatile sig_atomic_t* outoftim
       *outoftime_flag = 0;
       eval_timer_armed = 1;
       std::atomic_signal_fence(std::memory_order_seq_cst);
-      if (timer_settime(eval_timer_id, 0, &it, &old_it) == 0 &&
-          (old_it.it_value.tv_sec != 0 || old_it.it_value.tv_nsec != 0)) {
-        return;
+      if (timer_settime(eval_timer_id, 0, &it, &old_it) == 0) {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        // Require old_it > 1 ns: on Linux < 6.13, TIMER_RETRY during concurrent
+        // expiry can report old_it == {0, 1} while delivering the stale signal
+        // before returning to user space.
+        if ((old_it.it_value.tv_sec != 0 || old_it.it_value.tv_nsec > 1) &&
+            eval_timer_armed != 0 && *outoftime_flag == 0) {
+          return;
+        }
       }
     }
   }

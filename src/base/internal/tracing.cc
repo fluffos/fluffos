@@ -14,6 +14,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#ifdef __linux__
+#include <csignal>
+#include <pthread.h>
+#include "thirdparty/scope_guard/scope_guard.hpp"
+#endif
 
 #include "tracing.h"
 
@@ -200,6 +205,14 @@ void TraceWriter::flush(const std::string& filename) {
   dump();
   report_finished_dumps();
 #else
+#ifdef __linux__
+  sigset_t sig_mask;
+  sigset_t old_sig_mask;
+  sigemptyset(&sig_mask);
+  sigaddset(&sig_mask, SIGVTALRM);
+  pthread_sigmask(SIG_BLOCK, &sig_mask, &old_sig_mask);
+  DEFER { pthread_sigmask(SIG_SETMASK, &old_sig_mask, nullptr); };
+#endif
   this->dump_threads_.emplace_back(std::move(dump));
 #endif
 }

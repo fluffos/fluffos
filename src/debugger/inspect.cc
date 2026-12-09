@@ -2155,9 +2155,14 @@ bool eval_compiled_in_object(object_t* ob, const program_t* ctx_prog, int ctx_id
       }
     }
   }
+  int64_t const prev_hard_deadline =
+      non_stopping_hook ? eval_limit_set_hard_deadline_ns(
+                              eval_start_ns + static_cast<int64_t>(eval_budget) * 1000LL)
+                        : 0;
   set_eval(eval_budget);
   DEFER {
     if (non_stopping_hook) {
+      eval_limit_set_hard_deadline_ns(prev_hard_deadline);
       int64_t const elapsed_ns = steady_now_ns() - eval_start_ns;
       if (elapsed_ns > 0 && saved_eval.timer_ns > 0 && !saved_eval.outoftime) {
         uint64_t const spent = static_cast<uint64_t>(elapsed_ns);

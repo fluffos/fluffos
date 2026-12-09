@@ -35,4 +35,12 @@ struct EvalLimitSnapshot {
 EvalLimitSnapshot eval_limit_save();
 void eval_limit_restore(const EvalLimitSnapshot& snap);
 
+// Optional monotonic hard deadline (steady_clock ns since epoch, 0 = none).
+// While active, set_eval() / posix_eval_timer_set() clamp to the remaining
+// window and force outoftime = 1 once expired so inner catch()/defer()/hooks
+// cannot extend a bounded evaluation (e.g., non-stopping BP conditions).
+int64_t eval_limit_set_hard_deadline_ns(int64_t deadline_ns);
+bool eval_limit_hard_deadline_expired();
+bool eval_limit_clamp_timer_ns(uint64_t requested_ns, uint64_t* out_ns);
+
 #endif

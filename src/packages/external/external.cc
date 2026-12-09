@@ -39,6 +39,10 @@ extern int socketpair_win32(SOCKET socks[2], int make_overlapped);  // in socket
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <pthread.h>
+#include "thirdparty/scope_guard/scope_guard.hpp"
+#endif
 
 namespace {
 
@@ -778,12 +782,24 @@ int spawn_handle_posix(ExternalHandle* h, int id) {
   flush_stdin(h, id);
 
   uint64_t const gen = h->gen;
+#ifdef __linux__
+  sigset_t sig_mask;
+  sigset_t old_sig_mask;
+  sigemptyset(&sig_mask);
+  sigaddset(&sig_mask, SIGVTALRM);
+  pthread_sigmask(SIG_BLOCK, &sig_mask, &old_sig_mask);
+  DEFER { pthread_sigmask(SIG_SETMASK, &old_sig_mask, nullptr); };
+#endif
   std::thread([id, gen, pid]() {
     siginfo_t si{};
     /* WNOWAIT leaves the zombie so the pid cannot be recycled until the
      * main thread reaps in drain_child_exits(). kill() between waitid and
      * drain therefore cannot hit a reused pid. */
-    if (waitid(P_PID, pid, &si, WEXITED | WNOWAIT) == -1) {
+    int wr = 0;
+    do {
+      wr = waitid(P_PID, pid, &si, WEXITED | WNOWAIT);
+    } while (wr == -1 && errno == EINTR);
+    if (wr == -1) {
       post_child_exit(ChildExitNote{id, gen, -1, pid});
       return;
     }
@@ -1071,11 +1087,22 @@ int external_start(int which, svalue_t* args, svalue_t* arg1, svalue_t* arg2, sv
   debug(external_start, "external_start: Launching external command '%s %s', pid: %jd.\n",
         external_cmd[which], args->type == T_STRING ? args->u.string : "<ARRAY>", (intmax_t)pid);
 
+#ifdef __linux__
+  sigset_t sig_mask;
+  sigset_t old_sig_mask;
+  sigemptyset(&sig_mask);
+  sigaddset(&sig_mask, SIGVTALRM);
+  pthread_sigmask(SIG_BLOCK, &sig_mask, &old_sig_mask);
+  DEFER { pthread_sigmask(SIG_SETMASK, &old_sig_mask, nullptr); };
+#endif
   std::thread([=]() {
-    int status;
+    int status = 0;
     do {
       const int s = waitpid(pid, &status, WUNTRACED | WCONTINUED);
       if (s == -1) {
+        if (errno == EINTR) {
+          continue;
+        }
         return;
       }
     } while (!WIFEXITED(status) && !WIFSIGNALED(status));
