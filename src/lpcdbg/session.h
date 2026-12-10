@@ -32,6 +32,8 @@ struct LineBp {
   int line = 0;
   bool verified = false;
   std::string hit_condition;
+  std::string condition;
+  std::string log_message;
   std::string message;
 };
 
@@ -41,6 +43,8 @@ struct FuncBp {
   std::string name;
   bool verified = false;
   std::string hit_condition;
+  std::string condition;
+  std::string log_message;
   std::string message;
 };
 

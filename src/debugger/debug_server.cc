@@ -18,6 +18,7 @@
 
 #include "debugger/debug_hook.h"
 #include "debugger/debugger.h"
+#include "debugger/eval.h"
 
 uint32_t g_lpc_debug_flags = 0;
 int g_lpc_debug_poll_countdown = dbg::kPollEvery;
@@ -81,8 +82,8 @@ djson capabilities() {
       {"supportsHitConditionalBreakpoints", true},
       {"supportsFunctionBreakpoints", true},
       {"supportsEvaluateForHovers", true},
-      {"supportsConditionalBreakpoints", false},
-      {"supportsLogPoints", false},
+      {"supportsConditionalBreakpoints", true},
+      {"supportsLogPoints", true},
       {"supportsDisassembleRequest", true},
       {"supportsSteppingGranularity", true},
       {"exceptionBreakpointFilters",
@@ -305,21 +306,102 @@ __attribute__((noinline))
 bool handle_breakpoint_hit() {
   auto& s = g_session;
   auto it = s.bp_addrs.find(pc);
-  if (it == s.bp_addrs.end()) {
+  if (it == s.bp_addrs.end() || it->second.empty()) {
     return false;
   }
 
-  std::vector<int> const ids = it->second;
-  std::vector<int> hit_bp_ids;
-  for (int id : ids) {
-    if (breakpoint_hit_should_stop(id)) {
-      hit_bp_ids.push_back(id);
+  // Copy matching breakpoint ids out of s.bp_addrs: emitting an output event
+  // inside the loop can hit kMaxOutqBytes in transport_send() and synchronously
+  // detach_client() -> breakpoints_clear_all(), invalidating s.bp_addrs/s.bp_by_id.
+  const std::vector<int>& src_ids = it->second;
+  int small_ids[8];
+  std::vector<int> spill_ids;
+  size_t const id_count = src_ids.size();
+  const int* id_ptr = small_ids;
+  if (id_count <= std::size(small_ids)) {
+    std::copy(src_ids.begin(), src_ids.end(), small_ids);
+  } else {
+    spill_ids = src_ids;
+    id_ptr = spill_ids.data();
+  }
+  FrameRegs top_frame;
+  bool tried_frame = false;
+  const FrameRegs* frame_ptr = nullptr;
+  auto ensure_frame = [&]() -> const FrameRegs* {
+    if (!tried_frame) {
+      tried_frame = true;
+      if (get_frame_regs(0, top_frame)) {
+        frame_ptr = &top_frame;
+      }
+    }
+    return frame_ptr;
+  };
+
+  const char* hit_file = nullptr;
+  int hit_line = 0;
+  bool got_line = false;
+
+  int single_stop = -1;
+  std::vector<int> multi_stops;
+  auto record_stop = [&](int id) {
+    if (single_stop < 0) {
+      single_stop = id;
+    } else {
+      if (multi_stops.empty()) multi_stops.push_back(single_stop);
+      multi_stops.push_back(id);
+    }
+  };
+
+  for (size_t idx = 0; idx < id_count; idx++) {
+    int const id = id_ptr[idx];
+    auto bit = s.bp_by_id.find(id);
+    if (bit == s.bp_by_id.end() || !bit->second) {
+      record_stop(id);
+      continue;
+    }
+    SrcBp& bp = *bit->second;
+    std::string log_text;
+    std::string err_text;
+    BpHitAction action = BpHitAction::kStop;
+    if (bp.condition_ast) {
+      action = evaluate_breakpoint_hit(bp, ensure_frame(), &log_text, &err_text);
+    } else if (!bp.log_message.empty()) {
+      if (!breakpoint_hit_should_stop(bp)) {
+        action = BpHitAction::kSkip;
+      } else {
+        log_text = format_log_message(bp.log_parts, ensure_frame());
+        action = BpHitAction::kLog;
+      }
+    } else {
+      action = breakpoint_hit_should_stop(bp) ? BpHitAction::kStop : BpHitAction::kSkip;
+    }
+
+    if (!err_text.empty()) {
+      send_event("output", {{"category", "console"}, {"output", err_text + "\n"}});
+      if (!s.attached) return false;
+    }
+    if (action == BpHitAction::kLog) {
+      if (!got_line && ensure_frame()) {
+        got_line = true;
+        frame_line_info(*frame_ptr, &hit_file, &hit_line);
+      }
+      djson ev = {{"category", "console"}, {"output", log_text + "\n"}};
+      if (hit_file) {
+        ev["source"] = source_json_for_path(hit_file);
+        if (hit_line > 0) ev["line"] = hit_line;
+      }
+      send_event("output", std::move(ev));
+      if (!s.attached) return false;
+    } else if (action == BpHitAction::kStop) {
+      record_stop(id);
     }
   }
-  if (!hit_bp_ids.empty()) {
+  if (!s.attached) return false;
+  if (single_stop >= 0) {
+    if (multi_stops.empty()) multi_stops.push_back(single_stop);
     const char* reason =
-        is_function_breakpoint(hit_bp_ids[0]) ? "function breakpoint" : "breakpoint";
-    enter_stopped(reason, &hit_bp_ids, nullptr, nullptr);
+        is_function_breakpoint(multi_stops[0]) ? "function breakpoint" : "breakpoint";
+    enter_stopped(reason, &multi_stops, nullptr, nullptr);
     return true;
   }
   return false;
@@ -556,18 +638,16 @@ void handle_request(const djson& msg) try {
       }
     }
   } else if (cmd == "evaluate") {
-    if (s.stopped) {
+    if (!s.stopped && json_str(args, "context", "") == "hover") {
+      send_response(msg, false, nullptr, "hover evaluation is available while the VM is stopped");
+    } else {
       std::string err;
-      djson body = evaluate_request(args, err);
+      djson body = evaluate_request(args, err, /*allow_frame=*/s.stopped);
       if (body.is_null()) {
         send_response(msg, false, nullptr, err.c_str());
       } else {
         send_response(msg, true, std::move(body), nullptr);
       }
-    } else if (json_str(args, "context", "") == "hover") {
-      send_response(msg, false, nullptr, "hover evaluation is available while the VM is stopped");
-    } else {
-      send_response(msg, false, nullptr, "expression evaluation is disabled");
     }
   } else if (cmd == "exceptionInfo") {
     send_response(msg, true,
@@ -617,7 +697,13 @@ void handle_request(const djson& msg) try {
                                   json_arg_int(args, "count", 0)),
                   nullptr);
   } else if (cmd == "fluffos_eval" || cmd == "fluffos/eval") {
-    send_response(msg, false, nullptr, "expression evaluation is disabled");
+    std::string err;
+    djson body = evaluate_request(args, err, /*allow_frame=*/s.stopped);
+    if (body.is_null()) {
+      send_response(msg, false, nullptr, err.c_str());
+    } else {
+      send_response(msg, true, std::move(body), nullptr);
+    }
   } else {
     send_response(msg, false, nullptr, "unsupported request");
   }
@@ -772,6 +858,7 @@ void detach_client(bool close_socket) {
   }
   s.handles.clear();
   s.handle_dedup.clear();
+  clear_eval_temps();
   release_displaced();
   s.prog_ids.clear();
   s.id_progs.clear();
@@ -800,6 +887,16 @@ void release_displaced(bool force) {
     free_svalue(&v, "debugger displaced");
   }
   s.displaced.clear();
+}
+
+void clear_eval_temps() {
+  auto& s = g_session;
+  for (auto& v : s.eval_temps) {
+    free_svalue(&v, "debugger eval_temp");
+  }
+  s.eval_temps.clear();
+  s.eval_temp_ptrs.clear();
+  s.eval_temp_bytes = 0;
 }
 
 void debugger_tick() {
@@ -862,6 +959,7 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
     ~StoppedGuard() {
       sess.stopped = false;
       sess.resume = false;
+      clear_eval_temps();
       sess.handles.clear();
       sess.handle_dedup.clear();
       if (!eval_snap.outoftime && eval_snap.hook_state.exempt == 0) {
@@ -941,6 +1039,7 @@ void lpc_debugger_shutdown() {
     }
   }
   dbg::detach_client(true);
+  dbg::clear_eval_temps();
   dbg::release_displaced(true);
   if (s.pump_ev) {
     event_free(s.pump_ev);
@@ -1164,6 +1263,9 @@ void lpc_debugger_mark_values(void (*mark)(svalue_t*)) {
     return;
   }
   for (auto& v : dbg::g_session.displaced) {
+    mark(&v);
+  }
+  for (auto& v : dbg::g_session.eval_temps) {
     mark(&v);
   }
 }

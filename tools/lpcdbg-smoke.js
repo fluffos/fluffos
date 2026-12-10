@@ -136,6 +136,17 @@ async function testRunningIntrospection(dbgPort) {
     intro.out.includes("Loaded programs:"),
   ];
   check("batch objects/files/list/sources succeeds while running", checksOk.every(Boolean), intro.out + "\n" + intro.err);
+
+  const runEval = await runBatch(
+    [
+      "127.0.0.1:" + dbgPort,
+      "--batch",
+      "-ex", "eval 6 * 7 + (sizeof(objects()) > 0)",
+      "-ex", "q",
+    ],
+    { LPCDBG_TOKEN: DEBUGGER_PASSWORD }
+  );
+  check("batch eval succeeds while running", runEval.code === 0 && runEval.out.includes("$1 = 43 (int)"), runEval.out + "\n" + runEval.err);
 }
 
 async function sendAndWait(ctx, cmd, needle) {
@@ -168,6 +179,7 @@ async function testInteractiveSession(ctx, bpCallerLine, stepLine) {
   await sendAndWait(ctx, "set a = 40", "a = 40 (int)");
   await sendAndWait(ctx, "n", `add () at ${fixFile}:${stepLine + 1}`);
   await sendAndWait(ctx, "p sum", "$2 = 43 (int)");
+  await sendAndWait(ctx, "p a + b", "$3 = 43 (int)");
   await sendAndWait(ctx, "disassemble 6", "0x");
   await sendAndWait(ctx, "ni", "(0x");
   await sendAndWait(ctx, "c", "Continuing.");
@@ -175,6 +187,26 @@ async function testInteractiveSession(ctx, bpCallerLine, stepLine) {
   check("setVariable mutation took effect in resumed caller()",
         await waitFor(() => ctx.mudOut.includes("Result = 430"), 10000),
         ctx.mudOut);
+
+  await sendAndWait(ctx, "d", "All breakpoints deleted");
+
+  // Conditional breakpoint + logpoint via CLI `b ... if ... log ...`
+  await sendAndWait(ctx, `b /clone/dap_fixture.lpc:${stepLine} log "lpcdbg_log({a}+{b}={a+b})"`, "Breakpoint ");
+  await sendAndWait(ctx, `b /clone/dap_fixture.lpc:${stepLine} if a == 2`, "Breakpoint ");
+  ctx.mudOut = "";
+  const condLogStart = ctx.dbgOut.length;
+  ctx.telnet.write("eval return \"/clone/dap_fixture\"->caller()\r\n");
+  check(
+    "logpoint output and conditional breakpoint stop arrive via lpcdbg",
+    await waitFor(() => {
+      const slice = ctx.dbgOut.slice(condLogStart);
+      return slice.includes("lpcdbg_log(2+3=5)") && slice.includes("Breakpoint ");
+    }, 10000),
+    ctx.dbgOut.slice(condLogStart)
+  );
+  await sendAndWait(ctx, "c", "Continuing.");
+  await waitFor(() => ctx.mudOut.includes("Result = "), 10000);
+  await sendAndWait(ctx, "d", "All breakpoints deleted");
 }
 
 async function waitForPauseReply(ctx, pauseLen) {

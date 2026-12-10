@@ -492,17 +492,8 @@ async function verifyMasterSetVariable(c, localsScope, telnet, bpLine) {
   await verifyMasterStepAndContinue(c, telnet, bpLine);
 }
 
-function isDisabledError(res) {
-  return Boolean(res && !res.success && String(res.message).includes("disabled"));
-}
-
-function isRejectedDisabledBp(res) {
-  const bp = firstBp(res);
-  return Boolean(bp && !bp.verified && String(bp.message).includes("disabled"));
-}
-
 function hasExpectedEvalCaps(body) {
-  return body.supportsConditionalBreakpoints === false && body.supportsLogPoints === false;
+  return body.supportsConditionalBreakpoints === true && body.supportsLogPoints === true;
 }
 
 function hasInitFilters(init) {
@@ -584,7 +575,17 @@ async function testRunningIntrospection(c, port) {
   check("fluffos/objects slash alias returns matching objects", listsMasterObject(slashObj));
 
   const runEval = await c.request("fluffos/eval", { expression: "6 * 7" });
-  check("fluffos/eval reports disabled", isDisabledError(runEval), JSON.stringify(runEval));
+  check(
+    "fluffos/eval evaluates expressions while running",
+    isSuccessBody(runEval) && runEval.body.result === "42" && runEval.body.variablesReference === 0,
+    JSON.stringify(runEval)
+  );
+  const runMutReject = await c.request("fluffos/eval", { expression: "1 = 2" });
+  check(
+    "fluffos/eval rejects mutation expressions while running",
+    runMutReject && runMutReject.success === false,
+    JSON.stringify(runMutReject)
+  );
 
   const src = await c.request("source", { path: "/single/master.lpc" });
   check("source returns real file content", hasSourceText(src, "object connect()"));
@@ -686,7 +687,7 @@ async function checkHoverValues(ev) {
   check("hover resolves mapping dot key path without code execution", hasEvalResult(hd, "77"), JSON.stringify(hd));
 
   const h2 = await ev("b + 1", "hover");
-  check("hover never evaluates an expression", !h2.success, JSON.stringify(h2));
+  check("hover evaluates safe expression in paused frame", hasEvalResult(h2, "4"), JSON.stringify(h2));
 }
 
 function strictlyIncreasingAddrs(ins) {
@@ -766,15 +767,32 @@ async function testFixtureEvaluateAndHover(ctx) {
   await checkHoverValues(ev);
 
   const eWatch = await ev("a + b", "watch");
-  check("watch evaluate reports disabled", isDisabledError(eWatch), JSON.stringify(eWatch));
-  const eRepl = await ev("a = 40", "repl");
-  check("repl evaluate reports disabled", isDisabledError(eRepl), JSON.stringify(eRepl));
+  check("watch evaluate computes arithmetic over locals", hasEvalResult(eWatch, "5"), JSON.stringify(eWatch));
+  const eRepl = await ev("sizeof(dbg_arr) * 10 + dbg_map.k", "repl");
+  check("repl evaluate combines builtins and member lookups", hasEvalResult(eRepl, "107"), JSON.stringify(eRepl));
+
+  const eKeys = await ev("keys(dbg_map)", "repl");
+  const keysRef = isSuccessBody(eKeys) ? eKeys.body.variablesReference : 0;
+  const keysChildren = keysRef > 0 ? await c.request("variables", { variablesReference: keysRef }) : null;
+  check(
+    "evaluate pins synthesized array with expandable variablesReference",
+    keysRef > 0 && isSuccessBody(keysChildren) && (keysChildren.body.variables || []).some((v) => v.value === "\"k\""),
+    JSON.stringify({ eKeys, keysChildren })
+  );
+
+  const eMut = await ev("a = 40", "repl");
+  check("repl evaluate rejects assignment", !eMut.success, JSON.stringify(eMut));
+  const eCall = await ev("add(1, 2)", "repl");
+  check("repl evaluate rejects LPC function call", !eCall.success, JSON.stringify(eCall));
 
   await testDisassemblyWindow(ctx, fe, ctx.fixLine("DAP_STEP_INTO_TARGET"));
 
   await c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [] });
   await c.request("continue", { threadId: 1 });
   check("the resumed code completes with normal value", await waitFor(() => ctx.out.includes("Result = 50"), 10000), ctx.out.slice(-200));
+
+  const eRun = await c.request("fluffos/eval", { expression: "find_object(\"/clone/dap_fixture\")->dbg_map.k + (sizeof(objects()) > 0)" });
+  check("fluffos/eval evaluates global expressions while VM is running", hasEvalResult(eRun, "78"), JSON.stringify(eRun));
 
   await checkMemoryCleanAfterEval(ctx);
 }
@@ -824,23 +842,66 @@ async function pollParkedResult99(ctx) {
   return false;
 }
 
-async function testConditionsAndLogpointsDisabled(ctx) {
+function isRejectedBp(res) {
+  const bp = firstBp(res);
+  return Boolean(bp && !bp.verified && bp.message);
+}
+
+async function testConditionsAndLogpoints(ctx) {
   const c = ctx.c;
   const target = ctx.fixLine("DAP_STEP_INTO_TARGET");
-  const condRes = await ctx.setBp({ line: target, condition: "a == 2" });
-  check("conditional breakpoint is rejected as disabled", isRejectedDisabledBp(condRes), JSON.stringify(condRes.body));
 
-  const logRes = await ctx.setBp({ line: target, logMessage: "add(a, b)" });
-  check("logpoint is rejected as disabled", isRejectedDisabledBp(logRes), JSON.stringify(logRes.body));
+  // 1. Invalid condition/logMessage syntax is rejected (verified: false) and never stops.
+  const badCond = await ctx.setBp({ line: target, condition: "a ==" });
+  check("invalid condition syntax is rejected as unverified", isRejectedBp(badCond), JSON.stringify(badCond.body));
+  const badLog = await ctx.setBp({ line: target, logMessage: "broken {a" });
+  check("invalid logpoint syntax is rejected as unverified", isRejectedBp(badLog), JSON.stringify(badLog.body));
 
-  const fbpRes = await c.request("setFunctionBreakpoints", { breakpoints: [{ name: "add", condition: "1" }] });
-  check("conditional function breakpoint is rejected as disabled", isRejectedDisabledBp(fbpRes), JSON.stringify(fbpRes.body));
-
+  // 2. False condition skips; logpoint emits DAP output event without stopping.
+  c.clearMsgs();
+  ctx.out = "";
+  const logRes = await c.request("setBreakpoints", {
+    source: { path: ctx.fixturePath },
+    breakpoints: [
+      { line: target, condition: "a == 999" },
+      { line: target, logMessage: "log_add({a}, {b})={a + b}" },
+    ],
+  });
+  check("logpoint and conditional breakpoint verify", logRes.body.breakpoints.every((b) => b.verified), JSON.stringify(logRes.body));
   ctx.runCaller();
-  const done = await waitFor(() => ctx.out.includes("Result = 50"), 10000);
-  check("rejected conditions and logpoints never stop execution", done && !hasStoppedEvent(c), ctx.out.slice(-200));
+  const doneNoStop = await waitFor(() => ctx.out.includes("Result = 50"), 10000);
+  const logEvt = await waitEvent(c, "output", 5000);
+  check(
+    "false condition skips and logpoint emits formatted output without stopping",
+    doneNoStop && !hasStoppedEvent(c) && logEvt && String(logEvt.body.output).includes("log_add(2, 3)=5"),
+    JSON.stringify({ doneNoStop, stopped: hasStoppedEvent(c), logEvt })
+  );
+
+  // 3. Matching condition stops, and matching function breakpoint condition stops.
+  c.clearMsgs();
+  ctx.out = "";
+  await ctx.setBp({ line: target, condition: "a + b == 5" });
+  ctx.runCaller();
+  const stoppedCond = await waitEvent(c, "stopped", 15000);
+  check("true conditional breakpoint stops execution", stoppedWithReason(stoppedCond, "breakpoint"), JSON.stringify(stoppedCond));
   await c.request("setBreakpoints", { source: { path: ctx.fixturePath }, breakpoints: [] });
+  await c.request("continue", { threadId: 1 });
+  await waitFor(() => ctx.out.includes("Result = 50"), 10000);
+
+  c.clearMsgs();
+  ctx.out = "";
+  const fbpRes = await c.request("setFunctionBreakpoints", {
+    breakpoints: [{ name: "add", condition: "a == 2 && b == 3" }],
+  });
+  check("conditional function breakpoint verifies", Boolean(firstBp(fbpRes) && firstBp(fbpRes).verified), JSON.stringify(fbpRes.body));
+  ctx.runCaller();
+  const stoppedFbp = await waitEvent(c, "stopped", 15000);
+  check("conditional function breakpoint stops when condition holds", stoppedWithReason(stoppedFbp, "function breakpoint"), JSON.stringify(stoppedFbp));
   await c.request("setFunctionBreakpoints", { breakpoints: [] });
+  await c.request("continue", { threadId: 1 });
+  await waitFor(() => ctx.out.includes("Result = 50"), 10000);
+
+  await checkMemoryCleanAfterEval(ctx);
 }
 
 async function writeStopAtPause(c, spinFrame) {
@@ -1075,7 +1136,7 @@ function hasExited(proc) {
 async function runFixtureSuite(ctx) {
   await testFixtureStepping(ctx);
   await testFixtureEvaluateAndHover(ctx);
-  await testConditionsAndLogpointsDisabled(ctx);
+  await testConditionsAndLogpoints(ctx);
   await testExceptionAndPauseAndFnBp(ctx);
   await testAsyncAndCoroutines(ctx);
 }

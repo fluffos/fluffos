@@ -10,8 +10,11 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -98,6 +101,17 @@ struct BpCacheSlot {
   uint64_t pc_mask = 0;
 };
 
+struct ExprNode;
+struct FrameRegs;
+
+struct LogPart {
+  bool is_expr = false;
+  std::string literal;
+  std::shared_ptr<const ExprNode> expr;
+};
+
+enum class BpHitAction : uint8_t { kSkip, kLog, kStop };
+
 // One requested source breakpoint (per setBreakpoints entry).
 struct SrcBp {
   int id = 0;
@@ -118,6 +132,20 @@ struct SrcBp {
   HitOp hit_op = HitOp::kUnparsed;
   int64_t hit_n = 0;
   int64_t hit_count = 0;
+
+  // DAP conditional breakpoint expression and logpoint template (empty = none).
+  // Both are pre-parsed when set so breakpoint hits never parse or compile.
+  std::string condition;
+  bool condition_valid = true;
+  std::shared_ptr<const ExprNode> condition_ast;
+
+  std::string log_message;
+  bool log_message_valid = true;
+  std::vector<LogPart> log_parts;
+
+  int error_logs = 0;
+
+  bool is_valid() const { return hit_condition_valid && condition_valid && log_message_valid; }
 };
 
 // One DAP function breakpoint (setFunctionBreakpoints): `fn`, or `path::fn`
@@ -173,6 +201,11 @@ constexpr size_t kMaxBreakpointsPerFile = 1024;
 constexpr size_t kMaxTotalBreakpoints = 4096;
 constexpr size_t kMaxBreakpointsPerRequest = 2 * kMaxTotalBreakpoints;
 constexpr size_t kMaxHitConditionBytes = 64;
+constexpr size_t kMaxConditionBytes = 4096;
+constexpr size_t kMaxLogMessageBytes = 4096;
+constexpr size_t kMaxEvalTemps = 1024;
+constexpr size_t kMaxEvalTempBytes = 4 * 1024 * 1024;
+constexpr int kMaxBpErrorLogs = 5;
 constexpr size_t kMaxFuncBpNameBytes = 512;
 constexpr size_t kMaxSourcePathBytes = 4096;
 constexpr size_t kMaxBpsPerAddr = 64;
@@ -320,6 +353,13 @@ struct Session {
   // in-flight VM lvalue on the stack. Released by release_displaced() as soon
   // as the VM is idle (!stopped && !in_hook && csp < control_stack).
   std::vector<svalue_t> displaced;
+
+  // Synthesized compound values returned by evaluate / fluffos/eval while
+  // stopped so variablesReference handles remain valid until resume/detach.
+  // Marked by lpc_debugger_mark_values() for check_memory() hygiene.
+  std::vector<svalue_t> eval_temps;
+  std::unordered_set<void*> eval_temp_ptrs;
+  size_t eval_temp_bytes = 0;
 };
 
 extern Session g_session;
@@ -367,6 +407,7 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
                    const char* text);
 void detach_client(bool close_socket);
 void release_displaced(bool force = false);  // idle main loop / shutdown / detach
+void clear_eval_temps();
 
 // ---- breakpoints.cc ----
 std::string canonical_lpc_path(const char* path);
@@ -375,10 +416,27 @@ void breakpoints_on_program_loaded(program_t* prog);
 void breakpoints_on_program_freed(program_t* prog);
 void breakpoints_clear_all();
 bool breakpoint_hit_should_stop(int bp_id);
+bool breakpoint_hit_should_stop(SrcBp& bp);
+BpHitAction evaluate_breakpoint_hit(int bp_id, const FrameRegs* frame, std::string* log_out,
+                                    std::string* err_out);
+BpHitAction evaluate_breakpoint_hit(SrcBp& bp, const FrameRegs* frame, std::string* log_out,
+                                    std::string* err_out);
 djson set_function_breakpoints_request(const djson& args, std::string* err = nullptr);
 bool is_function_breakpoint(int bp_id);
 
 // ---- inspect.cc ----
+bool is_plain_lpc_value(uint32_t t);
+bool get_frame_regs(int idx, FrameRegs& out);
+void frame_line_info(const FrameRegs& f, const char** file, int* line);
+djson source_json_for_path(const char* file);
+svalue_t* resolve_frame_local(const FrameRegs& f, std::string_view name);
+svalue_t* resolve_global_var(object_t* ob, const std::string& name, std::string& err,
+                             program_t* scope_prog = nullptr, int var_offset = 0);
+svalue_t* resolve_global_var_ptr(object_t* ob, std::string_view name, std::string* err,
+                                 program_t* scope_prog = nullptr, int var_offset = 0);
+std::string preview_svalue(const svalue_t* sv);
+const char* type_name_svalue(const svalue_t* sv);
+djson render_var_svalue(const std::string& name, svalue_t* sv, bool allow_handles = true);
 std::string strip_client_root_prefix(const std::string& path);
 int frame_count();
 djson build_stack_trace(int start, int levels);
@@ -388,7 +446,7 @@ djson build_scopes(int frame_id);
 djson build_variables(int ref, int start, int count);
 djson set_variable_request(const djson& args, std::string& err, bool* invalidated = nullptr);
 djson build_loaded_sources();
-djson evaluate_request(const djson& args, std::string& err);
+djson evaluate_request(const djson& args, std::string& err, bool allow_frame = true);
 // "0x..." memory reference for a bytecode address in `prog`.
 std::string instruction_reference(program_t* prog, const char* addr);
 void program_ids_forget(const program_t* prog);
