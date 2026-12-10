@@ -97,14 +97,17 @@ class MockDapServer {
 
   ~MockDapServer() {
     stop_.store(true);
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      if (client_fd_ != kBadSock) {
-        shutdown_sock(client_fd_);
+    try {
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (client_fd_ != kBadSock) {
+          shutdown_sock(client_fd_);
+        }
       }
-    }
-    if (th_.joinable()) {
-      th_.join();
+      if (th_.joinable()) {
+        th_.join();
+      }
+    } catch (...) {
     }
     close_sock(listen_fd_);
     listen_fd_ = kBadSock;
@@ -1299,7 +1302,9 @@ TEST(DebugSessionTest, DevNullStdinExitsCleanlyWithoutSpin) {
     int saved = -1;
     ~StdinRestoreGuard() {
       if (saved >= 0) {
-        ::dup2(saved, STDIN_FILENO);
+        if (::dup2(saved, STDIN_FILENO) < 0) {
+          std::fprintf(stderr, "StdinRestoreGuard: dup2 failed: %s\n", std::strerror(errno));
+        }
         ::close(saved);
       }
     }

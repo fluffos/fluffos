@@ -639,7 +639,7 @@ struct StdinPauseGuard {
   ~StdinPauseGuard() {
     if (was_active && ev) {
       if (event_add(ev, nullptr) != 0) {
-        was_active = false;
+        (void)errno;
       }
     }
   }

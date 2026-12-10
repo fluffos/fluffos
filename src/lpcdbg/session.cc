@@ -1114,7 +1114,7 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
     bp.bp_key = canonical_bp_key(path);
     bp.req_line = parsed_line;
     bp.line = parsed_line;
-    bp.hit_condition = hit_cond;
+    bp.hit_condition = std::move(hit_cond);
     line_bps_.push_back(bp);
     if (!sync_line_breakpoints(bp.bp_key)) {
       line_bps_.pop_back();

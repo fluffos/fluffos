@@ -93,7 +93,7 @@ struct lpc_local_names_t {
   const char* at(int i) const { return (i >= 0 && i < count) ? names[i] : nullptr; }
 };
 // Releases the names' references and the block (nullptr is a no-op).
-void lpc_local_names_free(lpc_local_names_t* names);
+void lpc_local_names_free(lpc_local_names_t* names) noexcept;
 
 // The tables are owned by the debugger, keyed by program, rather than stored
 // in program_t or function_t: the interpreter's hot structures stay exactly as

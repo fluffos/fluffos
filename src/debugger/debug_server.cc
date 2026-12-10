@@ -637,13 +637,13 @@ void handle_request(const djson& msg) try {
 
 }  // namespace
 
-void invalidate_bp_cache() {
+void invalidate_bp_cache() noexcept {
   for (auto& slot : g_session.bp_cache) {
     slot = {};
   }
 }
 
-void invalidate_step_run_cache() {
+void invalidate_step_run_cache() noexcept {
   auto& s = g_session;
   s.step_run_prog = nullptr;
   s.step_run_lo = nullptr;
@@ -651,7 +651,7 @@ void invalidate_step_run_cache() {
   s.step_run_same_baseline = false;
 }
 
-void invalidate_step_depth_cache() {
+void invalidate_step_depth_cache() noexcept {
   auto& s = g_session;
   s.step_depth_csp = nullptr;
   s.step_depth_cbase = nullptr;
@@ -665,7 +665,7 @@ void send_event(const char* event, djson body) {
   transport_send(e);
 }
 
-void update_flags() {
+void update_flags() noexcept {
   auto& s = g_session;
   uint32_t f = 0;
   if (s.attached) {
@@ -922,11 +922,15 @@ void lpc_debugger_init() {
     dbg::transport_shutdown();
     return;
   }
-  s.enabled = true;
   struct timeval tv = {0, 50 * 1000};
   if (event_add(s.pump_ev, &tv) != 0) {
-    debug_message("Debugger: failed to schedule main pump event.\n");
+    debug_message("Debugger: failed to schedule main pump event; debugger disabled.\n");
+    event_free(s.pump_ev);
+    s.pump_ev = nullptr;
+    dbg::transport_shutdown();
+    return;
   }
+  s.enabled = true;
   debug_message("Debugger: listening on %s:%d (DAP over TCP, Content-Length framing).\n", addr,
                 cfg.port);
 }
@@ -1053,6 +1057,7 @@ void lpc_debugger_on_eval_exit() noexcept {
     dbg::g_session.step_instruction = false;
     dbg::g_session.step_file.clear();
     dbg::g_session.step_line = 0;
+    dbg::invalidate_step_run_cache();
     dbg::update_flags();
   }
 }
@@ -1076,7 +1081,8 @@ void lpc_debugger_on_program_freed(program_t* prog) noexcept {
       dbg::breakpoints_on_program_freed(prog);
     }
   } catch (...) {
-    s.bp_by_prog.erase(prog);
+    dbg::invalidate_bp_cache();
+    dbg::update_flags();
   }
   if (s.step_run_prog == prog) {
     dbg::invalidate_step_run_cache();
@@ -1090,22 +1096,25 @@ void lpc_debugger_on_program_freed(program_t* prog) noexcept {
       dbg::program_ids_forget(prog);
     }
   } catch (...) {
-    s.disasm_cache.erase(prog);
+    (void)prog;
   }
+  lpc_local_names_t** table = nullptr;
   try {
     if (!dbg::g_local_names.empty()) {
       auto it = dbg::g_local_names.find(prog);
       if (it != dbg::g_local_names.end()) {
-        lpc_local_names_t** table = it->second;
-        for (int i = 0; i < prog->num_functions_defined; i++) {
-          lpc_local_names_free(table[i]);
-        }
-        FREE(table);
+        table = it->second;
         dbg::g_local_names.erase(it);
       }
     }
   } catch (...) {
-    dbg::g_local_names.erase(prog);
+    table = nullptr;
+  }
+  if (table) {
+    for (int i = 0; i < prog->num_functions_defined; i++) {
+      lpc_local_names_free(table[i]);
+    }
+    FREE(table);
   }
 }
 
@@ -1113,13 +1122,16 @@ void lpc_debugger_adopt_local_names(program_t* prog, lpc_local_names_t** table) 
   dbg::g_local_names[prog] = table;
 }
 
-void lpc_local_names_free(lpc_local_names_t* names) {
+void lpc_local_names_free(lpc_local_names_t* names) noexcept {
   if (!names) {
     return;
   }
   for (int i = 0; i < names->count; i++) {
     if (names->names[i]) {
-      free_string(names->names[i]);
+      try {
+        free_string(names->names[i]);
+      } catch (...) {
+      }
     }
   }
   FREE(names);

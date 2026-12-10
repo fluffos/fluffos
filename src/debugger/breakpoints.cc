@@ -1133,8 +1133,8 @@ void breakpoints_on_program_freed(program_t* prog) {
   std::vector<char*> addrs = std::move(pit->second.addrs);
   s.bp_by_prog.erase(pit);
 
-  std::unordered_set<int> dropped_ids;
-  std::unordered_set<std::string> affected_canons;
+  // Pass 1: unlink all bytecode addresses from this program without allocating, so even if
+  // Pass 2 throws std::bad_alloc no dangling char* / BpAddrMeta::prog keys remain.
   for (char* addr : addrs) {
     auto ait = s.bp_addrs.find(addr);
     if (ait == s.bp_addrs.end()) {
@@ -1146,11 +1146,12 @@ void breakpoints_on_program_freed(program_t* prog) {
         if (--bpit->second->bound_count <= 0) {
           bpit->second->bound_count = 0;
           s.bp_bound_addrs.erase(id);
-          dropped_ids.insert(id);
+          bpit->second->pending_free_drop = true;
+          bpit->second->pending_free_rebind = false;
         } else if (bpit->second->rebind_on_free && !bpit->second->is_function &&
                    !bpit->second->canon.empty()) {
           bpit->second->rebind_on_free = false;
-          affected_canons.insert(bpit->second->canon);
+          bpit->second->pending_free_rebind = true;
         }
       }
     }
@@ -1161,16 +1162,36 @@ void breakpoints_on_program_freed(program_t* prog) {
     s.bp_addr_meta.erase(addr);
   }
 
+  DEFER {
+    for (auto& [id, bp] : s.bp_by_id) {
+      (void)id;
+      if (bp) {
+        bp->pending_free_drop = false;
+        bp->pending_free_rebind = false;
+      }
+    }
+    invalidate_bp_cache();
+    update_flags();
+  };
+
+  std::unordered_set<std::string> affected_canons;
   std::vector<int> zero_fbp_ids;
-  for (int id : dropped_ids) {
-    auto bpit = s.bp_by_id.find(id);
-    if (bpit == s.bp_by_id.end() || !bpit->second) {
+  for (auto& [id, bp] : s.bp_by_id) {
+    if (!bp) {
       continue;
     }
-    if (bpit->second->is_function) {
-      zero_fbp_ids.push_back(id);
-    } else if (!bpit->second->canon.empty()) {
-      affected_canons.insert(bpit->second->canon);
+    if (bp->pending_free_drop) {
+      bp->pending_free_drop = false;
+      if (bp->is_function) {
+        zero_fbp_ids.push_back(id);
+      } else if (!bp->canon.empty()) {
+        affected_canons.insert(bp->canon);
+      }
+    } else if (bp->pending_free_rebind) {
+      bp->pending_free_rebind = false;
+      if (!bp->is_function && !bp->canon.empty()) {
+        affected_canons.insert(bp->canon);
+      }
     }
   }
 

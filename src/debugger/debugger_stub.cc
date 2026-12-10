@@ -27,11 +27,14 @@ int lpc_debugger_wants_local_names() { return 0; }
 // Never called: nothing captures names when wants_local_names() is 0.
 void lpc_debugger_adopt_local_names(program_t* /*prog*/, lpc_local_names_t** /*table*/) {}
 lpc_local_names_t** lpc_debugger_local_names(const program_t* /*prog*/) { return nullptr; }
-void lpc_local_names_free(lpc_local_names_t* names) {
+void lpc_local_names_free(lpc_local_names_t* names) noexcept {
   if (names) {
     for (int i = 0; i < names->count; i++) {
       if (names->names[i]) {
-        free_string(names->names[i]);
+        try {
+          free_string(names->names[i]);
+        } catch (...) {
+        }
       }
     }
     FREE(names);
