@@ -75,7 +75,7 @@ class EvalValue {
     return *this;
   }
 
-  void reset();
+  void reset() noexcept;
   svalue_t release() noexcept {
     svalue_t out = sv_;
     sv_ = {T_NUMBER, 0, {0}};

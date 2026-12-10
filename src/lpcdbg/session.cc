@@ -96,7 +96,7 @@ std::string dap_err_msg(const nlohmann::json& resp, const std::string& transport
                         std::string_view fallback = "error") {
   if (!transport_err.empty()) return transport_err;
   std::string msg = j_str(resp, "message");
-  return msg.empty() ? std::string(fallback) : msg;
+  return msg.empty() ? std::string(fallback) : std::move(msg);
 }
 
 std::string trim_copy(std::string_view sv) {
@@ -485,7 +485,12 @@ DebugSession::DebugSession(SessionOptions opts) : opts_(std::move(opts)) {
   }
 }
 
-DebugSession::~DebugSession() { disconnect(); }
+DebugSession::~DebugSession() {
+  try {
+    disconnect();
+  } catch (...) {
+  }
+}
 
 void DebugSession::log(const std::string& text, MsgLevel level) {
   auto push_ol = [&](OutputLine ol) {
@@ -737,12 +742,12 @@ void DebugSession::handle_stopped_event(const nlohmann::json& body, bool refresh
         j_bool(exc_resp, "success", false)) {
       const auto& eb = j_obj(exc_resp, "body");
       std::string edesc = j_str(eb, "description");
-      if (!edesc.empty()) desc = edesc;
+      if (!edesc.empty()) desc = std::move(edesc);
       mode = j_str(eb, "breakMode");
     }
     if (detached_ || !is_connected()) return;
-    log("Exception (" + (mode.empty() ? "caught/uncaught" : mode) + "): " + desc + " at " + fn +
-            " (" + loc_str + ")",
+    log("Exception (" + (mode.empty() ? std::string("caught/uncaught") : std::move(mode)) + "): " +
+            desc + " at " + fn + " (" + loc_str + ")",
         MsgLevel::Error);
     return;
   }
@@ -831,7 +836,8 @@ void DebugSession::handle_event(const nlohmann::json& ev, bool allow_rpcs,
       frames_.clear();
       disasm_.clear();
       std::string reason = j_str(body, "reason", "Debugger server closed connection.");
-      disconnect_reason_ = reason.empty() ? "Debugger connection closed." : reason;
+      disconnect_reason_ =
+          reason.empty() ? std::string("Debugger connection closed.") : std::move(reason);
       log(disconnect_reason_, MsgLevel::Error);
     }
   }
@@ -1214,8 +1220,9 @@ bool DebugSession::sync_line_breakpoints(const std::string& bp_key) {
 
   nlohmann::json resp;
   std::string err;
-  if (!send_req("setBreakpoints", {{"source", {{"path", req_path}}}, {"breakpoints", req_bps}}, resp,
-                err)) {
+  if (!send_req("setBreakpoints",
+                {{"source", {{"path", std::move(req_path)}}}, {"breakpoints", std::move(req_bps)}},
+                resp, err)) {
     log("setBreakpoints error: " + err, MsgLevel::Error);
     return false;
   }
@@ -1260,7 +1267,7 @@ bool DebugSession::sync_func_breakpoints() {
 
   nlohmann::json resp;
   std::string err;
-  if (!send_req("setFunctionBreakpoints", {{"breakpoints", req_bps}}, resp, err)) {
+  if (!send_req("setFunctionBreakpoints", {{"breakpoints", std::move(req_bps)}}, resp, err)) {
     log("setFunctionBreakpoints error: " + err, MsgLevel::Error);
     return false;
   }
@@ -1319,7 +1326,7 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
           return false;
         }
         std::string raw_path = trim_copy(std::string_view(spec).substr(0, colon));
-        path = raw_path.empty() ? current_file_ : to_mudlib_path(raw_path);
+        path = raw_path.empty() ? current_file_ : to_mudlib_path(std::move(raw_path));
         if (path.empty()) {
           log("No current file selected. Use 'b <file>:<line>'.", MsgLevel::Warn);
           return false;
@@ -1340,9 +1347,9 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
     bp.bp_key = canonical_bp_key(path);
     bp.req_line = parsed_line;
     bp.line = parsed_line;
-    bp.hit_condition = hit_cond;
-    bp.condition = cond_expr;
-    bp.log_message = log_msg;
+    bp.hit_condition = std::move(hit_cond);
+    bp.condition = std::move(cond_expr);
+    bp.log_message = std::move(log_msg);
     line_bps_.push_back(bp);
     if (!sync_line_breakpoints(bp.bp_key)) {
       line_bps_.pop_back();
@@ -1377,11 +1384,11 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
 
   FuncBp fbp;
   fbp.num = next_bp_num_;
-  fbp.name = spec;
-  fbp.hit_condition = hit_cond;
-  fbp.condition = cond_expr;
-  fbp.log_message = log_msg;
-  func_bps_.push_back(fbp);
+  fbp.name = std::move(spec);
+  fbp.hit_condition = std::move(hit_cond);
+  fbp.condition = std::move(cond_expr);
+  fbp.log_message = std::move(log_msg);
+  func_bps_.push_back(std::move(fbp));
   if (!sync_func_breakpoints()) {
     func_bps_.pop_back();
     return false;
@@ -1737,10 +1744,11 @@ bool DebugSession::cmd_print(const std::string& raw_expr) {
       log("No frame selected.", MsgLevel::Warn);
       return false;
     }
-    sent = send_req("evaluate", {{"expression", expr}, {"frameId", fr->id}, {"context", "repl"}},
+    sent = send_req("evaluate",
+                    {{"expression", std::move(expr)}, {"frameId", fr->id}, {"context", "repl"}},
                     resp, err);
   } else {
-    sent = send_req("fluffos/eval", {{"expression", expr}}, resp, err);
+    sent = send_req("fluffos/eval", {{"expression", std::move(expr)}}, resp, err);
   }
   if (!sent) {
     log("evaluate failed: " + err, MsgLevel::Error);
@@ -1833,7 +1841,7 @@ bool DebugSession::cmd_set_var(const std::string& raw_arg) {
       if (msg.find("no such variable") == std::string::npos &&
           msg.find("unknown variable") == std::string::npos &&
           msg.find("not found") == std::string::npos) {
-        log("set failed: " + (msg.empty() ? "rejected" : msg), MsgLevel::Error);
+        log("set failed: " + (msg.empty() ? std::string("rejected") : std::move(msg)), MsgLevel::Error);
         return false;
       }
     }
@@ -1862,13 +1870,13 @@ bool DebugSession::cmd_list(const std::string& raw_arg) {
           parse_int_strict(std::string_view(arg).substr(colon + 1), line_num)) {
         std::string raw_path = trim_copy(std::string_view(arg).substr(0, colon));
         if (!raw_path.empty()) {
-          path = to_mudlib_path(raw_path);
+          path = to_mudlib_path(std::move(raw_path));
           explicit_file = true;
         }
         center = line_num;
         has_explicit_center = true;
       } else {
-        path = to_mudlib_path(arg);
+        path = to_mudlib_path(std::move(arg));
         center = 1;
         has_explicit_center = true;
         explicit_file = true;
@@ -2036,7 +2044,7 @@ bool DebugSession::cmd_catch(const std::string& raw_arg) {
 
   nlohmann::json resp;
   std::string err;
-  if (!send_req("setExceptionBreakpoints", {{"filters", filters}}, resp, err) ||
+  if (!send_req("setExceptionBreakpoints", {{"filters", std::move(filters)}}, resp, err) ||
       !j_bool(resp, "success", false)) {
     log("setExceptionBreakpoints failed: " + dap_err_msg(resp, err), MsgLevel::Error);
     return false;
@@ -2110,10 +2118,11 @@ bool DebugSession::cmd_object(const std::string& raw_name) {
 
 bool DebugSession::cmd_files(const std::string& raw_path) {
   std::string trimmed = trim_copy(raw_path);
-  std::string path = trimmed.empty() ? "/" : to_mudlib_path(trimmed);
+  std::string path = trimmed.empty() ? "/" : to_mudlib_path(std::move(trimmed));
   nlohmann::json resp;
   std::string err;
-  if (!send_req("fluffos/files", {{"path", path}, {"start", 0}, {"count", 80}}, resp, err) ||
+  if (!send_req("fluffos/files", {{"path", std::move(path)}, {"start", 0}, {"count", 80}}, resp,
+                err) ||
       !j_bool(resp, "success", false)) {
     log("files failed: " + dap_err_msg(resp, err), MsgLevel::Error);
     return false;

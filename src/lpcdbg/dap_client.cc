@@ -25,6 +25,7 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -211,16 +212,21 @@ bool check_json_depth(std::string_view sv, size_t max_depth) {
 void configure_connected_socket(evutil_socket_t fd) {
   if (fd < 0) return;
   int nodelay = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
-             sizeof(nodelay));
+  if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
+                 sizeof(nodelay)) != 0) {
+    (void)EVUTIL_SOCKET_ERROR();
+  }
 #ifdef SO_NOSIGPIPE
   int nosig = 1;
-  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&nosig), sizeof(nosig));
+  if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&nosig),
+                 sizeof(nosig)) != 0) {
+    (void)EVUTIL_SOCKET_ERROR();
+  }
 #endif
 #ifndef _WIN32
   int flags = fcntl(fd, F_GETFD, 0);
-  if (flags >= 0) {
-    fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+  if (flags >= 0 && fcntl(fd, F_SETFD, flags | FD_CLOEXEC) != 0) {
+    (void)errno;
   }
 #endif
 }
@@ -249,7 +255,10 @@ class ScopedTimer {
         struct timeval tv{};
         tv.tv_sec = static_cast<decltype(tv.tv_sec)>(ms / 1000);
         tv.tv_usec = static_cast<decltype(tv.tv_usec)>((ms % 1000) * 1000);
-        evtimer_add(ev_, &tv);
+        if (evtimer_add(ev_, &tv) != 0) {
+          event_free(ev_);
+          ev_ = nullptr;
+        }
       }
     }
   }
@@ -421,7 +430,9 @@ void DapClient::enqueue_event(nlohmann::json&& evt, size_t approx_bytes) {
   size_t sz = std::max<size_t>(approx_bytes, 64);
 
   while (!events_.empty() &&
-         (events_.size() >= kMaxQueuedEvents || sz > kMaxQueuedEventBytes - queued_event_bytes_)) {
+         (events_.size() >= kMaxQueuedEvents ||
+          queued_event_bytes_ >= kMaxQueuedEventBytes ||
+          sz > kMaxQueuedEventBytes - queued_event_bytes_)) {
     if (non_critical_events_ > 0) {
       for (auto it = events_.begin(); it != events_.end(); ++it) {
         if (!it->critical) {
@@ -630,14 +641,18 @@ bool DapClient::connect(const std::string& host, int port, std::string& err, int
 
   if (!chosen) {
     err = "Cannot connect to " + host + ":" + port_str + ": " +
-          (last_err_str.empty() ? "unknown error" : last_err_str);
+          (last_err_str.empty() ? std::string("unknown error") : std::move(last_err_str));
     return false;
   }
 
   configure_connected_socket(bufferevent_getfd(chosen));
   bev_ = chosen;
   bufferevent_setcb(bev_, on_read, nullptr, on_event, this);
-  bufferevent_enable(bev_, EV_READ | EV_WRITE);
+  if (bufferevent_enable(bev_, EV_READ | EV_WRITE) != 0) {
+    err = "Failed to enable DAP socket events";
+    close();
+    return false;
+  }
   connected_ = true;
   return true;
 }

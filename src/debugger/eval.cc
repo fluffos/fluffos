@@ -72,14 +72,17 @@ std::string_view svalue_str_view(const svalue_t& sv) {
 }
 
 LPC_INT clamp_range_i64(LPC_INT bound, LPC_INT len) {
+  if (len < 0) len = 0;
+  if (len >= INT64_MAX) return bound;
   if (bound > len + 1) return len + 1;
   if (bound < -(len + 1)) return -(len + 1);
   return bound;
 }
 
 LPC_INT clamp_buf_range_i64(LPC_INT bound, LPC_INT len) {
-  LPC_INT const lim =
-      CONFIG_INT(__RC_OLD_RANGE_BEHAVIOR__) ? (len > INT64_MAX / 2 ? INT64_MAX : 2 * len) : len;
+  LPC_INT const lim = CONFIG_INT(__RC_OLD_RANGE_BEHAVIOR__)
+                          ? (len > (INT64_MAX - 1) / 2 ? (INT64_MAX - 1) : 2 * len)
+                          : len;
   return clamp_range_i64(bound, lim);
 }
 
@@ -4218,7 +4221,7 @@ bool eval_node(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& 
       std::string gerr;
       svalue_t* v = resolve_global_var_ptr(sv.u.ob, node.text, &gerr);
       if (!v) {
-        err = gerr;
+        err = std::move(gerr);
         return false;
       }
       if (!is_plain_lpc_value(v->type)) {
@@ -4250,9 +4253,12 @@ bool eval_node(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& 
 // EvalValue Methods & Public Evaluator Entry Points
 // ---------------------------------------------------------------------------
 
-void EvalValue::reset() {
+void EvalValue::reset() noexcept {
   if (sv_.type != T_NUMBER && sv_.type != T_REAL) {
-    free_svalue(&sv_, "dbg eval");
+    try {
+      free_svalue(&sv_, "dbg eval");
+    } catch (...) {
+    }
   }
   sv_ = const0;
 }

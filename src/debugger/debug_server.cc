@@ -723,13 +723,13 @@ void handle_request(const djson& msg) try {
 
 }  // namespace
 
-void invalidate_bp_cache() {
+void invalidate_bp_cache() noexcept {
   for (auto& slot : g_session.bp_cache) {
     slot = {};
   }
 }
 
-void invalidate_step_run_cache() {
+void invalidate_step_run_cache() noexcept {
   auto& s = g_session;
   s.step_run_prog = nullptr;
   s.step_run_lo = nullptr;
@@ -737,7 +737,7 @@ void invalidate_step_run_cache() {
   s.step_run_same_baseline = false;
 }
 
-void invalidate_step_depth_cache() {
+void invalidate_step_depth_cache() noexcept {
   auto& s = g_session;
   s.step_depth_csp = nullptr;
   s.step_depth_cbase = nullptr;
@@ -751,7 +751,7 @@ void send_event(const char* event, djson body) {
   transport_send(e);
 }
 
-void update_flags() {
+void update_flags() noexcept {
   auto& s = g_session;
   uint32_t f = 0;
   if (s.attached) {
@@ -889,10 +889,13 @@ void release_displaced(bool force) {
   s.displaced.clear();
 }
 
-void clear_eval_temps() {
+void clear_eval_temps() noexcept {
   auto& s = g_session;
   for (auto& v : s.eval_temps) {
-    free_svalue(&v, "debugger eval_temp");
+    try {
+      free_svalue(&v, "debugger eval_temp");
+    } catch (...) {
+    }
   }
   s.eval_temps.clear();
   s.eval_temp_ptrs.clear();
@@ -1020,9 +1023,15 @@ void lpc_debugger_init() {
     dbg::transport_shutdown();
     return;
   }
-  s.enabled = true;
   struct timeval tv = {0, 50 * 1000};
-  event_add(s.pump_ev, &tv);
+  if (event_add(s.pump_ev, &tv) != 0) {
+    debug_message("Debugger: failed to schedule main pump event; debugger disabled.\n");
+    event_free(s.pump_ev);
+    s.pump_ev = nullptr;
+    dbg::transport_shutdown();
+    return;
+  }
+  s.enabled = true;
   debug_message("Debugger: listening on %s:%d (DAP over TCP, Content-Length framing).\n", addr,
                 cfg.port);
 }
@@ -1132,15 +1141,24 @@ void lpc_debugger_on_error(const char* err, int caught) {
   dbg::enter_stopped("exception", nullptr, caught ? "Caught LPC error" : "Uncaught LPC error", err);
 }
 
-void lpc_debugger_on_eval_exit() {
-  auto& s = dbg::g_session;
-  dbg::invalidate_step_depth_cache();
-  if ((g_lpc_debug_flags & LPC_DEBUG_STEPPING) && s.step_mode != dbg::StepMode::kNone &&
-      s.step_await_coro == 0 && dbg::logical_depth_at(csp) < 0) {
-    s.step_mode = dbg::StepMode::kNone;
-    s.step_instruction = false;
-    s.step_file.clear();
-    s.step_line = 0;
+void lpc_debugger_on_eval_exit() noexcept {
+  try {
+    auto& s = dbg::g_session;
+    dbg::invalidate_step_depth_cache();
+    if ((g_lpc_debug_flags & LPC_DEBUG_STEPPING) && s.step_mode != dbg::StepMode::kNone &&
+        s.step_await_coro == 0 && dbg::logical_depth_at(csp) < 0) {
+      s.step_mode = dbg::StepMode::kNone;
+      s.step_instruction = false;
+      s.step_file.clear();
+      s.step_line = 0;
+      dbg::invalidate_step_run_cache();
+      dbg::update_flags();
+    }
+  } catch (...) {
+    dbg::g_session.step_mode = dbg::StepMode::kNone;
+    dbg::g_session.step_instruction = false;
+    dbg::g_session.step_file.clear();
+    dbg::g_session.step_line = 0;
     dbg::invalidate_step_run_cache();
     dbg::update_flags();
   }
@@ -1155,13 +1173,18 @@ void lpc_debugger_on_program_loaded(program_t* prog) {
   }
 }
 
-void lpc_debugger_on_program_freed(program_t* prog) {
+void lpc_debugger_on_program_freed(program_t* prog) noexcept {
   if (!prog) {
     return;
   }
   auto& s = dbg::g_session;
-  if (!s.bp_by_prog.empty()) {
-    dbg::breakpoints_on_program_freed(prog);
+  try {
+    if (!s.bp_by_prog.empty()) {
+      dbg::breakpoints_on_program_freed(prog);
+    }
+  } catch (...) {
+    dbg::invalidate_bp_cache();
+    dbg::update_flags();
   }
   if (s.step_run_prog == prog) {
     dbg::invalidate_step_run_cache();
@@ -1170,18 +1193,32 @@ void lpc_debugger_on_program_freed(program_t* prog) {
   if (slot.prog == prog) {
     slot = {};
   }
-  if (!s.prog_ids.empty() || !s.disasm_cache.empty()) {
-    dbg::program_ids_forget(prog);
+  try {
+    if (!s.prog_ids.empty() || !s.disasm_cache.empty()) {
+      dbg::program_ids_forget(prog);
+    }
+  } catch (...) {
+    (void)prog;
   }
-  if (!dbg::g_local_names.empty()) {
-    auto it = dbg::g_local_names.find(prog);
-    if (it != dbg::g_local_names.end()) {
-      lpc_local_names_t** table = it->second;
-      for (int i = 0; i < prog->num_functions_defined; i++) {
-        lpc_local_names_free(table[i]);
+  lpc_local_names_t** table = nullptr;
+  try {
+    if (!dbg::g_local_names.empty()) {
+      auto it = dbg::g_local_names.find(prog);
+      if (it != dbg::g_local_names.end()) {
+        table = it->second;
+        dbg::g_local_names.erase(it);
       }
+    }
+  } catch (...) {
+    table = nullptr;
+  }
+  if (table) {
+    for (int i = 0; i < prog->num_functions_defined; i++) {
+      lpc_local_names_free(table[i]);
+    }
+    try {
       FREE(table);
-      dbg::g_local_names.erase(it);
+    } catch (...) {
     }
   }
 }
@@ -1190,16 +1227,22 @@ void lpc_debugger_adopt_local_names(program_t* prog, lpc_local_names_t** table) 
   dbg::g_local_names[prog] = table;
 }
 
-void lpc_local_names_free(lpc_local_names_t* names) {
+void lpc_local_names_free(lpc_local_names_t* names) noexcept {
   if (!names) {
     return;
   }
   for (int i = 0; i < names->count; i++) {
     if (names->names[i]) {
-      free_string(names->names[i]);
+      try {
+        free_string(names->names[i]);
+      } catch (...) {
+      }
     }
   }
-  FREE(names);
+  try {
+    FREE(names);
+  } catch (...) {
+  }
 }
 
 lpc_local_names_t** lpc_debugger_local_names(const program_t* prog) {
@@ -1245,17 +1288,21 @@ void lpc_debugger_on_coroutine_resumed(uint64_t id) {
   dbg::update_flags();
 }
 
-void lpc_debugger_on_coroutine_freed(uint64_t id) {
+void lpc_debugger_on_coroutine_freed(uint64_t id) noexcept {
   auto& s = dbg::g_session;
   if (s.step_await_coro == 0 || s.step_await_coro != id) {
     return;
   }
   s.step_await_coro = 0;
-  dbg::send_event("output",
-                  {{"category", "console"},
-                   {"output",
-                    "The async function being stepped will not resume (cancelled, or its object "
-                    "was destructed or recompiled); continuing.\n"}});
+  try {
+    dbg::send_event("output",
+                    {{"category", "console"},
+                     {"output",
+                      "The async function being stepped will not resume (cancelled, or its object "
+                      "was destructed or recompiled); continuing.\n"}});
+  } catch (...) {
+    s.step_await_mode = dbg::StepMode::kNone;
+  }
 }
 
 void lpc_debugger_mark_values(void (*mark)(svalue_t*)) {
