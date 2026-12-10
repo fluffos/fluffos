@@ -77,8 +77,9 @@ class MockDapServer {
     EXPECT_NE(listen_fd_, kBadSock);
 
     int yes = 1;
-    setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes),
-               sizeof(yes));
+    EXPECT_EQ(setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes),
+                         sizeof(yes)),
+              0);
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -96,14 +97,18 @@ class MockDapServer {
 
   ~MockDapServer() {
     stop_.store(true);
-    {
+    try {
       std::lock_guard<std::mutex> lk(mu_);
       if (client_fd_ != kBadSock) {
         shutdown_sock(client_fd_);
       }
+    } catch (...) {
     }
-    if (th_.joinable()) {
-      th_.join();
+    try {
+      if (th_.joinable()) {
+        th_.join();
+      }
+    } catch (...) {
     }
     close_sock(listen_fd_);
     listen_fd_ = kBadSock;
@@ -227,6 +232,24 @@ class MockDapServer {
   std::thread th_;
 };
 
+void remove_temp_file(const char* path) noexcept {
+  if (std::remove(path) != 0 && errno != ENOENT) {
+    std::fprintf(stderr, "TempMudlibGuard: failed to remove %s: %s\n", path, std::strerror(errno));
+  }
+}
+
+void remove_temp_dir(const char* path) noexcept {
+#ifdef _WIN32
+  int const rc = ::_rmdir(path);
+#else
+  int const rc = ::rmdir(path);
+#endif
+  if (rc != 0 && errno != ENOENT) {
+    std::fprintf(stderr, "TempMudlibGuard: failed to remove directory %s: %s\n", path,
+                 std::strerror(errno));
+  }
+}
+
 struct TempMudlibGuard {
   std::string root;
   std::string demo;
@@ -242,7 +265,7 @@ struct TempMudlibGuard {
     static std::atomic<int> counter{0};
     root = base + "/lpcdbg_dap_" + std::to_string(_getpid()) + "_" +
            std::to_string(++counter);
-    ::_mkdir(root.c_str());
+    EXPECT_TRUE(::_mkdir(root.c_str()) == 0 || errno == EEXIST);
 #else
     std::string tmpl = base + "/lpcdbg_dap_XXXXXX";
     std::vector<char> mutable_tmpl(tmpl.begin(), tmpl.end());
@@ -258,9 +281,9 @@ struct TempMudlibGuard {
     combat = demo + "/combat.lpc";
     missing = demo + "/missing.lpc";
 #ifdef _WIN32
-    ::_mkdir(demo.c_str());
+    EXPECT_TRUE(::_mkdir(demo.c_str()) == 0 || errno == EEXIST);
 #else
-    ::mkdir(demo.c_str(), 0755);
+    EXPECT_TRUE(::mkdir(demo.c_str(), 0755) == 0 || errno == EEXIST);
 #endif
     {
       std::ofstream ofs(combat, std::ios::binary);
@@ -274,15 +297,10 @@ struct TempMudlibGuard {
 
   ~TempMudlibGuard() {
     if (root.empty()) return;
-    std::remove(combat.c_str());
-    std::remove(missing.c_str());
-#ifdef _WIN32
-    ::_rmdir(demo.c_str());
-    ::_rmdir(root.c_str());
-#else
-    ::rmdir(demo.c_str());
-    ::rmdir(root.c_str());
-#endif
+    remove_temp_file(combat.c_str());
+    remove_temp_file(missing.c_str());
+    remove_temp_dir(demo.c_str());
+    remove_temp_dir(root.c_str());
   }
 };
 
@@ -1285,7 +1303,9 @@ TEST(DebugSessionTest, DevNullStdinExitsCleanlyWithoutSpin) {
     int saved = -1;
     ~StdinRestoreGuard() {
       if (saved >= 0) {
-        ::dup2(saved, STDIN_FILENO);
+        if (::dup2(saved, STDIN_FILENO) < 0) {
+          std::fprintf(stderr, "StdinRestoreGuard: dup2 failed: %s\n", std::strerror(errno));
+        }
         ::close(saved);
       }
     }

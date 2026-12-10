@@ -106,6 +106,8 @@ struct SrcBp {
   bool verified = false;
   bool is_function = false;
   bool rebind_on_free = false;
+  bool pending_free_drop = false;
+  bool pending_free_rebind = false;
   int bound_count = 0;
   std::string canon;  // canonical source path for source breakpoints; empty for function bps
 
@@ -140,7 +142,7 @@ struct VarHandle {
     kMapping,  // ptr = mapping_t*
     kBuffer,   // ptr = buffer_t*
     kObject,   // ptr = object_t*
-  } kind;
+  } kind = kScopeArgs;
   int frame = 0;
   void* ptr = nullptr;
 };
@@ -180,7 +182,7 @@ constexpr size_t kMaxTotalBpBindings = 131072;
 constexpr int64_t kPendingCloseTimeoutMs = 2000;
 constexpr size_t kBpCacheSize = 64;
 
-inline size_t bp_cache_index(const program_t* prog) {
+inline size_t bp_cache_index(const program_t* prog) noexcept {
   uintptr_t const u = reinterpret_cast<uintptr_t>(prog);
   return ((u >> 6) ^ (u >> 12) ^ (u >> 18)) & (kBpCacheSize - 1);
 }
@@ -355,10 +357,10 @@ void dispatch_message(const std::string& text);
 void on_client_established(struct bufferevent* bev, const std::string& peer_addr);
 void on_client_closed(struct bufferevent* bev);
 void debugger_tick();  // housekeeping: auth timeout
-void update_flags();
-void invalidate_bp_cache();
-void invalidate_step_run_cache();
-void invalidate_step_depth_cache();
+void update_flags() noexcept;
+void invalidate_bp_cache() noexcept;
+void invalidate_step_run_cache() noexcept;
+void invalidate_step_depth_cache() noexcept;
 void send_event(const char* event, djson body);
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))

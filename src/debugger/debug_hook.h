@@ -48,8 +48,8 @@ void lpc_debugger_on_error(const char* err, int caught);
 // Program lifecycle notifications, for pending-breakpoint resolution and
 // breakpoint-address invalidation.
 void lpc_debugger_on_program_loaded(program_t* prog);
-void lpc_debugger_on_program_freed(program_t* prog);
-void lpc_debugger_on_eval_exit();
+void lpc_debugger_on_program_freed(program_t* prog) noexcept;
+void lpc_debugger_on_eval_exit() noexcept;
 
 // Values the debugger holds references to outside the object graph (the
 // compound values setVariable displaced), for the Debug-build ref-count
@@ -66,7 +66,7 @@ void lpc_debugger_mark_values(void (*mark)(struct svalue_t*));
 //   freed:   `id` will never resume (cancelled, owner destructed/recompiled).
 void lpc_debugger_on_coroutine_parked(uint64_t id, intptr_t async_depth);
 void lpc_debugger_on_coroutine_resumed(uint64_t id);
-void lpc_debugger_on_coroutine_freed(uint64_t id);
+void lpc_debugger_on_coroutine_freed(uint64_t id) noexcept;
 
 // Efun backing (packages/debugger).
 int lpc_debugger_attached();
@@ -93,7 +93,7 @@ struct lpc_local_names_t {
   const char* at(int i) const { return (i >= 0 && i < count) ? names[i] : nullptr; }
 };
 // Releases the names' references and the block (nullptr is a no-op).
-void lpc_local_names_free(lpc_local_names_t* names);
+void lpc_local_names_free(lpc_local_names_t* names) noexcept;
 
 // The tables are owned by the debugger, keyed by program, rather than stored
 // in program_t or function_t: the interpreter's hot structures stay exactly as

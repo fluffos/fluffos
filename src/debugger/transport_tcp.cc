@@ -265,13 +265,16 @@ void on_accept(struct evconnlistener* /*listener*/, evutil_socket_t fd, struct s
       return;
     }
     int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,
 #ifndef _WIN32
-               &one,
+                   &one,
 #else
-               reinterpret_cast<const char*>(&one),
+                   reinterpret_cast<const char*>(&one),
 #endif
-               sizeof(one));
+                   sizeof(one)) == -1) {
+      debug_message("Debugger: setsockopt(TCP_NODELAY) failed: %s\n",
+                    evutil_socket_error_to_string(evutil_socket_geterror(fd)));
+    }
     struct bufferevent* bev = bufferevent_socket_new(s.base, fd, BEV_OPT_CLOSE_ON_FREE);
     if (!bev) {
       evutil_closesocket(fd);
@@ -279,7 +282,10 @@ void on_accept(struct evconnlistener* /*listener*/, evutil_socket_t fd, struct s
     }
     fd = -1;  // owned by `bev` via BEV_OPT_CLOSE_ON_FREE from here on
     bufferevent_setcb(bev, on_read, on_write, on_event, nullptr);
-    bufferevent_enable(bev, EV_READ | EV_WRITE);
+    if (bufferevent_enable(bev, EV_READ | EV_WRITE) != 0) {
+      bufferevent_free(bev);
+      return;
+    }
     on_client_established(bev, peer);
   } catch (...) {
     if (fd >= 0) {
@@ -382,6 +388,11 @@ bool raw_frame_feed(std::string& buf, RawFrameState& state, const char* data, si
           }
           break;
         }
+        if (eol < pos) {
+          state = {};
+          compact();
+          return false;
+        }
         std::string_view const line = rem.substr(pos, eol - pos);
         if (line.empty() || !is_allowed_header_prefix(line)) {
           state = {};
@@ -414,6 +425,11 @@ bool raw_frame_feed(std::string& buf, RawFrameState& state, const char* data, si
     size_t pos = 0;
     while (pos < hdr_end) {
       size_t const eol = rem.find("\r\n", pos);
+      if (eol == std::string_view::npos || eol < pos || eol > hdr_end) {
+        state = {};
+        compact();
+        return false;
+      }
       std::string_view const line = rem.substr(pos, eol - pos);
       pos = eol + 2;
       size_t const colon = line.find(':');
@@ -611,7 +627,9 @@ bool transport_wait() {
   }
   if (s.tick_ev) {
     struct timeval tv = {0, 100 * 1000};
-    event_add(s.tick_ev, &tv);
+    if (event_add(s.tick_ev, &tv) != 0) {
+      debug_message("Debugger: event_add(tick_ev) failed.\n");
+    }
   }
   // Blocks until the next event on the PRIVATE base; tick_ev bounds the wait.
   int const rc = event_base_loop(s.base, EVLOOP_ONCE);
@@ -637,6 +655,9 @@ void transport_send(const djson& msg) {
   }
   char hdr[64];
   int const hdr_len = snprintf(hdr, sizeof(hdr), "Content-Length: %zu\r\n\r\n", json.size());
+  if (hdr_len <= 0 || static_cast<size_t>(hdr_len) >= sizeof(hdr)) {
+    return;
+  }
   struct evbuffer* out = bufferevent_get_output(s.client);
   if (evbuffer_get_length(out) + static_cast<size_t>(hdr_len) + json.size() > kMaxOutqBytes) {
     debug_message("Debugger: client is not reading its responses (%zu bytes queued); closing.\n",
