@@ -847,17 +847,26 @@ function isRejectedBp(res) {
   return Boolean(bp && !bp.verified && bp.message);
 }
 
-async function testConditionsAndLogpoints(ctx) {
-  const c = ctx.c;
-  const target = ctx.fixLine("DAP_STEP_INTO_TARGET");
+function isVerifiedBp(res) {
+  const bp = firstBp(res);
+  return Boolean(bp && bp.verified);
+}
 
+function isLogOutputMatch(logEvt, expected) {
+  return Boolean(logEvt && String(logEvt.body.output).includes(expected));
+}
+
+async function testInvalidBpClauses(ctx, target) {
   // 1. Invalid condition/logMessage syntax is rejected (verified: false) and never stops.
   const badCond = await ctx.setBp({ line: target, condition: "a ==" });
   check("invalid condition syntax is rejected as unverified", isRejectedBp(badCond), JSON.stringify(badCond.body));
   const badLog = await ctx.setBp({ line: target, logMessage: "broken {a" });
   check("invalid logpoint syntax is rejected as unverified", isRejectedBp(badLog), JSON.stringify(badLog.body));
+}
 
+async function testFalseConditionAndLogpoint(ctx, target) {
   // 2. False condition skips; logpoint emits DAP output event without stopping.
+  const c = ctx.c;
   c.clearMsgs();
   ctx.out = "";
   const logRes = await c.request("setBreakpoints", {
@@ -871,13 +880,17 @@ async function testConditionsAndLogpoints(ctx) {
   ctx.runCaller();
   const doneNoStop = await waitFor(() => ctx.out.includes("Result = 50"), 10000);
   const logEvt = await waitEvent(c, "output", 5000);
+  const passed = doneNoStop && !hasStoppedEvent(c) && isLogOutputMatch(logEvt, "log_add(2, 3)=5");
   check(
     "false condition skips and logpoint emits formatted output without stopping",
-    doneNoStop && !hasStoppedEvent(c) && logEvt && String(logEvt.body.output).includes("log_add(2, 3)=5"),
+    passed,
     JSON.stringify({ doneNoStop, stopped: hasStoppedEvent(c), logEvt })
   );
+}
 
+async function testMatchingCondAndFuncBp(ctx, target) {
   // 3. Matching condition stops, and matching function breakpoint condition stops.
+  const c = ctx.c;
   c.clearMsgs();
   ctx.out = "";
   await ctx.setBp({ line: target, condition: "a + b == 5" });
@@ -893,14 +906,20 @@ async function testConditionsAndLogpoints(ctx) {
   const fbpRes = await c.request("setFunctionBreakpoints", {
     breakpoints: [{ name: "add", condition: "a == 2 && b == 3" }],
   });
-  check("conditional function breakpoint verifies", Boolean(firstBp(fbpRes) && firstBp(fbpRes).verified), JSON.stringify(fbpRes.body));
+  check("conditional function breakpoint verifies", isVerifiedBp(fbpRes), JSON.stringify(fbpRes.body));
   ctx.runCaller();
   const stoppedFbp = await waitEvent(c, "stopped", 15000);
   check("conditional function breakpoint stops when condition holds", stoppedWithReason(stoppedFbp, "function breakpoint"), JSON.stringify(stoppedFbp));
   await c.request("setFunctionBreakpoints", { breakpoints: [] });
   await c.request("continue", { threadId: 1 });
   await waitFor(() => ctx.out.includes("Result = 50"), 10000);
+}
 
+async function testConditionsAndLogpoints(ctx) {
+  const target = ctx.fixLine("DAP_STEP_INTO_TARGET");
+  await testInvalidBpClauses(ctx, target);
+  await testFalseConditionAndLogpoint(ctx, target);
+  await testMatchingCondAndFuncBp(ctx, target);
   await checkMemoryCleanAfterEval(ctx);
 }
 
