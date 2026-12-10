@@ -18,12 +18,18 @@
 #ifdef _WIN32
 #include <io.h>
 namespace {
-bool stream_is_tty(FILE* fp) { return _isatty(_fileno(fp)) != 0; }
+bool stream_is_tty(FILE* fp) {
+  int fd = _fileno(fp);
+  return fd >= 0 && _isatty(fd) != 0;
+}
 }  // namespace
 #else
 #include <unistd.h>
 namespace {
-bool stream_is_tty(FILE* fp) { return ::isatty(::fileno(fp)) != 0; }
+bool stream_is_tty(FILE* fp) {
+  int fd = ::fileno(fp);
+  return fd >= 0 && ::isatty(fd) != 0;
+}
 }  // namespace
 #endif
 

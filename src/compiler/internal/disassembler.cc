@@ -367,7 +367,7 @@ static std::string function_sig_string(program_t* prog, int idx) {
   auto end = &buf[sizeof(buf) - 1];
   std::string out;
 
-  auto funp = prog->function_table[idx];
+  const auto& funp = prog->function_table[idx];
   auto funflags = prog->function_flags[prog->last_inherited + idx];
 
   buf[0] = '\0';
@@ -474,7 +474,7 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
           fprintf(sink.f, "\n;; Function: %s\n", sig.c_str());
         }
         if (sink.fns) {
-          sink.fns->push_back({{"sig", sig},
+          sink.fns->push_back({{"sig", std::move(sig)},
                                {"name", func_name},
                                {"instructions", nlohmann::json::array()}});
           sink.cur = &sink.fns->back()["instructions"];
@@ -1146,7 +1146,7 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         }
 
         nlohmann::json swrow;
-        if (sink.fns) {
+        if (sink.fns && sink.cur != nullptr) {
           swrow = {{"a", iaddr}, {"m", "switch"}, {"cases", nlohmann::json::array()}};
           if (sink.src_line > 0 && sink.src_file != nullptr) {
             swrow["f"] = sink.src_file;
@@ -1158,12 +1158,12 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
           fprintf(sink.f, "      type: %02x table: %04x-%04x deflt: %04x\n",
                   static_cast<unsigned>(ttype), tstart, tend, addr + def);
         }
-        if (sink.fns) {
+        if (sink.fns && sink.cur != nullptr) {
           swrow["type"] = ttype;
           swrow["tstart"] = tstart;
           swrow["tend"] = tend;
           swrow["deflt"] = addr + def;
-          sink.cur->push_back(swrow);
+          sink.cur->push_back(std::move(swrow));
         }
         if (sink.flat_rows) {
           DisasmRow row;
@@ -1328,7 +1328,7 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
           row["f"] = sink.src_file;
           row["l"] = sink.src_line;
         }
-        sink.cur->push_back(row);
+        sink.cur->push_back(std::move(row));
       }
       if (sink.flat_rows) {
         while (p > tmp && *(p - 1) == ' ') {
@@ -1451,7 +1451,7 @@ static nlohmann::json prog_details_json(program_t* prog, int flags) {
     if (!fns.empty() && fns[0]["name"] == "" && fns[0]["instructions"].empty()) {
       fns.erase(fns.begin());
     }
-    p["functions"] = fns;
+    p["functions"] = std::move(fns);
   }
 
   if ((flags & 2) && prog->line_info != nullptr && prog->file_info != nullptr) {
@@ -1532,7 +1532,7 @@ nlohmann::json dump_prog_json(program_t* prog, int flags) {
       e["def_args"] = r.def_args;
       if (!r.defmap.empty()) e["defmap"] = r.defmap;
     }
-    j["functions_table"].push_back(e);
+    j["functions_table"].push_back(std::move(e));
   }
 
   j["programs"] = nlohmann::json::array();

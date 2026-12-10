@@ -450,13 +450,13 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
         int id = next_bp_id++;
         res_bps.push_back({{"id", id}, {"line", b["line"]}, {"verified", true}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "setFunctionBreakpoints") {
       nlohmann::json res_bps = nlohmann::json::array();
       for (size_t i = 0; i < args["breakpoints"].size(); ++i) {
         res_bps.push_back({{"id", next_bp_id++}, {"verified", false}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "pause") {
       MockDapServer::send_resp(fd, req, true, {});
       MockDapServer::send_event(fd, "stopped", {{"reason", "pause"}, {"threadId", 1}});
@@ -604,10 +604,12 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
   EXPECT_TRUE(session.execute_command("layout split"));
   EXPECT_EQ(session.layout(), lpcdbg::LayoutMode::Split);
   EXPECT_TRUE(session.execute_command("si"));
+  ASSERT_NE(session.current_frame(), nullptr);
   EXPECT_EQ(session.current_frame()->ip_ref, "0x14000001b");
 
   // `ni` steps over at instruction granularity cleanly.
   EXPECT_TRUE(session.execute_command("ni"));
+  ASSERT_NE(session.current_frame(), nullptr);
   EXPECT_EQ(session.current_frame()->ip_ref, "0x14000001d");
 
   // Empty line repeats `ni` -> sends next(instruction) again without error.
@@ -647,7 +649,7 @@ TEST(DebugSessionTest, LocalRootCanonicalizesPathsAndGutterMarkers) {
       for (const auto& b : req["arguments"]["breakpoints"]) {
         res_bps.push_back({{"id", 1}, {"line", b["line"]}, {"verified", true}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "pause") {
       MockDapServer::send_resp(fd, req, true, {});
       MockDapServer::send_event(fd, "stopped", {{"reason", "pause"}, {"threadId", 1}});
@@ -795,11 +797,11 @@ TEST(DebugSessionTest, CanonicalBreakpointsFuncStopsAndFifoEvents) {
         active_bp_ids.push_back(id);
         res_bps.push_back({{"id", id}, {"line", b["line"]}, {"verified", false}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "setFunctionBreakpoints") {
       nlohmann::json res_bps = nlohmann::json::array();
       res_bps.push_back({{"id", 77}, {"verified", true}});
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "source") {
       ++source_calls;
       const char* content = (src_version.load() == 1)
@@ -949,7 +951,7 @@ TEST(DebugSessionTest, AdversarialJsonSanitizerAndBoundarySafety) {
       for (int i = 1; i <= 1020; ++i) {
         big += "int v" + std::to_string(i) + " = " + std::to_string(i) + ";\n";
       }
-      MockDapServer::send_resp(fd, req, true, {{"content", big}});
+      MockDapServer::send_resp(fd, req, true, {{"content", std::move(big)}});
     } else {
       MockDapServer::send_resp(fd, req, true, {});
     }
@@ -1014,7 +1016,7 @@ TEST(DebugSessionTest, BreakpointRejectionSetVarFallthroughAndEmptyFileList) {
           res_bps.push_back({{"id", id++}, {"line", line}, {"verified", false}});
         }
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "pause") {
       MockDapServer::send_resp(fd, req, true, {});
       MockDapServer::send_event(fd, "stopped", {{"reason", "pause"}, {"threadId", 1}});
@@ -1039,7 +1041,7 @@ TEST(DebugSessionTest, BreakpointRejectionSetVarFallthroughAndEmptyFileList) {
       if (vref == 10 && vname == "arg1") {
         MockDapServer::send_resp(fd, req, false, nullptr, "no such variable: " + vname);
       } else if (vref == 20 && vname == "arg1") {
-        MockDapServer::send_resp(fd, req, true, {{"value", val}, {"type", "int"}});
+        MockDapServer::send_resp(fd, req, true, {{"value", std::move(val)}, {"type", "int"}});
       } else {
         MockDapServer::send_resp(fd, req, false, nullptr, "variable is read-only");
       }
@@ -1215,7 +1217,7 @@ TEST(DebugSessionTest, StoppedBurstCoalescedAndHitIdBoundsSafe) {
         // Omit "id" so local LineBp::dap_id stays 0.
         res_bps.push_back({{"line", b.value("line", 1)}, {"verified", false}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "stackTrace") {
       ++stack_calls;
       MockDapServer::send_resp(
@@ -1317,8 +1319,9 @@ TEST(DebugSessionTest, DevNullStdinExitsCleanlyWithoutSpin) {
 
   int devnull = ::open("/dev/null", O_RDONLY);
   ASSERT_GE(devnull, 0);
-  ASSERT_GE(::dup2(devnull, STDIN_FILENO), 0);
+  int dup_rc = ::dup2(devnull, STDIN_FILENO);
   ::close(devnull);
+  ASSERT_GE(dup_rc, 0);
 
   int rc = lpcdbg::run_batch_or_pipe(session, {"files /"}, "", false, true);
   EXPECT_EQ(rc, 0);
@@ -1389,7 +1392,7 @@ TEST(DebugSessionTest, BreakpointBurstCoalescesSourceFetchAndLogCapsNewlines) {
         bp_ids.push_back(id);
         res_bps.push_back({{"id", id}, {"line", b.value("line", 1)}, {"verified", false}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "source") {
       ++source_calls;
       MockDapServer::send_resp(fd, req, true, {{"content", "int a;\nint b;\nint c;\nint d;\n"}});
@@ -1420,7 +1423,7 @@ TEST(DebugSessionTest, BreakpointBurstCoalescesSourceFetchAndLogCapsNewlines) {
       for (int i = 0; i < 2500; ++i) {
         flood += "x\n";
       }
-      MockDapServer::send_event(fd, "output", {{"category", "console"}, {"output", flood}});
+      MockDapServer::send_event(fd, "output", {{"category", "console"}, {"output", std::move(flood)}});
       MockDapServer::send_resp(fd, req, true, {{"result", "1"}, {"type", "int"}});
     } else {
       MockDapServer::send_resp(fd, req, true, {});
@@ -1471,29 +1474,29 @@ TEST(DebugSessionTest, BreakpointClausesIfHitLogAndRunningEvalWork) {
 
   MockDapServer server([&](const nlohmann::json& req, SockFd fd) {
     std::string cmd = req.value("command", "");
-    const auto args = req.value("arguments", nlohmann::json::object());
+    auto args = req.value("arguments", nlohmann::json::object());
     if (cmd == "initialize" || cmd == "attach" || cmd == "configurationDone") {
       MockDapServer::send_resp(fd, req, true, {});
       if (cmd == "attach") MockDapServer::send_event(fd, "initialized", {});
     } else if (cmd == "threads") {
       MockDapServer::send_resp(fd, req, true, {{"threads", {{{"id", 1}, {"name", "LPC"}}}}});
     } else if (cmd == "setBreakpoints") {
-      sent_line_bps.push_back(args);
       nlohmann::json res_bps = nlohmann::json::array();
       int id = 1;
       for (const auto& b : args["breakpoints"]) {
         res_bps.push_back({{"id", id++}, {"line", b.value("line", 1)}, {"verified", true}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      sent_line_bps.push_back(std::move(args));
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "setFunctionBreakpoints") {
-      sent_func_bps.push_back(args);
       nlohmann::json res_bps = nlohmann::json::array();
       int id = 100;
       for (const auto& b : args["breakpoints"]) {
         (void)b;
         res_bps.push_back({{"id", id++}, {"verified", true}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      sent_func_bps.push_back(std::move(args));
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "fluffos/eval") {
       saw_fluffos_eval.store(true);
       MockDapServer::send_resp(fd, req, true,
@@ -1519,7 +1522,7 @@ TEST(DebugSessionTest, BreakpointClausesIfHitLogAndRunningEvalWork) {
                        {"type", "int"},
                        {"variablesReference", 0}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"variables", arr}});
+      MockDapServer::send_resp(fd, req, true, {{"variables", std::move(arr)}});
     } else if (cmd == "stackTrace") {
       if (vars_mode.load() == 2) {
         MockDapServer::send_resp(fd, req, true, {{"stackFrames", nlohmann::json::array()}});

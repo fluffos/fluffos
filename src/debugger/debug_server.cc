@@ -269,8 +269,7 @@ bool step_pc_same_baseline_slow() {
   s.step_run_prog = current_prog;
   s.step_run_lo = current_prog->program + run_start;
   s.step_run_hi = current_prog->program + run_end;
-  s.step_run_same_baseline =
-      (line == s.step_line && (!file ? s.step_file.empty() : s.step_file == file));
+  s.step_run_same_baseline = (line == s.step_line && s.step_file == file);
   return s.step_run_same_baseline;
 }
 
@@ -816,7 +815,7 @@ void on_client_closed(struct bufferevent* bev) {
     return;
   }
   bool const was_authed = s.authed || s.ever_authed;
-  std::string const peer = s.client_addr;
+  std::string const peer = std::move(s.client_addr);
   s.client = nullptr;
   s.ever_authed = false;
   s.client_addr.clear();

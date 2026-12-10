@@ -118,7 +118,7 @@ void backend_dispose_tick_event(TickEvent* event) {
 }
 
 TickEvent* add_gametick_event(int delay_ticks, TickEvent::callback_type callback) {
-  auto* event = new TickEvent(callback);
+  auto* event = new TickEvent(std::move(callback));
   g_tick_queue.insert(TickQueue::value_type(g_current_gametick + delay_ticks, event));
   return event;
 }

@@ -674,7 +674,7 @@ vm::Value f_unique_mapping(vm::EfunArgs& f, array_t* v, vm::Arg /* the callback 
   vm::Value m = vm::Value::refed(allocate_mapping(0));
   for (auto& item : result) {
     auto key = item.first;
-    auto values = item.second;
+    const auto& values = item.second;
 
     // find_for_insert/allocate_empty_array may error() on the size
     // limits; `m` releases the partial mapping and the scope guard above

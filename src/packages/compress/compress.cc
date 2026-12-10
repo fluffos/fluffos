@@ -9,6 +9,7 @@
 
 #include <zlib.h>
 
+#include <cerrno>
 #include <memory>
 #include <string>
 
@@ -102,11 +103,15 @@ vm::Value f_compress_file(vm::EfunArgs&, vm::StringArg input, std::optional<vm::
   if (!ok) {
     debug_message("compress_file: failed to compress /%s into /%s.\n", real_input_file,
                   output_file);
-    unlink(output_file);
+    if (unlink(output_file) != 0 && errno != ENOENT) {
+      debug_perror("compress_file: unlink", output_file);
+    }
     return 0;
   }
 
-  unlink(real_input_file);
+  if (unlink(real_input_file) != 0 && errno != ENOENT) {
+    debug_perror("compress_file: unlink", real_input_file);
+  }
 
   return 1;
 }
@@ -194,11 +199,15 @@ vm::Value f_uncompress_file(vm::EfunArgs&, vm::StringArg input,
   if (!ok) {
     debug_message("uncompress_file: failed to decompress /%s into /%s.\n", real_input_file,
                   output_file);
-    unlink(output_file);
+    if (unlink(output_file) != 0 && errno != ENOENT) {
+      debug_perror("uncompress_file: unlink", output_file);
+    }
     return 0;
   }
 
-  unlink(real_input_file);
+  if (unlink(real_input_file) != 0 && errno != ENOENT) {
+    debug_perror("uncompress_file: unlink", real_input_file);
+  }
 
   return 1;
 }

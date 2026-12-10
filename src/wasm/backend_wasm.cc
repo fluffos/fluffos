@@ -62,7 +62,7 @@ void call_walltime_events() {
 // Schedule a wall-clock event; runs from wasm_backend_advance().
 TickEvent* add_walltime_event(std::chrono::milliseconds delay_msecs,
                               TickEvent::callback_type callback) {
-  auto* event = new TickEvent(callback);
+  auto* event = new TickEvent(std::move(callback));
   g_wall_queue.insert(WallQueue::value_type(s_now_ms + delay_msecs.count(), event));
   return event;
 }
@@ -84,7 +84,7 @@ TickEvent* add_loop_yield_event(TickEvent::callback_type callback) {
    * no-millisecond-floor guarantee. Throughput here is one drain batch per
    * host advance, so the host's call rate is the ceiling (see the delay
    * wasm_backend_advance() returns, which the host is expected to honour). */
-  return add_walltime_event(std::chrono::milliseconds(1), callback);
+  return add_walltime_event(std::chrono::milliseconds(1), std::move(callback));
 }
 
 int clear_walltime_events() {

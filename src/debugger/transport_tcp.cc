@@ -211,9 +211,11 @@ void on_read(struct bufferevent* bev, void* /*ctx*/) {
       close_client_now();
       return;
     }
-    if (s.client == bev && s.pending_close &&
-        (s.force_close || evbuffer_get_length(bufferevent_get_output(bev)) == 0)) {
-      close_client_now();
+    if (s.client == bev && s.pending_close) {
+      struct evbuffer* out = bufferevent_get_output(bev);
+      if (s.force_close || !out || evbuffer_get_length(out) == 0) {
+        close_client_now();
+      }
     }
   } catch (...) {
     close_client_now();
@@ -223,9 +225,11 @@ void on_read(struct bufferevent* bev, void* /*ctx*/) {
 void on_write(struct bufferevent* bev, void* /*ctx*/) {
   try {
     auto& s = g_session;
-    if (bev == s.client && s.pending_close &&
-        (s.force_close || evbuffer_get_length(bufferevent_get_output(bev)) == 0)) {
-      close_client_now();
+    if (bev == s.client && s.pending_close) {
+      struct evbuffer* out = bufferevent_get_output(bev);
+      if (s.force_close || !out || evbuffer_get_length(out) == 0) {
+        close_client_now();
+      }
     }
   } catch (...) {
     close_client_now();
@@ -472,7 +476,7 @@ bool raw_frame_feed(std::string& buf, RawFrameState& state, const char* data, si
     }
 
     size_t const body_off = hdr_end + 4;
-    if (rem.size() - body_off < length) {
+    if (rem.size() < body_off || rem.size() - body_off < length) {
       state.have_hdr = true;
       state.body_off = body_off;
       state.body_len = length;
@@ -589,9 +593,14 @@ void transport_shutdown() {
     struct evbuffer* out = bufferevent_get_output(s.client);
     evutil_socket_t fd = bufferevent_getfd(s.client);
     if (out && evbuffer_get_length(out) > 0 && fd != -1) {
-      evbuffer_unfreeze(out, 1);
-      evbuffer_write(out, fd);
-      evbuffer_freeze(out, 1);
+      if (evbuffer_unfreeze(out, 1) == 0) {
+        if (evbuffer_write(out, fd) < 0) {
+          debug_message("Debugger: evbuffer_write() during shutdown failed.\n");
+        }
+        if (evbuffer_freeze(out, 1) != 0) {
+          debug_message("Debugger: evbuffer_freeze() during shutdown failed.\n");
+        }
+      }
     }
     bufferevent_setcb(s.client, nullptr, nullptr, nullptr, nullptr);
     bufferevent_free(s.client);
@@ -615,8 +624,8 @@ void transport_shutdown() {
 
 void transport_pump() {
   auto& s = g_session;
-  if (s.base) {
-    event_base_loop(s.base, EVLOOP_NONBLOCK);
+  if (s.base && event_base_loop(s.base, EVLOOP_NONBLOCK) < 0) {
+    debug_message("Debugger: event_base_loop(EVLOOP_NONBLOCK) failed.\n");
   }
 }
 
@@ -633,8 +642,8 @@ bool transport_wait() {
   }
   // Blocks until the next event on the PRIVATE base; tick_ev bounds the wait.
   int const rc = event_base_loop(s.base, EVLOOP_ONCE);
-  if (s.tick_ev) {
-    event_del(s.tick_ev);
+  if (s.tick_ev && event_del(s.tick_ev) != 0) {
+    debug_message("Debugger: event_del(tick_ev) failed.\n");
   }
   return rc >= 0;
 }
@@ -659,6 +668,10 @@ void transport_send(const djson& msg) {
     return;
   }
   struct evbuffer* out = bufferevent_get_output(s.client);
+  if (!out) {
+    transport_kill_client(false);
+    return;
+  }
   if (evbuffer_get_length(out) + static_cast<size_t>(hdr_len) + json.size() > kMaxOutqBytes) {
     debug_message("Debugger: client is not reading its responses (%zu bytes queued); closing.\n",
                   evbuffer_get_length(out));
@@ -666,18 +679,31 @@ void transport_send(const djson& msg) {
     return;
   }
   if (json.size() >= 4096) {
-    evbuffer_add(out, hdr, static_cast<size_t>(hdr_len));
+    if (evbuffer_add(out, hdr, static_cast<size_t>(hdr_len)) != 0) {
+      debug_message("Debugger: failed to queue DAP header; closing client.\n");
+      transport_kill_client(false);
+      return;
+    }
     auto* owned = new std::string(std::move(json));
     if (evbuffer_add_reference(
             out, owned->data(), owned->size(),
             [](const void*, size_t, void* extra) { delete static_cast<std::string*>(extra); },
             owned) != 0) {
-      bufferevent_write(s.client, owned->data(), owned->size());
+      int const wrc = bufferevent_write(s.client, owned->data(), owned->size());
       delete owned;
+      if (wrc != 0) {
+        debug_message("Debugger: failed to queue DAP payload; closing client.\n");
+        transport_kill_client(false);
+        return;
+      }
     }
   } else {
-    bufferevent_write(s.client, hdr, static_cast<size_t>(hdr_len));
-    bufferevent_write(s.client, json.data(), json.size());
+    if (bufferevent_write(s.client, hdr, static_cast<size_t>(hdr_len)) != 0 ||
+        bufferevent_write(s.client, json.data(), json.size()) != 0) {
+      debug_message("Debugger: failed to queue DAP response; closing client.\n");
+      transport_kill_client(false);
+      return;
+    }
   }
 }
 
@@ -688,26 +714,35 @@ void transport_kill_client(bool flush) {
   }
   struct evbuffer* out = bufferevent_get_output(s.client);
   bool const was_pending = s.pending_close;
-  if (flush && evbuffer_get_length(out) > 0) {
+  if (flush && out && evbuffer_get_length(out) > 0) {
     s.pending_close = true;
     if (!was_pending) {
       s.pending_close_since_ms = monotonic_ms();
     }
-    bufferevent_disable(s.client, EV_READ);
+    if (bufferevent_disable(s.client, EV_READ) != 0) {
+      debug_message("Debugger: bufferevent_disable(EV_READ) failed.\n");
+    }
     return;
   }
   if (s.in_transport_callback) {
-    if (!flush) {
-      evbuffer_unfreeze(out, 1);
-      evbuffer_drain(out, evbuffer_get_length(out));
-      evbuffer_freeze(out, 1);
+    if (!flush && out) {
+      if (evbuffer_unfreeze(out, 1) == 0) {
+        if (evbuffer_drain(out, evbuffer_get_length(out)) != 0) {
+          debug_message("Debugger: evbuffer_drain() failed.\n");
+        }
+        if (evbuffer_freeze(out, 1) != 0) {
+          debug_message("Debugger: evbuffer_freeze() failed.\n");
+        }
+      }
       s.force_close = true;
     }
     s.pending_close = true;
     if (!was_pending) {
       s.pending_close_since_ms = monotonic_ms();
     }
-    bufferevent_disable(s.client, EV_READ);
+    if (bufferevent_disable(s.client, EV_READ) != 0) {
+      debug_message("Debugger: bufferevent_disable(EV_READ) failed.\n");
+    }
     return;
   }
   close_client_now();

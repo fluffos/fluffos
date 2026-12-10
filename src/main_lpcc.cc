@@ -129,7 +129,7 @@ static int lpcc_main(int argc, char** argv) {
     if (files.empty()) {
       std::string line;
       while (std::getline(std::cin, line)) {
-        if (!line.empty()) files.push_back(line);
+        if (!line.empty()) files.push_back(std::move(line));
       }
     }
     int failed = 0;
@@ -260,8 +260,10 @@ static int lpcc_main(int argc, char** argv) {
     for (int i = 0; i < static_cast<int>(obj->prog->num_strings); i++) {
       strs.push_back(obj->prog->strings[i]);
     }
-    nlohmann::json envelope = {
-        {"fluffos_lpcc", 1}, {"stage", "files"}, {"segments", seg}, {"strings", strs}};
+    nlohmann::json envelope = {{"fluffos_lpcc", 1},
+                               {"stage", "files"},
+                               {"segments", std::move(seg)},
+                               {"strings", std::move(strs)}};
     // LPC strings are arbitrary bytes; replace invalid UTF-8 instead of throwing.
     printf("%s\n",
            envelope.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).c_str());

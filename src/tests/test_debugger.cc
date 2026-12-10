@@ -321,14 +321,15 @@ TEST_F(DebuggerTest, BreakpointHitShouldStopEvaluatesHitConditions) {
   // canonical-path key) so later inserts elsewhere in s.bps can never
   // reallocate -- and thus never invalidate -- an earlier bp's storage.
   auto make_bp = [&](const std::string& cond) -> int {
+    int const id = s.next_bp_id++;
     dbg::SrcBp bp;
-    bp.id = s.next_bp_id++;
+    bp.id = id;
     bp.hit_condition = cond;
     bp.hit_condition_valid = true;
-    auto& list = s.bps["dbgtest/hitcount_probe_" + std::to_string(bp.id)];
-    list.push_back(bp);
-    s.bp_by_id[bp.id] = &list.back();
-    return bp.id;
+    auto& list = s.bps["dbgtest/hitcount_probe_" + std::to_string(id)];
+    list.push_back(std::move(bp));
+    s.bp_by_id[id] = &list.back();
+    return id;
   };
 
   auto hits = [&](int id, int n) {
@@ -372,6 +373,11 @@ TEST_F(DebuggerTest, ProgramFreeInvalidatesItsBreakpointAddresses) {
   // covered by SetBreakpointsResolvesExactAndSnapsToNextCodeLine above.
   program_t* prog = compile_file("int bump() { return 1 + 1; }", "dbgtest_freeme_bare");
   ASSERT_NE(prog, nullptr);
+  DEFER {
+    if (prog) {
+      deallocate_program(prog);
+    }
+  };
 
   // Populate the address table the way set_breakpoints_request() would.
   char* addr = prog->program;
@@ -383,6 +389,7 @@ TEST_F(DebuggerTest, ProgramFreeInvalidatesItsBreakpointAddresses) {
   // deallocate_program(), not free_prog() (no owner holds a counted ref).
   // This exercises the real hook wired into program.cc, not a direct call.
   deallocate_program(prog);
+  prog = nullptr;
 
   EXPECT_TRUE(dbg::g_session.bp_addrs.empty())
       << "addresses into a freed program must not remain in the live lookup table";
@@ -662,6 +669,7 @@ TEST_F(DebuggerTest, LocalNamesAreCapturedWhenEnabled) {
   CONFIG_INT(__RC_DEBUGGER_PORT__) = saved_port;
 
   ASSERT_NE(prog, nullptr);
+  DEFER { deallocate_program(prog); };
   function_t* fn = find_function(prog, "add");
   ASSERT_NE(fn, nullptr);
   ASSERT_EQ(fn->num_arg, 2);
@@ -671,8 +679,6 @@ TEST_F(DebuggerTest, LocalNamesAreCapturedWhenEnabled) {
   EXPECT_EQ(local_name_str(prog, fn, 0), "first");
   EXPECT_EQ(local_name_str(prog, fn, 1), "second");
   EXPECT_EQ(local_name_str(prog, fn, 2), "total");
-
-  deallocate_program(prog);
 }
 
 // The feature's whole point is zero behavior/cost change when unused:
@@ -688,11 +694,11 @@ TEST_F(DebuggerTest, LocalNamesNotCapturedWhenDebuggerPortIsZero) {
   CONFIG_INT(__RC_DEBUGGER_PORT__) = saved_port;
 
   ASSERT_NE(prog, nullptr);
+  DEFER { deallocate_program(prog); };
   ASSERT_GT(prog->num_functions_defined, 0);
   for (int i = 0; i < prog->num_functions_defined; i++) {
     EXPECT_EQ(names_of(prog, &prog->function_table[i]), nullptr);
   }
-  deallocate_program(prog);
 }
 
 // Capturing names must not change the compiled program: the names live in the
@@ -703,11 +709,17 @@ TEST_F(DebuggerTest, LocalNamesLeaveTheCompiledProgramUnchanged) {
   const char* src =
       "string greet(string who, int times) { string out = \"\"; int i;\n"
       "  for (i = 0; i < times; i++) out += \"hi \" + who; return out; }\n";
+  program_t* off = nullptr;
+  program_t* on = nullptr;
+  DEFER {
+    if (on) deallocate_program(on);
+    if (off) deallocate_program(off);
+  };
   auto saved_port = CONFIG_INT(__RC_DEBUGGER_PORT__);
   CONFIG_INT(__RC_DEBUGGER_PORT__) = 0;
-  program_t* off = compile_file(src, "dbgtest_names_identity");
+  off = compile_file(src, "dbgtest_names_identity");
   CONFIG_INT(__RC_DEBUGGER_PORT__) = 47111;
-  program_t* on = compile_file(src, "dbgtest_names_identity");
+  on = compile_file(src, "dbgtest_names_identity");
   CONFIG_INT(__RC_DEBUGGER_PORT__) = saved_port;
 
   ASSERT_NE(off, nullptr);
@@ -723,8 +735,6 @@ TEST_F(DebuggerTest, LocalNamesLeaveTheCompiledProgramUnchanged) {
   }
   ASSERT_EQ(off->program_size, on->program_size);
   EXPECT_EQ(memcmp(off->program, on->program, off->program_size), 0);
-  deallocate_program(off);
-  deallocate_program(on);
 }
 
 // Scoping caveat pinned by DESIGN.md §9's "Scoping honesty" note: a local
@@ -755,6 +765,7 @@ TEST_F(DebuggerTest, LocalNamesLeaveGapForScopedOutLoopVariable) {
   CONFIG_INT(__RC_DEBUGGER_PORT__) = saved_port;
 
   ASSERT_NE(prog, nullptr);
+  DEFER { deallocate_program(prog); };
   function_t* fn = find_function(prog, "scoped");
   ASSERT_NE(fn, nullptr);
   ASSERT_NE(names_of(prog, fn), nullptr);
@@ -770,8 +781,6 @@ TEST_F(DebuggerTest, LocalNamesLeaveGapForScopedOutLoopVariable) {
   }
   EXPECT_TRUE(found_after) << "a local declared after the closed for-loop scope must still "
                               "resolve, even though the loop variable's slot does not";
-
-  deallocate_program(prog);
 }
 
 namespace {
@@ -2162,6 +2171,14 @@ TEST_F(DebuggerTest, ProgramFreedEmitsUnverifiedBreakpointChangedEvent) {
   ASSERT_NE(prog, nullptr);
 
   auto& s = dbg::g_session;
+  DEFER {
+    if (prog) {
+      deallocate_program(prog);
+    }
+    s.outq.clear();
+    s.attached = false;
+    dbg::update_flags();
+  };
   s.attached = true;
   dbg::djson resp = dbg::set_breakpoints_request(
       {{"source", {{"path", "/dbgtest_unverify_on_free"}}},
@@ -2176,6 +2193,7 @@ TEST_F(DebuggerTest, ProgramFreedEmitsUnverifiedBreakpointChangedEvent) {
 
   s.outq.clear();
   deallocate_program(prog);
+  prog = nullptr;
 
   bool saw_unverified = false;
   for (const auto& txt : s.outq) {
@@ -2265,15 +2283,28 @@ TEST_F(DebuggerTest, DebuggerTickPreservesPendingCloseWithinTimeoutAndCapsIt) {
   struct event_base* tmp_base = event_base_new();
   ASSERT_NE(tmp_base, nullptr);
   evutil_socket_t pair[2] = {-1, -1};
+  DEFER {
+    if (s.client) {
+      bufferevent_free(static_cast<struct bufferevent*>(s.client));
+      s.client = nullptr;
+    }
+    for (evutil_socket_t fd : pair) {
+      if (fd != -1) {
+        evutil_closesocket(fd);
+      }
+    }
+    event_base_free(tmp_base);
+  };
 #ifdef _WIN32
   ASSERT_EQ(evutil_socketpair(AF_INET, SOCK_STREAM, 0, pair), 0);
 #else
   ASSERT_EQ(evutil_socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
 #endif
-  evutil_make_socket_nonblocking(pair[0]);
-  evutil_make_socket_nonblocking(pair[1]);
+  ASSERT_EQ(evutil_make_socket_nonblocking(pair[0]), 0);
+  ASSERT_EQ(evutil_make_socket_nonblocking(pair[1]), 0);
   struct bufferevent* bev = bufferevent_socket_new(tmp_base, pair[0], BEV_OPT_CLOSE_ON_FREE);
   ASSERT_NE(bev, nullptr);
+  pair[0] = -1;
 
   s.client = bev;
   s.authed = false;
@@ -2290,9 +2321,6 @@ TEST_F(DebuggerTest, DebuggerTickPreservesPendingCloseWithinTimeoutAndCapsIt) {
   dbg::debugger_tick();
   EXPECT_EQ(s.client, nullptr) << "unresponsive pending_close must be reaped after deadline";
   EXPECT_FALSE(s.pending_close);
-
-  evutil_closesocket(pair[1]);
-  event_base_free(tmp_base);
 }
 
 TEST_F(DebuggerTest, ShadowedGlobalsResolveToDerivedInHoverAndSetVariable) {
@@ -2980,15 +3008,33 @@ TEST_F(DebuggerTest, TransportOverflowDrainAndPendingCloseGuard) {
   struct event_base* tmp_base = event_base_new();
   ASSERT_NE(tmp_base, nullptr);
   evutil_socket_t pair[2] = {-1, -1};
+  DEFER {
+    s.in_transport_callback = false;
+    s.attached = false;
+    s.authed = false;
+    s.pending_close = false;
+    s.force_close = false;
+    if (s.client) {
+      bufferevent_free(static_cast<struct bufferevent*>(s.client));
+      s.client = nullptr;
+    }
+    for (evutil_socket_t fd : pair) {
+      if (fd != -1) {
+        evutil_closesocket(fd);
+      }
+    }
+    event_base_free(tmp_base);
+  };
 #ifdef _WIN32
   ASSERT_EQ(evutil_socketpair(AF_INET, SOCK_STREAM, 0, pair), 0);
 #else
   ASSERT_EQ(evutil_socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
 #endif
-  evutil_make_socket_nonblocking(pair[0]);
-  evutil_make_socket_nonblocking(pair[1]);
+  ASSERT_EQ(evutil_make_socket_nonblocking(pair[0]), 0);
+  ASSERT_EQ(evutil_make_socket_nonblocking(pair[1]), 0);
   struct bufferevent* bev = bufferevent_socket_new(tmp_base, pair[0], BEV_OPT_CLOSE_ON_FREE);
   ASSERT_NE(bev, nullptr);
+  pair[0] = -1;
 
   s.client = bev;
   s.authed = true;
@@ -2996,7 +3042,7 @@ TEST_F(DebuggerTest, TransportOverflowDrainAndPendingCloseGuard) {
   s.pending_close = false;
   s.force_close = false;
 
-  bufferevent_write(bev, "stale-payload", 13);
+  ASSERT_EQ(bufferevent_write(bev, "stale-payload", 13), 0);
   ASSERT_EQ(evbuffer_get_length(bufferevent_get_output(bev)), 13u);
 
   s.in_transport_callback = true;
@@ -3019,7 +3065,7 @@ TEST_F(DebuggerTest, TransportOverflowDrainAndPendingCloseGuard) {
   // Re-buffer bytes and verify transport_shutdown() flushes across the socket via unfreeze.
   s.pending_close = false;
   s.force_close = false;
-  bufferevent_write(bev, "bye", 3);
+  ASSERT_EQ(bufferevent_write(bev, "bye", 3), 0);
   dbg::transport_shutdown();
   EXPECT_EQ(s.client, nullptr);
 
@@ -3041,13 +3087,6 @@ TEST_F(DebuggerTest, TransportOverflowDrainAndPendingCloseGuard) {
   int const got = recv(pair[1], rbuf, sizeof(rbuf), 0);
   EXPECT_EQ(got, 3);
   EXPECT_EQ(std::string(rbuf, got > 0 ? static_cast<size_t>(got) : 0), "bye");
-
-  s.attached = false;
-  s.authed = false;
-  s.pending_close = false;
-  s.force_close = false;
-  evutil_closesocket(pair[1]);
-  event_base_free(tmp_base);
 }
 
 namespace {
@@ -3174,9 +3213,9 @@ TEST_F(DebuggerTest, BreakpointCapsAndCompilerHardening) {
   dbg::djson sb = dbg::set_breakpoints_request(
       {{"source", {{"path", "/dbgtest_bp_expr_caps"}}},
        {"breakpoints", dbg::djson::array({
-                           {{"line", 2}, {"hitCondition", too_long_hit}},
+                           {{"line", 2}, {"hitCondition", std::move(too_long_hit)}},
                            {{"line", 2}, {"condition", too_long_cond}},
-                           {{"line", 2}, {"logMessage", too_long_log}},
+                           {{"line", 2}, {"logMessage", std::move(too_long_log)}},
                            {{"line", 2}, {"condition", "1 = 2"}},
                            {{"line", 2}, {"logMessage", "{1"}},
                        })}});
@@ -3193,8 +3232,8 @@ TEST_F(DebuggerTest, BreakpointCapsAndCompilerHardening) {
   EXPECT_TRUE(dbg::g_session.bp_addrs.empty());
 
   dbg::djson sfb = dbg::set_function_breakpoints_request(
-      {{"breakpoints", dbg::djson::array({{{"name", too_long_fn}},
-                                          {{"name", "bump"}, {"condition", too_long_cond}},
+      {{"breakpoints", dbg::djson::array({{{"name", std::move(too_long_fn)}},
+                                          {{"name", "bump"}, {"condition", std::move(too_long_cond)}},
                                           {{"name", "::bump"}},
                                           {{"name", "/::bump"}}})}});
   ASSERT_EQ(sfb["breakpoints"].size(), 4u);
@@ -3349,7 +3388,9 @@ TEST_F(DebuggerTest, BreakpointCapsAndCompilerHardening) {
           "#pragma no_warnings\n"
           "int " +
           std::string(65536, 'a') + ";\n";
-      (void)compile_file(ovl_unwind_src, "__dbgtest_yylmax_unwind");
+      if (program_t* ovl_p = compile_file(ovl_unwind_src, "__dbgtest_yylmax_unwind")) {
+        free_prog(&ovl_p);
+      }
     } catch (...) {
       restore_context(&econ);
       eval_note_caught_error();
@@ -3394,6 +3435,9 @@ TEST_F(DebuggerTest, BreakpointCapsAndCompilerHardening) {
     many_strings += "0 }); }\n";
     program_t* too_many = compile_file(many_strings, "__dbgtest_too_many_strings");
     EXPECT_EQ(too_many, nullptr);
+    if (too_many) {
+      free_prog(&too_many);
+    }
     bool saw_too_many_diag = false;
     for (const auto& d : compiler_diags) {
       if (std::string_view(d.message.c_str(), d.message.size()).find("Too many strings") !=
@@ -3848,7 +3892,7 @@ TEST_F(DebuggerTest, HoverPathCapsLengthAndDepth) {
   }
   err.clear();
   dbg::djson bad_complex = dbg::evaluate_request(
-      {{"frameId", frame_id}, {"context", "hover"}, {"expression", too_complex}}, err);
+      {{"frameId", frame_id}, {"context", "hover"}, {"expression", std::move(too_complex)}}, err);
   EXPECT_TRUE(bad_complex.is_null());
   EXPECT_EQ(err, "expression exceeds maximum complexity");
 
@@ -3857,7 +3901,7 @@ TEST_F(DebuggerTest, HoverPathCapsLengthAndDepth) {
   too_nested.append(dbg::kMaxParseDepth + 2, ')');
   err.clear();
   dbg::djson bad_nest = dbg::evaluate_request(
-      {{"frameId", frame_id}, {"context", "hover"}, {"expression", too_nested}}, err);
+      {{"frameId", frame_id}, {"context", "hover"}, {"expression", std::move(too_nested)}}, err);
   EXPECT_TRUE(bad_nest.is_null());
   EXPECT_EQ(err, "expression nesting exceeds maximum depth");
 
@@ -3888,13 +3932,13 @@ TEST_F(DebuggerTest, EnterStoppedPreservesOutoftimeAndHookCredit) {
   };
 
   evutil_socket_t lfd = evconnlistener_get_fd(s.listeners[0]);
-  ASSERT_NE(lfd, -1);
+  ASSERT_GE(lfd, 0);
   struct sockaddr_in sin{};
   socklen_t slen = sizeof(sin);
   ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
 
   cfd = socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_NE(cfd, -1);
+  ASSERT_GE(cfd, 0);
 
   struct sockaddr_in dst{};
   dst.sin_family = AF_INET;
@@ -4281,13 +4325,13 @@ TEST_F(DebuggerTest, SteppingAcrossActiveLpcHookDoesNotStopOrCancel) {
   };
 
   evutil_socket_t lfd = evconnlistener_get_fd(s.listeners[0]);
-  ASSERT_NE(lfd, -1);
+  ASSERT_GE(lfd, 0);
   struct sockaddr_in sin{};
   socklen_t slen = sizeof(sin);
   ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
 
   cfd = socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_NE(cfd, -1);
+  ASSERT_GE(cfd, 0);
 
   struct sockaddr_in dst{};
   dst.sin_family = AF_INET;
@@ -4351,7 +4395,7 @@ TEST_F(DebuggerTest, SteppingAcrossActiveLpcHookDoesNotStopOrCancel) {
         if (p != std::string::npos) {
           cl = static_cast<size_t>(std::strtoull(hdr.c_str() + p + 15, nullptr, 10));
         }
-        if (rx_buf.size() >= hdr_end + 4 + cl) {
+        if (rx_buf.size() - (hdr_end + 4) >= cl) {
           std::string const body = rx_buf.substr(hdr_end + 4, cl);
           rx_buf.erase(0, hdr_end + 4 + cl);
           out = dbg::djson::parse(body, nullptr, false);
@@ -4718,19 +4762,28 @@ TEST_F(DebuggerTest, NonLoopbackBindRefusedWithoutPasswordAndAuthTimeoutThrottle
   struct event_base* tmp_base = event_base_new();
   ASSERT_NE(tmp_base, nullptr);
   evutil_socket_t pair[2] = {-1, -1};
+  DEFER {
+    if (s.client) {
+      bufferevent_free(static_cast<struct bufferevent*>(s.client));
+      s.client = nullptr;
+    }
+    for (evutil_socket_t fd : pair) {
+      if (fd != -1) {
+        evutil_closesocket(fd);
+      }
+    }
+    event_base_free(tmp_base);
+  };
 #ifdef _WIN32
   ASSERT_EQ(evutil_socketpair(AF_INET, SOCK_STREAM, 0, pair), 0);
 #else
   ASSERT_EQ(evutil_socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
 #endif
-  evutil_make_socket_nonblocking(pair[0]);
-  evutil_make_socket_nonblocking(pair[1]);
+  ASSERT_EQ(evutil_make_socket_nonblocking(pair[0]), 0);
+  ASSERT_EQ(evutil_make_socket_nonblocking(pair[1]), 0);
   struct bufferevent* bev = bufferevent_socket_new(tmp_base, pair[0], BEV_OPT_CLOSE_ON_FREE);
   ASSERT_NE(bev, nullptr);
-  DEFER {
-    evutil_closesocket(pair[1]);
-    event_base_free(tmp_base);
-  };
+  pair[0] = -1;
 
   s.client = bev;
   s.authed = false;
@@ -4786,7 +4839,7 @@ TEST_F(DebuggerTest, CleanDisconnectDoesNotThrottleWhileUnauthCloseDoes) {
     if (bev2) {
       bufferevent_free(bev2);
     }
-    for (evutil_socket_t fd : {p1[1], p2[1]}) {
+    for (evutil_socket_t fd : {p1[0], p1[1], p2[0], p2[1]}) {
       if (fd != -1) {
         evutil_closesocket(fd);
       }
@@ -4801,10 +4854,12 @@ TEST_F(DebuggerTest, CleanDisconnectDoesNotThrottleWhileUnauthCloseDoes) {
   ASSERT_EQ(evutil_socketpair(AF_UNIX, SOCK_STREAM, 0, p1), 0);
   ASSERT_EQ(evutil_socketpair(AF_UNIX, SOCK_STREAM, 0, p2), 0);
 #endif
-  evutil_make_socket_nonblocking(p1[0]);
-  evutil_make_socket_nonblocking(p2[0]);
+  ASSERT_EQ(evutil_make_socket_nonblocking(p1[0]), 0);
+  ASSERT_EQ(evutil_make_socket_nonblocking(p2[0]), 0);
   bev1 = bufferevent_socket_new(tmp_base, p1[0], BEV_OPT_CLOSE_ON_FREE);
+  if (bev1) p1[0] = -1;
   bev2 = bufferevent_socket_new(tmp_base, p2[0], BEV_OPT_CLOSE_ON_FREE);
+  if (bev2) p2[0] = -1;
   ASSERT_NE(bev1, nullptr);
   ASSERT_NE(bev2, nullptr);
 
@@ -4820,6 +4875,8 @@ TEST_F(DebuggerTest, CleanDisconnectDoesNotThrottleWhileUnauthCloseDoes) {
   EXPECT_FALSE(s.authed);
   if (s.client == bev1) {
     dbg::on_client_closed(bev1);
+  } else {
+    bev1 = nullptr;
   }
   EXPECT_EQ(s.bad_token_by_ip.count("198.51.100.11"), 0u);
   EXPECT_TRUE(s.client_addr.empty());
@@ -5394,13 +5451,16 @@ TEST_F(DebuggerTest, ConditionalBreakpointsAndLogpointsWorkSafely) {
 
   EXPECT_EQ(dbg::evaluate_breakpoint_hit(false_id, &f, &log_out, &err_out),
             dbg::BpHitAction::kSkip);
+  ASSERT_NE(s.bp_by_id[false_id], nullptr);
   EXPECT_EQ(s.bp_by_id[false_id]->hit_count, 0) << "false condition must not bump hit_count";
 
   EXPECT_EQ(dbg::evaluate_breakpoint_hit(cond_hit_id, &f, &log_out, &err_out),
             dbg::BpHitAction::kSkip);
+  ASSERT_NE(s.bp_by_id[cond_hit_id], nullptr);
   EXPECT_EQ(s.bp_by_id[cond_hit_id]->hit_count, 1);
   EXPECT_EQ(dbg::evaluate_breakpoint_hit(cond_hit_id, &f, &log_out, &err_out),
             dbg::BpHitAction::kStop);
+  ASSERT_NE(s.bp_by_id[cond_hit_id], nullptr);
   EXPECT_EQ(s.bp_by_id[cond_hit_id]->hit_count, 2);
 
   EXPECT_EQ(dbg::evaluate_breakpoint_hit(log_id, &f, &log_out, &err_out), dbg::BpHitAction::kLog);
@@ -5867,20 +5927,41 @@ TEST_F(DebuggerTest, HandleBreakpointHitOutqDetachIsFreeFromUaf) {
   ASSERT_TRUE(resp["breakpoints"][0]["verified"].get<bool>()) << resp.dump();
   ASSERT_FALSE(dbg::g_session.bp_addrs.empty());
 
+  auto& s = dbg::g_session;
   struct event_base* tmp_base = event_base_new();
   ASSERT_NE(tmp_base, nullptr);
   evutil_socket_t pair[2] = {-1, -1};
+  char* const saved_pc = pc;
+  program_t* const saved_prog = current_prog;
+  DEFER {
+    pc = saved_pc;
+    current_prog = saved_prog;
+    if (s.client) {
+      bufferevent_free(static_cast<struct bufferevent*>(s.client));
+      s.client = nullptr;
+    }
+    for (evutil_socket_t fd : pair) {
+      if (fd != -1) {
+        evutil_closesocket(fd);
+      }
+    }
+    event_base_free(tmp_base);
+    s.attached = false;
+    s.authed = false;
+    s.pending_close = false;
+    dbg::update_flags();
+  };
 #ifdef _WIN32
   ASSERT_EQ(evutil_socketpair(AF_INET, SOCK_STREAM, 0, pair), 0);
 #else
   ASSERT_EQ(evutil_socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
 #endif
-  evutil_make_socket_nonblocking(pair[0]);
-  evutil_make_socket_nonblocking(pair[1]);
+  ASSERT_EQ(evutil_make_socket_nonblocking(pair[0]), 0);
+  ASSERT_EQ(evutil_make_socket_nonblocking(pair[1]), 0);
   struct bufferevent* bev = bufferevent_socket_new(tmp_base, pair[0], BEV_OPT_CLOSE_ON_FREE);
   ASSERT_NE(bev, nullptr);
+  pair[0] = -1;
 
-  auto& s = dbg::g_session;
   s.client = bev;
   s.attached = true;
   s.authed = true;
@@ -5891,22 +5972,6 @@ TEST_F(DebuggerTest, HandleBreakpointHitOutqDetachIsFreeFromUaf) {
   dbg::update_flags();
 
   char* const target_pc = s.bp_addrs.begin()->first;
-  char* const saved_pc = pc;
-  program_t* const saved_prog = current_prog;
-  DEFER {
-    pc = saved_pc;
-    current_prog = saved_prog;
-    if (s.client) {
-      bufferevent_free(static_cast<struct bufferevent*>(s.client));
-      s.client = nullptr;
-    }
-    evutil_closesocket(pair[1]);
-    event_base_free(tmp_base);
-    s.attached = false;
-    s.authed = false;
-    s.pending_close = false;
-    dbg::update_flags();
-  };
 
   // Pre-fill outbound buffer right below kMaxOutqBytes so the first logpoint's output event
   // overflows kMaxOutqBytes, kills client synchronously, and clears s.bp_addrs mid-loop.

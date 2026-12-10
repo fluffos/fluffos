@@ -142,7 +142,10 @@ fs::path mudlib_root_canonical() {
   }
 #endif
   fs::path can = fs::canonical(cwd, ec);
-  return ec ? cwd : can;
+  if (ec) {
+    return cwd;
+  }
+  return can;
 }
 
 bool is_within_root(const fs::path& root, const fs::path& cand) {
@@ -254,24 +257,25 @@ djson source_json_for_impl(const char* file) {
     rel.erase(0, 1);
   }
   size_t const slash = rel.rfind('/');
-  std::string const base = slash == std::string::npos ? rel : rel.substr(slash + 1);
+  std::string base = slash == std::string::npos ? rel : rel.substr(slash + 1);
   auto& s = g_session;
   if (!s.local_root.empty()) {
     std::string out_path = s.local_root == "/" ? ("/" + rel) : (s.local_root + "/" + rel);
-    return djson{{"name", base}, {"path", std::move(out_path)}};
+    return djson{{"name", std::move(base)}, {"path", std::move(out_path)}};
   }
-  std::string const mud_path = "/" + rel;
+  std::string mud_path = "/" + rel;
   auto it = s.source_refs.find(mud_path);
   if (it != s.source_refs.end()) {
-    return djson{{"name", base}, {"path", mud_path}, {"sourceReference", it->second}};
+    return djson{
+        {"name", std::move(base)}, {"path", std::move(mud_path)}, {"sourceReference", it->second}};
   }
   if (s.source_refs.size() >= kMaxSourceRefs) {
-    return djson{{"name", base}, {"path", mud_path}};
+    return djson{{"name", std::move(base)}, {"path", std::move(mud_path)}};
   }
   int const ref = s.next_source_ref++;
   s.source_refs.emplace(mud_path, ref);
   s.ref_sources[ref] = mud_path;
-  return djson{{"name", base}, {"path", mud_path}, {"sourceReference", ref}};
+  return djson{{"name", std::move(base)}, {"path", std::move(mud_path)}, {"sourceReference", ref}};
 }
 
 lpc_coroutine_t* coroutine_for_tid(int tid) {
@@ -414,6 +418,9 @@ const char* promise_state_name(uint8_t state) {
 }
 
 std::string preview_string(const svalue_t* sv) {
+  if (!sv || !sv->u.string) {
+    return "\"\"";
+  }
   const char* s = sv->u.string;
   size_t const len = SVALUE_STRLEN(sv);
   std::string out;
@@ -1053,7 +1060,8 @@ svalue_t* resolve_frame_local(const FrameRegs& f, std::string_view name) {
       } else {
         char fallback[24];
         int const flen = snprintf(fallback, sizeof(fallback), "%s%d", args ? "arg" : "local", i);
-        if (flen > 0 && name == std::string_view(fallback, static_cast<size_t>(flen))) {
+        if (flen > 0 && static_cast<size_t>(flen) < sizeof(fallback) &&
+            name == std::string_view(fallback, static_cast<size_t>(flen))) {
           return f.fp_ + slot;
         }
       }
@@ -1158,18 +1166,18 @@ std::string preview_svalue(const svalue_t* sv) {
       snprintf(buf, sizeof(buf), "OBJ(/%s)", sv->u.ob->obname);
       return buf;
     case T_ARRAY:
-      snprintf(buf, sizeof(buf), "({ %d elements })", sv->u.arr->size);
+      snprintf(buf, sizeof(buf), "({ %d elements })", sv->u.arr ? sv->u.arr->size : 0);
       return buf;
     case T_CLASS:
-      snprintf(buf, sizeof(buf), "class (%d members)", sv->u.arr->size);
+      snprintf(buf, sizeof(buf), "class (%d members)", sv->u.arr ? sv->u.arr->size : 0);
       return buf;
     case T_MAPPING:
-      snprintf(buf, sizeof(buf), "([ %u entries ])", MAP_COUNT(sv->u.map));
+      snprintf(buf, sizeof(buf), "([ %u entries ])", sv->u.map ? MAP_COUNT(sv->u.map) : 0u);
       return buf;
     case T_FUNCTION:
       return "(: function :)";
     case T_BUFFER:
-      snprintf(buf, sizeof(buf), "<buffer %u bytes>", sv->u.buf->size);
+      snprintf(buf, sizeof(buf), "<buffer %u bytes>", sv->u.buf ? sv->u.buf->size : 0u);
       return buf;
     case T_PROMISE:
       snprintf(buf, sizeof(buf), "<promise %s>",
@@ -1188,22 +1196,22 @@ djson render_var_svalue(const std::string& name, svalue_t* sv, bool allow_handle
   if (allow_handles) {
     switch (sv->type) {
       case T_ARRAY:
-        if (sv->u.arr->size > 0) {
+        if (sv->u.arr && sv->u.arr->size > 0) {
           ref = make_handle({VarHandle::kArray, 0, sv->u.arr});
         }
         break;
       case T_CLASS:
-        if (sv->u.arr->size > 0) {
+        if (sv->u.arr && sv->u.arr->size > 0) {
           ref = make_handle({VarHandle::kClass, 0, sv->u.arr});
         }
         break;
       case T_MAPPING:
-        if (MAP_COUNT(sv->u.map) > 0) {
+        if (sv->u.map && MAP_COUNT(sv->u.map) > 0) {
           ref = make_handle({VarHandle::kMapping, 0, sv->u.map});
         }
         break;
       case T_BUFFER:
-        if (sv->u.buf->size > 0) {
+        if (sv->u.buf && sv->u.buf->size > 0) {
           ref = make_handle({VarHandle::kBuffer, 0, sv->u.buf});
         }
         break;
@@ -1221,9 +1229,9 @@ djson render_var_svalue(const std::string& name, svalue_t* sv, bool allow_handle
                {"value", preview_svalue(sv)},
                {"type", type_name_svalue(sv)},
                {"variablesReference", ref}};
-  if (sv->type == T_ARRAY) {
+  if (sv->type == T_ARRAY && sv->u.arr) {
     var["indexedVariables"] = sv->u.arr->size;
-  } else if (sv->type == T_MAPPING) {
+  } else if (sv->type == T_MAPPING && sv->u.map) {
     var["namedVariables"] = MAP_COUNT(sv->u.map);
   }
   return var;
@@ -1282,9 +1290,9 @@ djson render_frame(int id, const FrameRegs& f) {
   short const kind = frame_kind(f.entry->framekind);
   if (f.prog && f.prog != &fake_prog && kind != FRAME_FAKE && f.pc_ != nullptr) {
     char* target_pc = f.pre_fetch ? f.pc_ : (f.pc_ > f.prog->program ? f.pc_ - 1 : f.pc_);
-    std::string const ip = instruction_reference(f.prog, target_pc);
+    std::string ip = instruction_reference(f.prog, target_pc);
     if (!ip.empty()) {
-      frame["instructionPointerReference"] = ip;
+      frame["instructionPointerReference"] = std::move(ip);
     }
   }
   if (kind == FRAME_CATCH || kind == FRAME_FAKE) {
@@ -1335,9 +1343,9 @@ djson build_threads() {
         c->threads->push_back({{"id", tid}, {"name", "async " + fn + "() (/" + ob + ")"}});
       },
       &ctx);
-  s.coro_tids = seen;
+  s.coro_tids = std::move(seen);
   s.tid_coros.clear();
-  for (const auto& [id, tid] : seen) {
+  for (const auto& [id, tid] : s.coro_tids) {
     s.tid_coros[tid] = id;
   }
   return djson{{"threads", std::move(threads)}};
@@ -1957,8 +1965,8 @@ djson evaluate_request(const djson& args, std::string& err, bool allow_frame) {
     g_session.eval_temp_bytes += est_bytes;
   }
 
-  djson body = {{"result", var["value"]},
-                {"type", var["type"]},
+  djson body = {{"result", std::move(var["value"])},
+                {"type", std::move(var["type"])},
                 {"variablesReference", vref}};
   if (var.contains("indexedVariables")) {
     body["indexedVariables"] = var["indexedVariables"];

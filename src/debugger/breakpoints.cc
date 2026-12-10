@@ -333,7 +333,7 @@ void unbind_ids(const std::unordered_set<int>& remove_ids) {
 
 void bind_fbps_in_program(program_t* p, std::vector<djson>* changed_events) {
   auto& s = g_session;
-  if (!p || !p->function_table || s.fbps_by_fn.empty()) {
+  if (!p || !p->program || !p->function_table || s.fbps_by_fn.empty()) {
     return;
   }
   std::string_view const prog_canon = canonical_prog_path_view(p->filename);
@@ -832,7 +832,7 @@ djson set_breakpoints_request(const djson& args, std::string* err) {
                        {"verified", bp.verified},
                        {"line", bp.verified ? bp.actual_line : bp.req_line}};
         if (i < hit_errs.size() && !hit_errs[i].empty()) {
-          entry["message"] = hit_errs[i];
+          entry["message"] = std::move(hit_errs[i]);
         }
         result.push_back(std::move(entry));
       }
@@ -933,7 +933,7 @@ djson set_function_breakpoints_request(const djson& args, std::string* err) {
   for (size_t i = 0; i < s.fbps.size(); i++) {
     djson entry = {{"id", s.fbps[i].bp.id}, {"verified", s.fbps[i].bp.verified}};
     if (!errs[i].empty()) {
-      entry["message"] = errs[i];
+      entry["message"] = std::move(errs[i]);
     }
     result.push_back(std::move(entry));
   }
@@ -1272,9 +1272,9 @@ void breakpoints_on_program_freed(program_t* prog) {
   }
 
   if (prog->filename) {
-    std::string const prog_canon(canonical_prog_path_view(prog->filename));
+    std::string prog_canon(canonical_prog_path_view(prog->filename));
     if (!prog_canon.empty() && s.bps.count(prog_canon)) {
-      affected_canons.insert(prog_canon);
+      affected_canons.insert(std::move(prog_canon));
     }
   }
 

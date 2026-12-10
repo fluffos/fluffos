@@ -75,7 +75,9 @@ void on_game_tick(evutil_socket_t /*fd*/, short /*what*/, void* arg) {
 
   auto* ev = *(reinterpret_cast<struct event**>(arg));
   auto t = gametick_timeval();
-  event_add(ev, &t);
+  if (event_add(ev, &t) != 0) {
+    debug_message("on_game_tick: event_add failed.\n");
+  }
 }
 
 void on_walltime_event(evutil_socket_t /*fd*/, short /*what*/, void* arg) {
@@ -124,7 +126,7 @@ extern "C" void event_active_later_(struct event* ev, int res);
 // Schedule a immediate event on main loop.
 TickEvent* add_walltime_event(std::chrono::milliseconds delay_msecs,
                               TickEvent::callback_type callback) {
-  auto* event = new TickEvent(callback);
+  auto* event = new TickEvent(std::move(callback));
   struct timeval val{
       (int)(delay_msecs.count() / 1000),
       (int)(delay_msecs.count() % 1000 * 1000),
@@ -144,7 +146,7 @@ TickEvent* add_walltime_event(std::chrono::milliseconds delay_msecs,
 }
 
 TickEvent* add_loop_yield_event(TickEvent::callback_type callback) {
-  auto* tick = new TickEvent(callback);
+  auto* tick = new TickEvent(std::move(callback));
   auto* self = new LoopYieldEvent{};
   self->tick = tick;
   /* Created but deliberately never event_add()ed: it carries no timeout and
@@ -196,7 +198,9 @@ void backend(struct event_base* base) {
   g_ev_tick = evtimer_new(base, on_game_tick, &g_ev_tick);
 
   auto t = gametick_timeval();
-  event_add(g_ev_tick, &t);
+  if (event_add(g_ev_tick, &t) != 0) {
+    fatal("backend: unable to schedule game tick");
+  }
 
   try {
     event_base_loop(base, 0);

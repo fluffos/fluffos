@@ -12,7 +12,7 @@
 class OFileTest : public ::testing::Test {
  public:
   static void SetUpTestSuite() {
-    chdir(TESTSUITE_DIR);
+    ASSERT_EQ(chdir(TESTSUITE_DIR), 0);
 
     config_init();
     init_strings();

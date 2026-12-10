@@ -216,7 +216,7 @@ void write_row_prefix(std::string& out, int row_0) {
   char buf[32];
   int n = std::snprintf(buf, sizeof(buf), "\x1b[%d;1H\x1b[0m\x1b[K", row_0 + 1);
   if (n > 0) {
-    out.append(buf, static_cast<size_t>(n));
+    out.append(buf, std::min<size_t>(static_cast<size_t>(n), sizeof(buf) - 1));
   }
 }
 
@@ -317,7 +317,11 @@ void render_source_pane(std::string& out, const DebugSession& session, int y0, i
 
       char num_buf[16];
       int num_len = std::snprintf(num_buf, sizeof(num_buf), "%3d ", lineno);
-      if (num_len < 0) num_len = 0;
+      if (num_len < 0) {
+        num_len = 0;
+      } else if (num_len >= static_cast<int>(sizeof(num_buf))) {
+        num_len = static_cast<int>(sizeof(num_buf) - 1);
+      }
       out += is_cur ? "\x1b[38;5;255;1m" : "\x1b[38;5;242m";
       int num_used = 0;
       append_sanitized_clipped(out, std::string_view(num_buf, static_cast<size_t>(num_len)),
@@ -399,7 +403,11 @@ void render_disasm_pane(std::string& out, const DebugSession& session, int y0, i
     int tag_cols = 0;
     if (ins.line > 0) {
       tag_cols = std::snprintf(line_buf, sizeof(line_buf), ":%d", ins.line);
-      if (tag_cols < 0) tag_cols = 0;
+      if (tag_cols < 0) {
+        tag_cols = 0;
+      } else if (tag_cols >= static_cast<int>(sizeof(line_buf))) {
+        tag_cols = static_cast<int>(sizeof(line_buf) - 1);
+      }
     }
     int left_budget = std::max(0, inner_w - (tag_cols > 0 ? tag_cols + 1 : 0));
 
@@ -455,11 +463,11 @@ void render_status_bar(std::string& out, const DebugSession& session, int y, int
   std::string left = " fluffos-dap (" + session.options().host + ":" +
                      std::to_string(session.options().port) + ")  ";
   std::string right;
+  const FrameInfo* fr = session.current_frame();
   if (session.is_detached()) {
     left += "Detached";
     right = "Detached ";
-  } else if (session.is_paused() && session.current_frame()) {
-    const auto* fr = session.current_frame();
+  } else if (session.is_paused() && fr) {
     left += "Thread #" + std::to_string(session.active_thread_id()) + "  In: " +
             short_fn(fr->name) + "()  L" + std::to_string(fr->line);
     if (!fr->ip_ref.empty()) left += "  PC: " + fr->ip_ref;
@@ -527,13 +535,13 @@ void append_prompt_row(std::string& out, const std::string& input_buf, size_t cu
   char pos_buf[32];
   int pn = std::snprintf(pos_buf, sizeof(pos_buf), "\x1b[%d;%dH", prompt_y + 1, cursor_col);
   if (pn > 0) {
-    out.append(pos_buf, static_cast<size_t>(pn));
+    out.append(pos_buf, std::min<size_t>(static_cast<size_t>(pn), sizeof(pos_buf) - 1));
   }
 }
 
 void write_stdout_all(std::string_view data) {
 #ifdef _WIN32
-  std::fwrite(data.data(), 1, data.size(), stdout);
+  (void)std::fwrite(data.data(), 1, data.size(), stdout);
   std::fflush(stdout);
 #else
   size_t off = 0;
@@ -1010,7 +1018,7 @@ void process_input_byte(unsigned char c, InteractiveCtx& ctx) {
     ed.delete_word_back();
   } else if (c == '\t') {
     ed.tab_complete();
-  } else if (c >= 0x20 && c != 0x7f) {
+  } else if (c >= 0x20) {
     ed.insert_char(static_cast<char>(c));
   } else {
     return;
@@ -1580,6 +1588,11 @@ int run_interactive(DebugSession& session, bool start_in_tui,
     return 1;
   }
   if (keep && session.is_connected()) {
+    if (!session.event_base()) {
+      int_guard.release();
+      ctrl_guard.release();
+      return 1;
+    }
     WinReaderGuard wl_guard{start_win_stdin_reader(session.event_base())};
     const auto& wl = wl_guard.st;
     std::cout << "(lpcdbg) " << std::flush;
@@ -1601,7 +1614,7 @@ int run_interactive(DebugSession& session, bool start_in_tui,
         batch.swap(wl->lines);
         eof = wl->eof;
       } else {
-        event_base_loop(session.event_base(), EVLOOP_NONBLOCK);
+        if (event_base_loop(session.event_base(), EVLOOP_NONBLOCK) < 0) break;
       }
 
       bool had_events = session.process_events();
@@ -1649,6 +1662,9 @@ int run_interactive(DebugSession& session, bool start_in_tui,
   InterruptCheckResetGuard int_guard{session};
   ctx.session = &session;
   ctx.base = session.event_base();
+  if (!ctx.base) {
+    return 1;
+  }
   ctx.tui_active = start_in_tui;
 
   RawTerminalGuard term;
@@ -1764,7 +1780,7 @@ int run_interactive(DebugSession& session, bool start_in_tui,
       int rc = event_base_loop(ctx.base, EVLOOP_ONCE);
       if (rc < 0 && errno != EINTR) break;
     } else {
-      event_base_loop(ctx.base, EVLOOP_NONBLOCK);
+      if (event_base_loop(ctx.base, EVLOOP_NONBLOCK) < 0 && errno != EINTR) break;
     }
 
     {
@@ -1890,6 +1906,9 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
 #endif
   if (!batch_mode && session.is_connected()) {
 #ifdef _WIN32
+    if (!session.event_base()) {
+      return 1;
+    }
     WinReaderGuard wl_guard{start_win_stdin_reader(session.event_base())};
     const auto& wl = wl_guard.st;
     bool running = true;
@@ -1908,7 +1927,7 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
         batch.swap(wl->lines);
         eof = wl->eof;
       } else {
-        event_base_loop(session.event_base(), EVLOOP_NONBLOCK);
+        if (event_base_loop(session.event_base(), EVLOOP_NONBLOCK) < 0) break;
       }
       if (session.process_events()) {
         std::cout.flush();
@@ -1928,6 +1947,9 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
     InterruptCheckResetGuard int_guard{session};
     ctx.session = &session;
     ctx.base = session.event_base();
+    if (!ctx.base) {
+      return 1;
+    }
     struct event* stdin_ev =
         event_new(ctx.base, STDIN_FILENO, EV_READ | EV_PERSIST, on_pipe_stdin_read, &ctx);
     struct event* int_ev = evsignal_new(ctx.base, SIGINT, on_pipe_term_sig, &ctx);
@@ -2000,10 +2022,10 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
           } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
             ctx.stdin_eof = true;
           }
-          event_base_loop(ctx.base, EVLOOP_NONBLOCK);
+          if (event_base_loop(ctx.base, EVLOOP_NONBLOCK) < 0 && errno != EINTR) break;
         }
       } else {
-        event_base_loop(ctx.base, EVLOOP_NONBLOCK);
+        if (event_base_loop(ctx.base, EVLOOP_NONBLOCK) < 0 && errno != EINTR) break;
       }
 
       {

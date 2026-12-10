@@ -489,7 +489,7 @@ bool Eval(Session* session, std::string stmt) {
       session->var_names.push_back(std::move(decl_name));
       session->saved_values.emplace_back();
     }
-    stmt = rewritten;
+    stmt = std::move(rewritten);
   }
 
   std::string result, error_message;
@@ -529,7 +529,8 @@ bool Eval(Session* session, std::string stmt) {
 
   // Fall back to statement form (e.g. `if (x) write(...)`, assignments,
   // loops -- anything that isn't itself an expression).
-  std::string stmt_body = "__lpcshell_error = catch {\n" + EnsureTrailingSemicolon(stmt) + "\n};";
+  std::string stmt_body =
+      "__lpcshell_error = catch {\n" + EnsureTrailingSemicolon(std::move(stmt)) + "\n};";
   switch (RunAttempt(session, stmt_body, /*want_result=*/false, &result, &error_message)) {
     case Attempt::kOk:
       // Success may still have produced warnings worth showing.
@@ -649,7 +650,7 @@ int main(int argc, char** argv) try {
   // interactive Ctrl-D mid-continuation just exits like it always did.
   if (!interactive && !pending.empty() &&
       pending.find_first_not_of(" \t\r\n") != std::string::npos) {
-    if (!Eval(&session, pending)) {
+    if (!Eval(&session, std::move(pending))) {
       failures++;
     }
   }
@@ -660,5 +661,11 @@ int main(int argc, char** argv) try {
   return (!interactive && failures) ? 1 : 0;
 } catch (const std::exception& e) {
   std::cerr << "lpcshell: fatal: " << e.what() << std::endl;
+  return 1;
+} catch (const char* e) {
+  std::cerr << "lpcshell: fatal: " << (e ? e : "(null)") << std::endl;
+  return 1;
+} catch (...) {
+  std::cerr << "lpcshell: fatal unknown error" << std::endl;
   return 1;
 }

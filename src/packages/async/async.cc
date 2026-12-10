@@ -196,6 +196,11 @@ void do_stuff(void* (*func)(struct Request*), struct Request* data) {
 
 void* gzreadthread(struct Request* req) {
   gzFile file = gzopen(req->path.c_str(), "rb");
+  if (!file) {
+    req->ret = -1;
+    req->status = DONE;
+    return nullptr;
+  }
   req->ret = gzread(file, (void*)(req->data.data()), req->data.size());
   req->status = DONE;
   gzclose(file);
@@ -212,7 +217,18 @@ void* gzwritethread(struct Request* req) {
   int const fd = open(req->path.c_str(),
                       req->flags & 1 ? O_CREAT | O_WRONLY | O_TRUNC : O_CREAT | O_WRONLY | O_APPEND,
                       S_IRWXU | S_IRWXG);
+  if (fd < 0) {
+    req->ret = -1;
+    req->status = DONE;
+    return nullptr;
+  }
   gzFile file = gzdopen(fd, "wb");
+  if (!file) {
+    close(fd);
+    req->ret = -1;
+    req->status = DONE;
+    return nullptr;
+  }
   req->ret = gzwrite(file, (void*)(req->data.data()), req->data.size());
   req->status = DONE;
   gzclose(file);
@@ -229,6 +245,11 @@ void* writethread(struct Request* req) {
   int const fd = open(req->path.c_str(),
                       req->flags & 1 ? O_CREAT | O_WRONLY | O_TRUNC : O_CREAT | O_WRONLY | O_APPEND,
                       S_IRWXU | S_IRWXG);
+  if (fd < 0) {
+    req->ret = -1;
+    req->status = DONE;
+    return nullptr;
+  }
 
   req->ret = write(fd, req->data.data(), req->data.size());
 
@@ -499,7 +520,7 @@ void handle_getdir(struct Request* req) {
   array_t* ret = allocate_empty_array(ret_size);
   if (ret_size > 0) {
     for (int i = 0; i < ret_size; i++) {
-      auto de = ((struct dirent*)req->data.data())[i];
+      const auto& de = ((struct dirent*)req->data.data())[i];
       svalue_t* vp = &(ret->item[i]);
       vp->type = T_STRING;
       vp->subtype = STRING_MALLOC;

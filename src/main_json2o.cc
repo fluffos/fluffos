@@ -16,41 +16,41 @@ int main(int argc, char** argv) {
   config_init();
   init_strings();
 
-  argparse::ArgumentParser program("json2o");
-
-  program.add_argument("json_file").help("json file to read, if - then stdin is used");
-  program.add_argument("o_file").default_value("-").help(
-      "o file to read, if omitted, then stdout is used");
-
   try {
-    program.parse_args(argc, argv);
-  } catch (const std::exception& err) {
-    std::cerr << err.what() << std::endl;
-    std::cerr << program;
-    return 1;
-  }
+    argparse::ArgumentParser program("json2o");
 
-  std::stringstream s;
+    program.add_argument("json_file").help("json file to read, if - then stdin is used");
+    program.add_argument("o_file").default_value("-").help(
+        "o file to read, if omitted, then stdout is used");
 
-  auto json_file = program.get("json_file");
-  if (json_file == "-") {
-    s << std::cin.rdbuf();
-  } else {
-    std::ifstream ifs(json_file, std::ios::binary);
-    if (!ifs) {
-      std::cerr << "Error: cannot open file " << json_file << std::endl;
+    try {
+      program.parse_args(argc, argv);
+    } catch (const std::exception& err) {
+      std::cerr << err.what() << std::endl;
+      std::cerr << program;
       return 1;
     }
-    s << ifs.rdbuf();
-  }
 
-  std::string content = s.str();
-  if (content.empty()) {
-    std::cerr << "Error: empty json file " << json_file << std::endl;
-    return 1;
-  }
+    std::stringstream s;
 
-  try {
+    auto json_file = program.get("json_file");
+    if (json_file == "-") {
+      s << std::cin.rdbuf();
+    } else {
+      std::ifstream ifs(json_file, std::ios::binary);
+      if (!ifs) {
+        std::cerr << "Error: cannot open file " << json_file << std::endl;
+        return 1;
+      }
+      s << ifs.rdbuf();
+    }
+
+    std::string content = s.str();
+    if (content.empty()) {
+      std::cerr << "Error: empty json file " << json_file << std::endl;
+      return 1;
+    }
+
     nlohmann::json j = nlohmann::json::parse(content);
     OFile obj(j);
     std::string result = obj.to_ofile();
@@ -62,10 +62,9 @@ int main(int argc, char** argv) {
       ofs << result;
       ofs.close();
     }
+    return 0;
   } catch (const std::exception& err) {
     std::cerr << "Error: " << err.what() << std::endl;
     return 1;
   }
-
-  return 0;
 }

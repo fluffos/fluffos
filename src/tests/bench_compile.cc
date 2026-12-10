@@ -122,7 +122,10 @@ int main(int argc, char** argv) try {
   int rounds = (argc > 1) ? atoi(argv[1]) : 2000;
   long chunk = (argc > 2) ? atol(argv[2]) : 0;  // e.g. 400: worst-case geometry
 
-  chdir(TESTSUITE_DIR);
+  if (chdir(TESTSUITE_DIR) != 0) {
+    perror("chdir");
+    return 1;
+  }
   init_main("etc/config.test");
   vm_start();
   current_object = master_ob;

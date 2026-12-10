@@ -216,10 +216,19 @@ struct Token {
 // both environments in one process).
 static bool g_test_env_inited = false;
 
+static void unlink_test_file(const std::string& p) {
+  if (unlink(p.c_str()) != 0 && errno != ENOENT) {
+    ADD_FAILURE() << "unlink " << p << ": " << strerror(errno);
+  }
+}
+
 static std::vector<Token> TokenizeSession(bool keep_macros, const std::string& source,
                                           const char* filename = "test") {
   if (!g_test_env_inited) {
-    chdir(TESTSUITE_DIR);
+    if (chdir(TESTSUITE_DIR) != 0) {
+      ADD_FAILURE() << "chdir(" << TESTSUITE_DIR << "): " << strerror(errno);
+      return {};
+    }
     config_init();
     init_strings();
     init_identifiers();
@@ -2074,7 +2083,7 @@ TEST(Preprocessor, IncludeWithTrailingComment) {
   }
   NormalizedString out =
       pp("#include \"zz_inc_trail.h\" /* gets mud info */\nint x = FROM_TRAIL;\n");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   EXPECT_EQ(num_parse_error, 0);
   EXPECT_EQ(out, "int x = 7;");
 }
@@ -2099,7 +2108,7 @@ TEST(Preprocessor, IncludeLineCommentTail) {
   }
   NormalizedString out =
       pp("#include \"zz_inc_tail2.h\" // trailing line comment\nint z = TAIL2;\n");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   EXPECT_EQ(num_parse_error, 0);
   EXPECT_EQ(out, "int z = 9;");
 }
@@ -2118,7 +2127,7 @@ TEST(Diagnostics, IncludeProvenanceNote) {
     inc << "#error exploded inside include\n";
   }
   pp("int a;\nint b;\n#include \"zz_diag_include_test.h\"\n");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   ASSERT_FALSE(compiler_diags.empty());
   const Diagnostic& d = compiler_diags.back();
   EXPECT_NE(d.message.find("exploded inside include"), std::string::npos);
@@ -2145,7 +2154,7 @@ TEST(Diagnostics, IncludeEndingInDeadBranchResumesTheIncluder) {
     inc << "#if 0\nint dead;\n";
   }
   pp("#include \"zz_diag_dead_tail.h\"\n#error after the include\n");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   bool unterminated = false, after = false;
   for (const Diagnostic& d : compiler_diags) {
     unterminated |= d.message.find("unterminated conditional") != std::string::npos;
@@ -2165,7 +2174,7 @@ TEST(Diagnostics, IncludeEndingInDeadBranchInsideACommentResumesTheIncluder) {
     inc << "#if 0\n#define X /* open\n";
   }
   pp("#include \"zz_diag_dead_comment.h\"\nint a;\n#error after the include\n");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   bool unterminated = false, after = false;
   for (const Diagnostic& d : compiler_diags) {
     unterminated |= d.message.find("unterminated conditional") != std::string::npos;
@@ -2187,7 +2196,7 @@ TEST(Diagnostics, ConstructsEndWithTheIncludedFile) {
   }
   pp("#include \"zz_diag_dead_define.h\"\n#ifdef G\n#error G leaked\n#endif\n"
      "#error after the include\n");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   bool eof_in_header = false, leaked = false, after = false;
   for (const Diagnostic& d : compiler_diags) {
     eof_in_header |= d.message.find("End of file in a comment") != std::string::npos &&
@@ -2241,7 +2250,7 @@ TEST(Diagnostics, ExpansionInsideIncludeCombined) {
     inc << "int v = KABOOM;\n";
   }
   pp("#include \"zz_diag_combo_test.h\"\n");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   ASSERT_FALSE(compiler_diags.empty());
   const Diagnostic& d = compiler_diags.back();
   ASSERT_FALSE(d.included_from.empty());
@@ -2924,7 +2933,7 @@ TEST(PreprocessorSession, ErrorsResetPerChunk) {
 static void ensure_compile_env() {
   static bool booted = false;
   if (!booted) {
-    chdir(TESTSUITE_DIR);
+    ASSERT_EQ(chdir(TESTSUITE_DIR), 0);
     init_main("etc/config.test");
     vm_start();
     current_object = master_ob;
@@ -2939,7 +2948,10 @@ static FILE* source_as_file(const char* src) {
   // coverity[secure_temp] - tmpfile() opens O_EXCL and unlinks immediately;
   // there is no pathname window to exploit. Kept for Windows-CI portability.
   FILE* f = tmpfile();
-  EXPECT_NE(f, nullptr);
+  if (!f) {
+    ADD_FAILURE() << "tmpfile() failed";
+    return nullptr;
+  }
   EXPECT_EQ(fwrite(src, 1, strlen(src), f), strlen(src));
   rewind(f);
   return f;
@@ -2949,7 +2961,13 @@ TEST(CompileEntry, CompileFileFdSuccess) {
   ensure_compile_env();
   // The zero-copy fd path end to end: a real file, compiled by fd.
   FILE* f = source_as_file("int f() { return 40 + 2; }\n");
-  program_t* prog = compile_file_fd(fileno(f), "/fd_success");
+  ASSERT_NE(f, nullptr);
+  int fd = fileno(f);
+  if (fd < 0) {
+    fclose(f);
+    FAIL() << "fileno() failed";
+  }
+  program_t* prog = compile_file_fd(fd, "/fd_success");
   fclose(f);
   ASSERT_NE(prog, nullptr);
   deallocate_program(prog);
@@ -3054,7 +3072,7 @@ TEST(CompileEntry, InheritInsideIncludeAbortsCleanly) {
   }
   program_t* prog =
       compile_file("#include \"zz_inh_abort.h\"\nint after() { return 1; }\n", "/inh_abort");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   EXPECT_EQ(prog, nullptr);  // abandoned for the inherit reload
   if (inherit_file) {        // consume the handoff like load_object does
     FREE(inherit_file);
@@ -3087,7 +3105,7 @@ TEST(CompileEntry, FatalInsideIncludeAbortsCleanly) {
     restore_context(&econ);
   }
   pop_context(&econ);
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   EXPECT_EQ(bad, nullptr);
   program_t* good = compile_file("int ok2() { return 3; }\n", "/after_fatal_inc");
   ASSERT_NE(good, nullptr);
@@ -3133,7 +3151,7 @@ TEST(CompileEntry, ReturnConstantInsideIncludedHeaderGetsCorrectLine) {
       "#include \"zz_line_attr_header.h\"\n"
       "int use_it() { return header_fn(); }\n",
       "/line_attr_return_const");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   ASSERT_NE(prog, nullptr);
 
   function_t* func = find_function_by_name(prog, "header_fn");
@@ -3161,7 +3179,7 @@ TEST(CompileEntry, ImplicitReturnInsideIncludedHeaderGetsCorrectLine) {
       "#include \"zz_line_attr_header2.h\"\n"
       "int use_it2() { header_fn_empty(); return 1; }\n",
       "/line_attr_implicit_return");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   ASSERT_NE(prog, nullptr);
 
   function_t* func = find_function_by_name(prog, "header_fn_empty");
@@ -3220,8 +3238,8 @@ TEST(CompileEntry, IncludeEmptyFileAndNoTrailingNewline) {
   }  // no trailing \n
   NormalizedString out =
       pp("#include \"zz_empty.h\"\n#include \"zz_nonl.h\"\nint v = NONL_VALUE;\n");
-  unlink(p1.c_str());
-  unlink(p2.c_str());
+  unlink_test_file(p1);
+  unlink_test_file(p2);
   EXPECT_EQ(num_parse_error, 0);
   EXPECT_EQ(out, "int v = 5;");
 }
@@ -3274,7 +3292,7 @@ TEST(CompileEntry, IncludeDepthLimitCleanError) {
     f << "#include \"zz_selfinc.h\"\n";
   }
   program_t* bad = compile_file("#include \"zz_selfinc.h\"\nint x;\n", "/deep_inc");
-  unlink(p.c_str());
+  unlink_test_file(p);
   EXPECT_EQ(bad, nullptr);
   program_t* good = compile_file("int ok5() { return 5; }\n", "/after_deep");
   ASSERT_NE(good, nullptr);
@@ -3288,10 +3306,22 @@ TEST(CompileEntry, IncludeDepthLimitCleanError) {
 static std::string run_stage_dump(const char* src, bool pp_form) {
   ensure_compile_env();
   FILE* in = source_as_file(src);
+  if (!in) return {};
   // coverity[secure_temp] - see source_as_file.
   FILE* out = tmpfile();  // portable capture (open_memstream is not)
-  EXPECT_NE(out, nullptr);
-  bool ok = lpc_dump_stage_tokens(fileno(in), "/stage_test", pp_form, out);
+  if (!out) {
+    fclose(in);
+    ADD_FAILURE() << "tmpfile() failed";
+    return {};
+  }
+  int const in_fd = fileno(in);
+  if (in_fd < 0) {
+    fclose(in);
+    fclose(out);
+    ADD_FAILURE() << "fileno() failed";
+    return {};
+  }
+  bool ok = lpc_dump_stage_tokens(in_fd, "/stage_test", pp_form, out);
   fclose(in);
   EXPECT_TRUE(ok);
   std::string result;

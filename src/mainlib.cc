@@ -345,7 +345,12 @@ int driver_main(int argc, char** argv) {
     }
   }
 
-  DEFER { Tracer::collect(); };
+  DEFER {
+    try {
+      Tracer::collect();
+    } catch (...) {
+    }
+  };
 
   if (!trace_log.empty()) {
     debug_message("Saving tracing log to: %s\n", trace_log.c_str());
