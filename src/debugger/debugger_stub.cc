@@ -37,6 +37,9 @@ void lpc_local_names_free(lpc_local_names_t* names) noexcept {
         }
       }
     }
-    FREE(names);
+    try {
+      FREE(names);
+    } catch (...) {
+    }
   }
 }

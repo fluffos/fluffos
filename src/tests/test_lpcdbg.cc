@@ -98,12 +98,13 @@ class MockDapServer {
   ~MockDapServer() {
     stop_.store(true);
     try {
-      {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (client_fd_ != kBadSock) {
-          shutdown_sock(client_fd_);
-        }
+      std::lock_guard<std::mutex> lk(mu_);
+      if (client_fd_ != kBadSock) {
+        shutdown_sock(client_fd_);
       }
+    } catch (...) {
+    }
+    try {
       if (th_.joinable()) {
         th_.join();
       }

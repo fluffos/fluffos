@@ -1114,7 +1114,10 @@ void lpc_debugger_on_program_freed(program_t* prog) noexcept {
     for (int i = 0; i < prog->num_functions_defined; i++) {
       lpc_local_names_free(table[i]);
     }
-    FREE(table);
+    try {
+      FREE(table);
+    } catch (...) {
+    }
   }
 }
 
@@ -1134,7 +1137,10 @@ void lpc_local_names_free(lpc_local_names_t* names) noexcept {
       }
     }
   }
-  FREE(names);
+  try {
+    FREE(names);
+  } catch (...) {
+  }
 }
 
 lpc_local_names_t** lpc_debugger_local_names(const program_t* prog) {
