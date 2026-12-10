@@ -19,6 +19,7 @@
 #include "vm/internal/simulate.h"
 
 #include "debugger/debugger.h"
+#include "debugger/eval.h"
 
 namespace dbg {
 
@@ -351,7 +352,7 @@ void bind_fbps_in_program(program_t* p, std::vector<djson>* changed_events) {
     }
     for (size_t idx : mit->second) {
       FuncBp& fb = s.fbps[idx];
-      if (!fb.bp.hit_condition_valid) {
+      if (!fb.bp.is_valid()) {
         continue;
       }
       if (!fb.path.empty() && prog_canon != fb.path) {
@@ -466,7 +467,7 @@ void bind_source_files(const std::unordered_set<std::string>& canons,
       continue;
     }
     for (const auto& bp : sit->second) {
-      if (bp.hit_condition_valid) {
+      if (bp.is_valid()) {
         active_canons.insert(canon);
         break;
       }
@@ -527,7 +528,7 @@ void bind_source_files(const std::unordered_set<std::string>& canons,
 
     for (auto& bp : sit->second) {
       bp.rebind_on_free = false;
-      if (!bp.hit_condition_valid) {
+      if (!bp.is_valid()) {
         continue;
       }
       bool bound_primary = false;
@@ -634,6 +635,50 @@ void collect_changed_source_bp_events(const std::unordered_set<std::string>& can
                           {"breakpoint", {{"id", bp.id}, {"verified", bp.verified}, {"line", line}}}});
       }
     }
+  }
+}
+
+std::string trim_bp_ws(std::string_view sv) {
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+  return std::string(sv);
+}
+
+void validate_bp_clauses(SrcBp& bp, const std::string& raw_hit, const std::string& raw_cond,
+                         const std::string& raw_log, std::string& err_out) {
+  if (raw_hit.size() > kMaxHitConditionBytes) {
+    bp.hit_condition_valid = false;
+    err_out = "hitCondition exceeds maximum length";
+    return;
+  }
+  bp.hit_condition = raw_hit;
+  bp.hit_condition_valid = parse_hit_condition(bp.hit_condition, bp.hit_op, bp.hit_n, err_out);
+  if (!bp.hit_condition_valid) {
+    return;
+  }
+
+  std::string cond = trim_bp_ws(raw_cond);
+  if (cond.size() > kMaxConditionBytes) {
+    bp.condition_valid = false;
+    err_out = "condition exceeds maximum length";
+    return;
+  }
+  bp.condition = std::move(cond);
+  if (!bp.condition.empty()) {
+    bp.condition_valid = parse_expr(bp.condition, bp.condition_ast, err_out);
+    if (!bp.condition_valid) {
+      return;
+    }
+  }
+
+  if (raw_log.size() > kMaxLogMessageBytes) {
+    bp.log_message_valid = false;
+    err_out = "logMessage exceeds maximum length";
+    return;
+  }
+  bp.log_message = raw_log;
+  if (!bp.log_message.empty()) {
+    bp.log_message_valid = parse_log_message(bp.log_message, bp.log_parts, err_out);
   }
 }
 
@@ -765,18 +810,8 @@ djson set_breakpoints_request(const djson& args, std::string* err) {
       bp.canon = canon;
       bp.is_function = false;
       std::string bp_err;
-      if (req.hit_condition.size() > kMaxHitConditionBytes) {
-        bp.hit_condition_valid = false;
-        bp_err = "hitCondition exceeds maximum length";
-      } else if (!req.condition.empty() || !req.log_message.empty()) {
-        bp.hit_condition_valid = false;
-        bp_err = "conditions and logpoints are disabled";
-      } else {
-        bp.hit_condition = req.hit_condition;
-        bp.hit_condition_valid =
-            parse_hit_condition(bp.hit_condition, bp.hit_op, bp.hit_n, bp_err);
-      }
-      hit_errs.push_back(bp.hit_condition_valid ? std::string() : std::move(bp_err));
+      validate_bp_clauses(bp, req.hit_condition, req.condition, req.log_message, bp_err);
+      hit_errs.push_back(bp.is_valid() ? std::string() : std::move(bp_err));
       list.push_back(std::move(bp));
     }
     for (auto& bp : list) {
@@ -854,16 +889,11 @@ djson set_function_breakpoints_request(const djson& args, std::string* err) {
       std::string raw_name = json_str(b, "name");
       std::string raw_hit = json_str(b, "hitCondition");
       std::string raw_cond = json_str(b, "condition");
+      std::string raw_log = json_str(b, "logMessage");
       std::string bp_err;
       if (raw_name.size() > kMaxFuncBpNameBytes) {
         fb.bp.hit_condition_valid = false;
         bp_err = "function breakpoint name exceeds maximum length";
-      } else if (raw_hit.size() > kMaxHitConditionBytes) {
-        fb.bp.hit_condition_valid = false;
-        bp_err = "hitCondition exceeds maximum length";
-      } else if (!raw_cond.empty()) {
-        fb.bp.hit_condition_valid = false;
-        bp_err = "conditions are disabled";
       } else {
         size_t const sep = raw_name.rfind("::");
         if (sep != std::string::npos) {
@@ -872,21 +902,20 @@ djson set_function_breakpoints_request(const djson& args, std::string* err) {
         } else {
           fb.fn = std::move(raw_name);
         }
-        fb.bp.hit_condition = std::move(raw_hit);
-        fb.bp.hit_condition_valid =
-            parse_hit_condition(fb.bp.hit_condition, fb.bp.hit_op, fb.bp.hit_n, bp_err);
         if (fb.fn.empty() || (sep != std::string::npos && fb.path.empty())) {
           fb.bp.hit_condition_valid = false;
           bp_err = "expected a function name, or path::function";
+        } else {
+          validate_bp_clauses(fb.bp, raw_hit, raw_cond, raw_log, bp_err);
         }
       }
-      errs.push_back(fb.bp.hit_condition_valid ? std::string() : std::move(bp_err));
+      errs.push_back(fb.bp.is_valid() ? std::string() : std::move(bp_err));
       s.fbps.push_back(std::move(fb));
     }
   }
   for (size_t k = 0; k < s.fbps.size(); k++) {
     s.bp_by_id[s.fbps[k].bp.id] = &s.fbps[k].bp;
-    if (s.fbps[k].bp.hit_condition_valid && !s.fbps[k].fn.empty()) {
+    if (s.fbps[k].bp.is_valid() && !s.fbps[k].fn.empty()) {
       s.fbps_by_fn[s.fbps[k].fn].push_back(k);
     }
   }
@@ -919,13 +948,7 @@ bool is_function_breakpoint(int bp_id) {
   return it != g_session.bp_by_id.end() && it->second && it->second->is_function;
 }
 
-bool breakpoint_hit_should_stop(int bp_id) {
-  auto& s = g_session;
-  auto it = s.bp_by_id.find(bp_id);
-  if (it == s.bp_by_id.end() || !it->second) {
-    return true;
-  }
-  SrcBp& bp = *it->second;
+bool breakpoint_hit_should_stop(SrcBp& bp) {
   bp.hit_count++;
   if (bp.hit_condition.empty()) {
     return true;
@@ -958,6 +981,59 @@ bool breakpoint_hit_should_stop(int bp_id) {
   }
 }
 
+bool breakpoint_hit_should_stop(int bp_id) {
+  auto& s = g_session;
+  auto it = s.bp_by_id.find(bp_id);
+  if (it == s.bp_by_id.end() || !it->second) {
+    return true;
+  }
+  return breakpoint_hit_should_stop(*it->second);
+}
+
+BpHitAction evaluate_breakpoint_hit(SrcBp& bp, const FrameRegs* frame, std::string* log_out,
+                                    std::string* err_out) {
+  if (log_out) log_out->clear();
+  if (err_out) err_out->clear();
+  if (bp.condition_ast) {
+    EvalValue cond_val;
+    std::string eval_err;
+    if (!eval_expr_ast(*bp.condition_ast, frame, cond_val, eval_err)) {
+      if (err_out && bp.error_logs < kMaxBpErrorLogs) {
+        bp.error_logs++;
+        *err_out = "Breakpoint #" + std::to_string(bp.id) + " condition error: " + eval_err;
+      }
+      // Pause on runtime condition error (throttled diagnostics above) so broken
+      // conditions are immediately visible, matching docs/concepts/general/debugger.md.
+      return BpHitAction::kStop;
+    }
+    if (!eval_is_truthy(cond_val.sv())) {
+      return BpHitAction::kSkip;
+    }
+  }
+  if (!breakpoint_hit_should_stop(bp)) {
+    return BpHitAction::kSkip;
+  }
+  if (!bp.log_message.empty()) {
+    if (log_out) {
+      *log_out = format_log_message(bp.log_parts, frame);
+    }
+    return BpHitAction::kLog;
+  }
+  return BpHitAction::kStop;
+}
+
+BpHitAction evaluate_breakpoint_hit(int bp_id, const FrameRegs* frame, std::string* log_out,
+                                    std::string* err_out) {
+  if (log_out) log_out->clear();
+  if (err_out) err_out->clear();
+  auto& s = g_session;
+  auto it = s.bp_by_id.find(bp_id);
+  if (it == s.bp_by_id.end() || !it->second) {
+    return BpHitAction::kStop;
+  }
+  return evaluate_breakpoint_hit(*it->second, frame, log_out, err_out);
+}
+
 void breakpoints_on_program_loaded(program_t* prog) {
   auto& s = g_session;
   if ((s.bps.empty() && s.fbps_by_fn.empty()) || !prog) {
@@ -976,7 +1052,7 @@ void breakpoints_on_program_loaded(program_t* prog) {
         return nullptr;
       }
       for (const auto& bp : sit->second) {
-        if (bp.hit_condition_valid) {
+        if (bp.is_valid()) {
           return &matched_src[key];
         }
       }
@@ -1018,7 +1094,7 @@ void breakpoints_on_program_loaded(program_t* prog) {
       continue;
     }
     for (const auto& bp : bit->second) {
-      if (!bp.hit_condition_valid || !bp.verified) {
+      if (!bp.is_valid() || !bp.verified) {
         continue;
       }
       auto it = std::lower_bound(pruns.begin(), pruns.end(), bp.req_line,
@@ -1049,7 +1125,7 @@ void breakpoints_on_program_loaded(program_t* prog) {
         continue;
       }
       for (auto& bp : bit->second) {
-        if (!bp.hit_condition_valid || !bp.verified || !old_gen_bp_ids.count(bp.id)) {
+        if (!bp.is_valid() || !bp.verified || !old_gen_bp_ids.count(bp.id)) {
           continue;
         }
         auto it = std::lower_bound(pruns.begin(), pruns.end(), bp.req_line,
@@ -1081,7 +1157,7 @@ void breakpoints_on_program_loaded(program_t* prog) {
     }
     bool const is_primary = (canon == prog_canon);
     for (auto& bp : bit->second) {
-      if (!bp.hit_condition_valid) {
+      if (!bp.is_valid()) {
         continue;
       }
       auto it = std::lower_bound(pruns.begin(), pruns.end(), bp.req_line,

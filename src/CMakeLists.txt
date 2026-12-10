@@ -694,6 +694,7 @@ else ()
     "debugger/transport_tcp.cc"
     "debugger/breakpoints.cc"
     "debugger/inspect.cc"
+    "debugger/eval.cc"
     )
 endif ()
 

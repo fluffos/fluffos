@@ -1,7 +1,7 @@
 # FluffOS LPC Debugger — Design & Implementation Plan
 
 Status: **Implemented (plain-TCP DAP debug server; [§18](#18-completion-plan-2026-12) complete).**
-Plain-TCP DAP listener (`Content-Length` framing over `libevent`), breakpoints (incl. pending-until-loaded, `#include`d headers, `hitCondition`, function breakpoints), stepping (including `next` over `await` and instruction granularity), stack/scope/variable inspection with real local/argument names, `setVariable`, read-only `hover` inspection, disassembly, async coroutine threads, object and file browsing, exception filters, `master::valid_debugger()` default-deny gate, and the `debug_break()`/`debugger_attached()` efuns ship today. Compiled expression evaluation (`evaluate` watch/REPL, `fluffos/eval`), conditional breakpoints, and logpoints are disabled for now and tracked for a follow-up release. The initial design explored a dedicated WebSocket/TLS transport (`transport_lws.cc`) and companion VS Code extension (`tools/vscode-lpc-debug/`, `tools/dap-ws-bridge.js`); those were dropped before merge in favor of a single plain-TCP DAP debug server (`transport_tcp.cc`) that works directly with VS Code `debugServer`, `nvim-dap`, and any standard DAP client. For exact current behavior, the code is the source of truth.
+Plain-TCP DAP listener (`Content-Length` framing over `libevent`), breakpoints (incl. pending-until-loaded, `#include`d headers, `hitCondition`, expression `condition`, `logMessage` logpoints, function breakpoints), stepping (including `next` over `await` and instruction granularity), stack/scope/variable inspection with real local/argument names, `setVariable`, pure C++ side-effect-free expression evaluation (`evaluate` across `hover`/`watch`/`repl`, plus `fluffos/eval` stopped or running), disassembly, async coroutine threads, object and file browsing, exception filters, `master::valid_debugger()` default-deny gate, and the `debug_break()`/`debugger_attached()` efuns ship today. The initial design explored a dedicated WebSocket/TLS transport (`transport_lws.cc`) and companion VS Code extension (`tools/vscode-lpc-debug/`, `tools/dap-ws-bridge.js`); those were dropped before merge in favor of a single plain-TCP DAP debug server (`transport_tcp.cc`) that works directly with VS Code `debugServer`, `nvim-dap`, and any standard DAP client. For exact current behavior, the code is the source of truth.
 
 ---
 
@@ -389,8 +389,9 @@ so the *next* instruction stops (i.e. it behaves like a `debugger;` statement). 
 by an integer, bare number meaning `>=N`. `SrcBp::hit_count` accumulates for the breakpoint's
 lifetime (reset only by re-sending `setBreakpoints` for that file); a syntactically invalid
 condition marks the breakpoint permanently `verified: false` with a `message`, rather than silently
-ignoring it or registering an unconditional breakpoint. Full expression conditions (`condition`,
-not `hitCondition`) still depend on the evaluator, phase 3.
+ignoring it or registering an unconditional breakpoint. Expression `condition` and
+`logMessage` logpoints are pre-parsed at `setBreakpoints`/`setFunctionBreakpoints` time via
+`eval.{h,cc}`'s pure C++ AST parser and evaluated side-effect-free on hits.
 
 ### 6.4 Stepping
 
@@ -508,22 +509,29 @@ Custom (`fluffos/*`):
   request, so destruction between requests is a clean miss, never a dangling pointer.
 - `fluffos/files` `{path, start?, count?}` → `{files, total, truncated}` paginated directory listing
   (driver-level, mudlib-rooted, `..`-escape-proof).
-- `fluffos/eval` — reserved custom request (currently disabled, returns `"expression evaluation is disabled"`).
+- `fluffos/eval` `{expression, frameId?, context?}` — evaluates a side-effect-free LPC expression via `eval.{h,cc}` (works both stopped with frame locals and running for global/literal/builtin expressions).
 
 Note the trust model: these bypass mudlib `valid_read`/`valid_write` — the debugger operates at
 driver level. That is exactly why §11 exists.
 
-### 8.4 Expression evaluation (phase 3 sketch)
+### 8.4 Expression evaluation (implemented in `eval.{h,cc}`)
 
-Reuse lpcshell's approach (`load_object_from_source()`; diagnostics via `compiler_diags` with
-`compiler_diags_quiet`): compile a throwaway object containing
-`mixed __dbg_eval(<typed params named after the frame's args+locals>) { return (<expr>); }`,
-call it with the frame's slot values (reference types arrive shared, so `arr[3] = x` style edits
-naturally propagate; scalar copy-back on request), in the context/privilege of the stopped object
-(globals reachable via `fetch_variable`/`store_variable`-style intrinsics or generated accessors).
-Runs inside a `catch`-equivalent guard with its own small eval budget; any `stopped` recursion is
-suppressed while evaluating. Depends on the local-name table (§9) for parameter naming. Gated by
-its own config/attach capability because it is arbitrary code execution by design.
+Rather than compiling throwaway LPC objects via `load_object_from_source()` (which could mutate
+game state, invoke arbitrary applies/efuns, or risk nested-VM unwind bugs), expression evaluation,
+conditional breakpoints, and logpoints are implemented directly in C++ (`src/debugger/eval.{h,cc}`):
+a bounded recursive-descent lexer/parser builds an immutable `ExprNode` AST up front (`kMaxAstNodes`),
+and a recursive, depth-bounded tree evaluator computes `EvalValue` results without ever entering
+`eval_instruction()` or mutating any live LPC container. It supports LPC literals, full driver
+operator precedence and short-circuiting (`&&`, `||`, `??`, `?:`), UTF-8/EGC-aware slicing
+and indexing (`[i]`, `[<i]`, `[a..b]`), `.key`, `ob->var`, 50 read-only inspection builtins
+(`typeof`, `sizeof`, `keys`, `values`, `member_array`, `find_object`, `all_inventory`, `explode`,
+`implode`, `strsrch`, etc.), plus practical debugger conveniences (runtime `(int)`/`(float)`/`(string)`
+casts, `[..hi]` slice shorthand, `%.10g` float formatting, and explicit integer errors instead of
+UB/silent shift wrapping), guarded by step, depth, output-size, and cumulative per-eval allocation
+(`kMaxEvalAllocBytes`) caps. Compound results returned by `evaluate` are pinned in
+`g_session.eval_temps` (capped by `kMaxEvalTemps` and `kMaxEvalTempBytes`, marked in
+`check_memory()`, and cleared on resume/detach) so expandable handles (`variablesReference > 0`)
+stay alive safely across subsequent `variables` requests.
 
 ---
 
@@ -549,7 +557,7 @@ The earlier plan included an in-repo VS Code extension (`tools/vscode-lpc-debug/
 
 ## 11. Security model
 
-The debugger is **root on the mudlib**: it reads any object's variables (passwords included), writes scalar values via `setVariable`, and reads mudlib files directly (compiled `evaluate`/conditions/logpoints remain disabled in this release). Therefore:
+The debugger is **root on the mudlib**: it reads any object's variables (passwords included), writes scalar values via `setVariable`, reads mudlib files directly, and evaluates side-effect-free read-only expressions (`evaluate` / `fluffos/eval`, conditions, logpoints) across any loaded object. Therefore:
 
 1. Feature is dead code unless `debugger port` is configured (default 0). No LPC or network
    surface exists when disabled.
@@ -637,7 +645,7 @@ a blocker by definition.
 | **0 — Foundation** | rc options, private-base transport listener (`transport_tcp.cc`), DAP handshake/capabilities, session state machine, instruction hook + flags word, pause/continue, eval-timer suspend/restore, `debug_break()` + `debugger_attached()` efuns, auto-detach safety | DAP client attaches, `debug_break()` stops the mud, continue resumes it, killing the client un-freezes the mud | DONE |
 | **1 — Core debugging (MVP)** | breakpoint store + resolution + pending + rebinding, stepping engine, stackTrace/scopes/variables, `source`/`loadedSources`, `dap-smoke.js` e2e in CI | set a breakpoint, hit it from a player command, step, inspect values | DONE |
 | **2 — Quality** | compiler local-name tables (`A_LOCAL_NAMES` + `g_local_names`), `setVariable`, exception filters (`uncaught`/`all`), object explorer + file browsing custom requests, hit-count conditions, header-file breakpoints, default-deny `master::valid_debugger()` | daily-driver debugging UX | DONE |
-| **3 — Advanced & §18** | `hover` inspection, `disassemble` view + instruction stepping, async coroutine threads + `await`-aware stepping, hot-reload re-verification, zero-cost disabled interpreter loop (`eval_instruction_impl<false>`), plain-TCP transport simplification (compiled `evaluate`/conditions/logpoints deferred to follow-up) | power-user parity (except eval) | DONE |
+| **3 — Advanced & §18** | pure C++ `evaluate` (`hover`/`watch`/`repl`/`fluffos/eval`), conditional breakpoints, logpoints, `disassemble` view + instruction stepping, async coroutine threads + `await`-aware stepping, hot-reload re-verification, zero-cost disabled interpreter loop (`eval_instruction_impl<false>`), plain-TCP transport simplification | full power-user parity | DONE |
 
 Rough shape: each phase is a reviewable PR series; phase 0+1 are the meaningful MVP.
 
@@ -677,7 +685,7 @@ case) in `test_debugger.cc`; both were confirmed to fail on the pre-fix binary.
 
 | Path | Change |
 |---|---|
-| `src/debugger/` (new) | `debug_server.cc`, `transport_tcp.cc` (private-base libevent TCP listener & framing), `breakpoints.cc` (resolution/inversion/hit-conditions), `inspect.cc` (frames/scopes/variables/hover/disassembly/objects/files), `debugger.h`, `debug_hook.h` (`g_lpc_debug_flags` and hook declarations), `debugger_stub.cc` |
+| `src/debugger/` (new) | `debug_server.cc`, `transport_tcp.cc` (private-base libevent TCP listener & framing), `breakpoints.cc` (resolution/inversion/`hitCondition`/`condition`/`logMessage`), `inspect.cc` (frames/scopes/variables/`evaluate`/disassembly/objects/files), `eval.{h,cc}` (pure C++ side-effect-free LPC expression parser/evaluator and logpoint template formatter), `debugger.h`, `debug_hook.h` (`g_lpc_debug_flags` and hook declarations), `debugger_stub.cc` |
 | `src/vm/internal/base/interpret.cc` | `eval_instruction_impl<bool>` hook at loop top; expose a tiny frame-walk helper if `trace.cc` internals need factoring |
 | `src/vm/internal/simulate.cc` | `error_handler()` intercept; program-load/`recompile_object` notifications |
 | `src/vm/internal/base/program.cc` (or allocator site) | program-free notification for breakpoint invalidation |
@@ -778,7 +786,7 @@ LPC suite 2x, GTest, `dap-smoke.js`) before the next.
 | M1 | **Hot reload re-verification** -- DONE | `recompile_object()` already re-bound after the swap, but the client only heard about breakpoints that went unverified→verified. Now every rebind emits a `breakpoint` `changed` event when a breakpoint's `(verified, line)` changes, and the new program is also bound *before* the swap (it is passed in explicitly, since no object runs it yet) so a breakpoint in a global initializer can stop the reload's `__INIT`. The post-swap bind stays: once the old program is freed it recomputes lines that may have come from the old code. GTest `HotReloadReportsABreakpointWhoseLineMoved`. |
 | M2 | **Async/await-aware stepping** -- DONE | `await` parks the frame off the control stack (`coroutine_await_pending()`), so a `next` over an `await` used to see the depth drop and stop in the caller that received the promise. `promise.cc` now tells the debugger when a coroutine parks, resumes and is freed (all gated on `g_lpc_debug_flags`). A step that started inside the parking body (its baseline at or above the async frame) is suspended with the coroutine id; nothing stops meanwhile. On resume the same step continues from the restored frame, re-based on its depth but keeping the await line as its baseline, so it stops on the next line of that body. If the coroutine is freed instead (cancelled, owner destructed or recompiled), the step is dropped and the client gets a console `output` explaining why. A step that started in a caller keeps its normal rule; `stepOut` keeps today's rule. dap-smoke: `next over an await stops after it, in the same async body`; GTest `StepWaitingOnACoroutineEndsWhenItIsFreed`. |
 | M3 | **Measured disabled cost** -- DONE | Measured, it was a real regression: an LPC hot loop ran 9-28% slower with `debugger port : 0`. Bisected to (a) the `local_names` pointer in `function_t`, which every call reads (~3%); (b) the never-taken hook test reshaping the whole dispatch loop (~2% under forced alignment, more in some layouts); (c) code placement (an unused 8-byte field at the end of `program_t` moved master ~10%). Fixed structurally: the debugger owns the local-name tables in a side map keyed by program (no VM struct changes), and `eval_instruction()` is instantiated twice -- `<false>` is master's loop exactly, `<true>` adds the hook, chosen once per entry (a client can only attach while no LPC runs). Result on `/command/speed` (97 ops, 3 alternating runs, RelWithDebInfo): geometric mean 1.019x master, with individual ops swinging -16%..+43% both ways -- placement noise, not added work. Method note: a single tight loop is dominated by code placement; judge with a broad benchmark, and with `-falign-functions=64 -falign-loops=64` builds to cancel placement when isolating a change. |
-| M4 | **Code-review findings** -- DONE | Fixed every blocker/should-fix from independent and global self-review (non-reentrant `transport_kill_client` close, `stepOut` at top frame, `StoppedGuard`/`ErrorHookGuard` RAII cleanup, hook-stack depth counting during `next`/`stepOut`, pipelined run-control handling, pre-auth close throttling, `hover` member/index path inspection without execution, `hitCondition` `ERANGE`/`%<=0` guards, header breakpoint slash/recompile/replace hardening, `disassemble()` `F_FOREACH`/table/bounds/uint32 offset fixes, `build_file_list()` pagination, descriptor-based `read_mudlib_file()`, `lpc_debugger_on_error` `num_error` guard, `unnamed` arg fallback) and cleaned up all Codacy findings. (Compiled `evaluate`/conditions/logpoints disabled as follow-up.) |
+| M4 | **Code-review findings** -- DONE | Fixed every blocker/should-fix from independent and global self-review (non-reentrant `transport_kill_client` close, `stepOut` at top frame, `StoppedGuard`/`ErrorHookGuard` RAII cleanup, hook-stack depth counting during `next`/`stepOut`, pipelined run-control handling, pre-auth close throttling, `hitCondition` `ERANGE`/`%<=0` guards, header breakpoint slash/recompile/replace hardening, `disassemble()` `F_FOREACH`/table/bounds/uint32 offset fixes, `build_file_list()` pagination, descriptor-based `read_mudlib_file()`, `lpc_debugger_on_error` `num_error` guard, `unnamed` arg fallback) and cleaned up all Codacy findings. |
 
 ### 18.3 Function breakpoints (new) -- DONE
 
@@ -788,7 +796,7 @@ Resolution walks the same live-program set as source breakpoints and binds the f
 address in each program that *defines* it (not `FUNC_INHERITED`/`FUNC_ALIAS` slots, so an inherited
 function is broken once, in its defining program). Pending until loaded, re-bound on load and hot
 reload exactly like source breakpoints -- the two kinds share one address store tagged by kind.
-`hitCondition` applies (`condition` is disabled for now); stop reason `function breakpoint`. This is the natural
+`hitCondition`, expression `condition`, and `logMessage` all apply; stop reason `function breakpoint`. This is the natural
 way to debug event-driven mudlib code (`init`, `heart_beat`, `receive_message`) without knowing
 which file implements it.
 
@@ -802,9 +810,9 @@ its owner's globals. `setVariable` on a parked frame writes the saved copy, whic
 it resumes. `pause`/`continue`/step requests on a coroutine thread act on the whole VM (there is
 one real thread). Lets you see what a suspended `await` chain is holding.
 
-### 18.5 Evaluate, conditional breakpoints, logpoints
+### 18.5 Evaluate, conditional breakpoints, logpoints -- DONE
 
-**DISABLED (follow-up).** Read-only `hover` inspection ships today (`supportsEvaluateForHovers: true`): while stopped, `evaluate` with `context: "hover"` resolves plain variables and side-effect-free member/index paths (`arr[0]`, `m["k"]`, `m.k`, `ob->var`) without compiling or executing LPC code. Compiled expression evaluation (`watch` / `repl` / default `evaluate`, `fluffos/eval`), breakpoint `condition` expressions (`supportsConditionalBreakpoints: false`), and `logMessage` logpoints (`supportsLogPoints: false`) are disabled in this PR and deferred to a follow-up PR; requests attempting them fail cleanly with explicit `"disabled"` diagnostics.
+**SHIPPED.** A pure C++ side-effect-free LPC expression evaluator (`src/debugger/eval.{h,cc}`) powers DAP `evaluate` across `hover`/`watch`/`repl`/default while stopped (`supportsEvaluateForHovers: true`), plus global/literal/builtin expressions while running for non-`hover` contexts and the custom `fluffos/eval` request. Breakpoints (both source and function) support `condition` (`supportsConditionalBreakpoints: true`, runtime error throttled up to 5 diagnostics and pauses so errors are visible) and `logMessage` logpoints (`supportsLogPoints: true`, `{expr}` with `{{`/`}}` escapes emitted as `output` events without stopping). No LPC code is compiled or mutated; temporary compound results exposed via `variablesReference > 0` are pinned in `g_session.eval_temps` (marked in `check_memory()` and cleared on resume/detach).
 
 ### 18.6 Disassembly & plain-TCP transport simplification
 
@@ -812,4 +820,4 @@ one real thread). Lets you see what a suspended `await` chain is holding.
 
 ### 18.7 Testing additions
 
-Every shipped item above lands with GTests in `test_debugger.cc` and/or `dap-smoke.js` checks: hot-reload line moves, `next` over an `await` landing after it, function breakpoints in unloaded files, coroutine thread listings, `hover` path inspection, disabled diagnostics for `evaluate`/conditions/logpoints, `hitCondition`, a disassemble round-trip, and a TCP-transport attach. WASM stays out of scope (stub transport).
+Every shipped item above lands with GTests in `test_debugger.cc` and/or `dap-smoke.js` checks: hot-reload line moves, `next` over an `await` landing after it, function breakpoints in unloaded files, coroutine thread listings, pure C++ expression evaluation (`evaluate` & `fluffos/eval`), conditional breakpoints, logpoints, `hitCondition`, a disassemble round-trip, and a TCP-transport attach. WASM stays out of scope (stub transport).

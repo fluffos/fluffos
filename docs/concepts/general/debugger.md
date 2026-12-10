@@ -8,7 +8,7 @@ speaking the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-
 (DAP) with standard `Content-Length` framing — the same protocol VS Code,
 `nvim-dap`, and many other editors use natively. When enabled, a debugger
 client can attach to a running driver, set breakpoints in mudlib source
-files, single-step LPC execution, inspect expressions (hover), inspect disassembly,
+files, single-step LPC execution, evaluate side-effect-free LPC expressions (watch, REPL, hover, conditions, logpoints), inspect disassembly,
 and inspect (and edit) the call stack, local variables, and any loaded
 object.
 
@@ -73,17 +73,25 @@ See [Configuration](/driver/config) for the full option reference
   e.g. `>= 3` or `% 2`; a bare number means `>= N`. Breakpoints work inside
   `#include`d header files too, not just the top-level source file, and
   follow their code when a file is hot-reloaded with `recompile_object()`.
-  Expression conditions (`condition`) and logpoints (`logMessage`) are
-  currently disabled (rejected as unverified with a disabled diagnostic) and
-  tracked for a follow-up release.
+  A breakpoint can also carry an LPC **condition** (`condition`, parsed at
+  `setBreakpoints` time and evaluated with no side effects on each hit;
+  runtime errors emit up to 5 `output` diagnostics per breakpoint and pause so
+  the failure is visible) or a **logpoint** (`logMessage`, interpolating
+  `{expr}` chunks with `{{`/`}}` escapes and emitting a DAP `output` event
+  without stopping).
 - **Function breakpoints** stop at the first line of a named function:
   `create` (every program that defines it) or `/std/room::create` (that
-  program only). They bind to files loaded later, too.
-- **Hover inspection**: while paused, DAP `evaluate` with `context: "hover"`
-  resolves plain variables and side-effect-free member/index paths (`arr[0]`,
-  `m["k"]`, `m.k`, `ob->var`) without executing code. Compiled expression
-  evaluation (`watch` / `repl` / default `evaluate`, and `fluffos/eval`) is
-  currently disabled and tracked for a follow-up release.
+  program only), and also support `hitCondition`, `condition`, and
+  `logMessage`. They bind to files loaded later, too.
+- **Expression evaluation (`evaluate` / `fluffos/eval`)**: a built-in pure C++
+  side-effect-free LPC expression evaluator evaluates DAP `evaluate` across
+  `hover`, `watch`, `repl`, or omitted contexts while stopped, plus global
+  expressions while running (all non-`hover` contexts and `fluffos/eval`). It
+  supports literals, LPC operators with driver precedence and short-circuiting
+  (`&&`, `||`, `??`, `?:`), indexing/slicing (`[i]`, `[<i]`, `[a..b]`), `.key`,
+  `ob->var`, and read-only inspection builtins (`typeof`, `sizeof`, `keys`,
+  `values`, `member_array`, `find_object`, `all_inventory`, etc.) without
+  mutating VM state or calling into LPC.
 - **Disassembly**: stack frames carry `instructionPointerReference`; DAP
   `disassemble` renders bytecode windows around an address, and `next` /
   `stepIn` with `granularity: "instruction"` step one opcode at a time.

@@ -43,6 +43,7 @@
 
 #include "debugger/debug_hook.h"
 #include "debugger/debugger.h"
+#include "debugger/eval.h"
 
 namespace dbg {
 
@@ -247,7 +248,7 @@ bool try_strip_dir_prefix(std::string_view norm, std::string_view prefix, std::s
   return false;
 }
 
-djson source_json_for(const char* file) {
+djson source_json_for_impl(const char* file) {
   std::string rel = (file && *file) ? file : "";
   while (!rel.empty() && rel.front() == '/') {
     rel.erase(0, 1);
@@ -273,24 +274,6 @@ djson source_json_for(const char* file) {
   return djson{{"name", base}, {"path", mud_path}, {"sourceReference", ref}};
 }
 
-// A frame to inspect: a live control-stack frame, or the single saved frame
-// of a parked async function (a coroutine thread, DESIGN.md 18.4).
-struct FrameRegs {
-  control_stack_t* entry = nullptr;
-  program_t* prog = nullptr;
-  object_t* ob = nullptr;
-  char* pc_ = nullptr;
-  svalue_t* fp_ = nullptr;
-  bool top = false;
-  bool pre_fetch = false;
-  int var_offset = 0;
-  int nslots = INT_MAX;
-  control_stack_t synth{};
-  FrameRegs() = default;
-  FrameRegs(const FrameRegs&) = delete;
-  FrameRegs& operator=(const FrameRegs&) = delete;
-};
-
 lpc_coroutine_t* coroutine_for_tid(int tid) {
   auto it = g_session.tid_coros.find(tid);
   return it == g_session.tid_coros.end() ? nullptr : find_parked_coroutine(it->second);
@@ -304,10 +287,6 @@ const control_stack_t* enclosing_func_entry(const FrameRegs& f) {
     }
   }
   return p;
-}
-
-bool is_plain_lpc_value(uint32_t t) {
-  return t != 0 && (t & T_ANY) == t && t != T_REF;
 }
 
 bool is_uninitialized_top_frame(const control_stack_t* q) {
@@ -336,106 +315,27 @@ bool is_uninitialized_top_frame(const control_stack_t* q) {
   return false;
 }
 
-void frame_func(const FrameRegs& f, std::string& name, int& num_arg, int& num_local);
-
-bool get_frame(int idx, FrameRegs& out) {
-  if (idx >= kCoroFrameBase) {
-    lpc_coroutine_t* coro = coroutine_for_tid(idx - kCoroFrameBase);
-    if (!coro || !coro->prog) {
-      return false;
-    }
-    out.synth.framekind = FRAME_FUNCTION;
-    out.synth.fr.table_index = coro->table_index;
-    out.entry = &out.synth;
-    out.prog = coro->prog;
-    out.ob = coro->ob;
-    out.pc_ = coro->prog->program + coro->pc_offset;
-    out.fp_ = coro->frame;
-    out.top = true;
-    out.pre_fetch = false;
-    out.var_offset = coro->variable_index_offset;
-    out.nslots = coro->frame_size;
-    return true;
-  }
-  if (idx < 0 || idx >= frame_count()) {
-    return false;
-  }
-  control_stack_t* p = csp - idx;
-  out.entry = p;
-  out.top = (p == csp);
-  out.pre_fetch = out.top && !g_session.stopped_post_fetch;
-  if (out.top) {
-    out.prog = current_prog;
-    out.ob = current_object;
-    out.pc_ = pc;
-    out.fp_ = fp;
-    out.var_offset = variable_index_offset;
-  } else {
-    out.prog = p[1].prog;
-    out.ob = p[1].ob;
-    out.pc_ = p[1].pc;
-    out.fp_ = p[1].fp;
-    out.var_offset = p[1].variable_index_offset;
-  }
-  if (!out.prog) {
-    return false;
-  }
-  if (!out.fp_ || out.fp_ < start_of_stack || out.fp_ > sp) {
-    out.nslots = 0;
-  } else {
-    ptrdiff_t avail = std::min<ptrdiff_t>(sp - out.fp_ + 1, end_of_stack - out.fp_);
-    if (!out.top) {
-      control_stack_t* q = p + 1;
-      while (q <= csp &&
-             (frame_kind(q->framekind) == FRAME_CATCH || frame_kind(q->framekind) == FRAME_FAKE)) {
-        q++;
-      }
-      if (q <= csp && !(q == csp && is_uninitialized_top_frame(q))) {
-        svalue_t* callee_fp = (q == csp) ? fp : q[1].fp;
-        if (callee_fp >= out.fp_ && callee_fp <= end_of_stack) {
-          avail = std::min<ptrdiff_t>(avail, callee_fp - out.fp_);
-        }
-      }
-    }
-    out.nslots = static_cast<int>(std::min<ptrdiff_t>(avail, static_cast<ptrdiff_t>(INT_MAX)));
-    if (out.top) {
-      std::string ignored;
-      int na = -1;
-      int nl = -1;
-      frame_func(out, ignored, na, nl);
-      if (is_uninitialized_top_frame(p) || (na >= 0 && nl >= 0 && out.nslots < na + nl)) {
-        out.nslots = 0;
-      }
-    }
-  }
-  return true;
-}
-
-void frame_func(const FrameRegs& f, std::string& name, int& num_arg, int& num_local) {
+void frame_slot_counts(const FrameRegs& f, int& num_arg, int& num_local) {
   num_arg = -1;
   num_local = -1;
   switch (frame_kind(f.entry->framekind)) {
     case FRAME_FUNCTION: {
       int const findex = static_cast<int>(f.entry->fr.table_index);
       if (!f.prog || findex < 0 || findex >= f.prog->num_functions_defined) {
-        name = "<unknown>";
         return;
       }
       function_t* fn = &f.prog->function_table[findex];
-      name = fn->funcname ? fn->funcname : "<unknown>";
       num_arg = fn->num_arg;
       num_local = fn->num_local;
       break;
     }
     case FRAME_FUNP:
-      name = "<function>";
       if (f.entry->fr.funp) {
         num_arg = f.entry->fr.funp->f.functional.num_arg;
         num_local = f.entry->fr.funp->f.functional.num_local;
       }
       break;
     case FRAME_CATCH: {
-      name = "catch";
       const control_stack_t* enc = enclosing_func_entry(f);
       if (enc && enc != f.entry) {
         short const ek = frame_kind(enc->framekind);
@@ -453,6 +353,36 @@ void frame_func(const FrameRegs& f, std::string& name, int& num_arg, int& num_lo
       }
       break;
     }
+    default:
+      break;
+  }
+}
+
+void frame_func(const FrameRegs& f, std::string& name, int& num_arg, int& num_local);
+
+bool get_frame(int idx, FrameRegs& out) {
+  return get_frame_regs(idx, out);
+}
+
+void frame_func(const FrameRegs& f, std::string& name, int& num_arg, int& num_local) {
+  frame_slot_counts(f, num_arg, num_local);
+  switch (frame_kind(f.entry->framekind)) {
+    case FRAME_FUNCTION: {
+      int const findex = static_cast<int>(f.entry->fr.table_index);
+      if (!f.prog || findex < 0 || findex >= f.prog->num_functions_defined) {
+        name = "<unknown>";
+        return;
+      }
+      function_t* fn = &f.prog->function_table[findex];
+      name = fn->funcname ? fn->funcname : "<unknown>";
+      break;
+    }
+    case FRAME_FUNP:
+      name = "<function>";
+      break;
+    case FRAME_CATCH:
+      name = "catch";
+      break;
     case FRAME_FAKE:
       name = "<fake>";
       break;
@@ -463,16 +393,24 @@ void frame_func(const FrameRegs& f, std::string& name, int& num_arg, int& num_lo
 }
 
 void frame_line(const FrameRegs& f, const char** file, int* line) {
-  if (!f.pc_ || !f.prog || f.prog == &fake_prog) {
-    get_explicit_line_number_info(f.pc_, f.prog, file, line);
-    return;
+  frame_line_info(f, file, line);
+}
+
+const char* type_name(const svalue_t* sv) { return type_name_svalue(sv); }
+
+const char* promise_state_name(uint8_t state) {
+  switch (state) {
+    case PROMISE_PENDING:
+      return "pending";
+    case PROMISE_FULFILLED:
+      return "fulfilled";
+    case PROMISE_REJECTED:
+      return "rejected";
+    case PROMISE_CANCELLED:
+      return "cancelled";
+    default:
+      return "?";
   }
-  char* qpc = f.pre_fetch ? f.pc_ + 1 : f.pc_;
-  char* const end_pc = f.prog->program + f.prog->program_size;
-  if (qpc > end_pc) {
-    qpc = end_pc;
-  }
-  get_explicit_line_number_info(qpc, f.prog, file, line);
 }
 
 std::string preview_string(const svalue_t* sv) {
@@ -493,91 +431,7 @@ std::string preview_string(const svalue_t* sv) {
   return out;
 }
 
-const char* type_name(const svalue_t* sv) {
-  switch (sv->type) {
-    case T_NUMBER:
-      return "int";
-    case T_REAL:
-      return "float";
-    case T_STRING:
-      return "string";
-    case T_ARRAY:
-      return "array";
-    case T_MAPPING:
-      return "mapping";
-    case T_OBJECT:
-      return "object";
-    case T_FUNCTION:
-      return "function";
-    case T_BUFFER:
-      return "buffer";
-    case T_CLASS:
-      return "class";
-    case T_PROMISE:
-      return "promise";
-    case T_REF:
-      return "ref";
-    default:
-      return "mixed";
-  }
-}
-
-const char* promise_state_name(uint8_t state) {
-  switch (state) {
-    case PROMISE_PENDING:
-      return "pending";
-    case PROMISE_FULFILLED:
-      return "fulfilled";
-    case PROMISE_REJECTED:
-      return "rejected";
-    case PROMISE_CANCELLED:
-      return "cancelled";
-    default:
-      return "?";
-  }
-}
-
-std::string preview(const svalue_t* sv) {
-  char buf[128];
-  switch (sv->type) {
-    case T_NUMBER:
-      return std::to_string(sv->u.number);
-    case T_REAL:
-      snprintf(buf, sizeof(buf), "%.10g", sv->u.real);
-      return buf;
-    case T_STRING:
-      return preview_string(sv);
-    case T_OBJECT:
-      if (!sv->u.ob || (sv->u.ob->flags & O_DESTRUCTED)) {
-        return "<destructed object>";
-      }
-      snprintf(buf, sizeof(buf), "OBJ(/%s)", sv->u.ob->obname);
-      return buf;
-    case T_ARRAY:
-      snprintf(buf, sizeof(buf), "({ %d elements })", sv->u.arr->size);
-      return buf;
-    case T_CLASS:
-      snprintf(buf, sizeof(buf), "class (%d members)", sv->u.arr->size);
-      return buf;
-    case T_MAPPING:
-      snprintf(buf, sizeof(buf), "([ %u entries ])", MAP_COUNT(sv->u.map));
-      return buf;
-    case T_FUNCTION:
-      return "(: function :)";
-    case T_BUFFER:
-      snprintf(buf, sizeof(buf), "<buffer %u bytes>", sv->u.buf->size);
-      return buf;
-    case T_PROMISE:
-      snprintf(buf, sizeof(buf), "<promise %s>",
-               sv->u.prom ? promise_state_name(sv->u.prom->state) : "?");
-      return buf;
-    case T_REF:
-      return "<reference>";
-    default:
-      snprintf(buf, sizeof(buf), "<type 0x%x>", sv->type);
-      return buf;
-  }
-}
+std::string preview(const svalue_t* sv) { return preview_svalue(sv); }
 
 int slot_count(const FrameRegs& f, bool args, int na, int nl) {
   int const n = args ? na : (nl < 0 ? 0 : nl);
@@ -620,47 +474,29 @@ int make_handle(VarHandle h) {
 }
 
 djson render_var(const std::string& name, svalue_t* sv) {
-  int ref = 0;
+  return render_var_svalue(name, sv, true);
+}
+
+void* compound_handle_ptr(const svalue_t* sv) {
+  if (!sv) {
+    return nullptr;
+  }
   switch (sv->type) {
     case T_ARRAY:
-      if (sv->u.arr->size > 0) {
-        ref = make_handle({VarHandle::kArray, 0, sv->u.arr});
-      }
-      break;
     case T_CLASS:
-      if (sv->u.arr->size > 0) {
-        ref = make_handle({VarHandle::kClass, 0, sv->u.arr});
-      }
-      break;
+      return (sv->u.arr && sv->u.arr->size > 0) ? sv->u.arr : nullptr;
     case T_MAPPING:
-      if (MAP_COUNT(sv->u.map) > 0) {
-        ref = make_handle({VarHandle::kMapping, 0, sv->u.map});
-      }
-      break;
+      return (sv->u.map && MAP_COUNT(sv->u.map) > 0) ? sv->u.map : nullptr;
     case T_BUFFER:
-      if (sv->u.buf->size > 0) {
-        ref = make_handle({VarHandle::kBuffer, 0, sv->u.buf});
-      }
-      break;
+      return (sv->u.buf && sv->u.buf->size > 0) ? sv->u.buf : nullptr;
     case T_OBJECT:
-      if (sv->u.ob && !(sv->u.ob->flags & O_DESTRUCTED) && sv->u.ob->prog &&
-          sv->u.ob->prog->num_variables_total > 0) {
-        ref = make_handle({VarHandle::kObject, 0, sv->u.ob});
-      }
-      break;
+      return (sv->u.ob && !(sv->u.ob->flags & O_DESTRUCTED) && sv->u.ob->prog &&
+              sv->u.ob->prog->num_variables_total > 0)
+                 ? sv->u.ob
+                 : nullptr;
     default:
-      break;
+      return nullptr;
   }
-  djson var = {{"name", name},
-               {"value", preview(sv)},
-               {"type", type_name(sv)},
-               {"variablesReference", ref}};
-  if (sv->type == T_ARRAY) {
-    var["indexedVariables"] = sv->u.arr->size;
-  } else if (sv->type == T_MAPPING) {
-    var["namedVariables"] = MAP_COUNT(sv->u.map);
-  }
-  return var;
 }
 
 void render_globals(object_t* ob, int start, int count, djson& out) {
@@ -678,8 +514,8 @@ void render_globals(object_t* ob, int start, int count, djson& out) {
 }
 
 struct GlobalScanKey {
-  const program_t* prog;
-  int access;
+  const program_t* prog = nullptr;
+  int access = 0;
   bool operator==(const GlobalScanKey& o) const { return prog == o.prog && access == o.access; }
 };
 
@@ -689,13 +525,110 @@ struct GlobalScanKeyHash {
   }
 };
 
+struct GlobalVisitedSet {
+  GlobalScanKey small[32]{};
+  size_t small_len = 0;
+  std::unique_ptr<std::unordered_set<GlobalScanKey, GlobalScanKeyHash>> overflow;
+
+  bool insert(const GlobalScanKey& k) {
+    if (!overflow) {
+      for (size_t i = 0; i < small_len; i++) {
+        if (small[i] == k) return false;
+      }
+      if (small_len < std::size(small)) {
+        small[small_len++] = k;
+        return true;
+      }
+      overflow = std::make_unique<std::unordered_set<GlobalScanKey, GlobalScanKeyHash>>();
+      for (size_t i = 0; i < small_len; i++) {
+        overflow->insert(small[i]);
+      }
+    }
+    return overflow->insert(k).second;
+  }
+};
+
+// Verify that `target` sits at `want_offset` in `root`'s inherit graph.
+// Guards rebound FP_FUNCTIONAL frames (`bind()`) from mis-indexing an unrelated
+// target object's variable table.
+bool program_inherits_at(const program_t* root, const program_t* target, int want_offset) {
+  if (!root || !target || want_offset < 0) return false;
+  if (root == target && want_offset == 0) return true;
+  struct InhEntry {
+    const program_t* prog;
+    int offset;
+    bool operator==(const InhEntry& o) const { return prog == o.prog && offset == o.offset; }
+  };
+  struct InhHash {
+    size_t operator()(const InhEntry& e) const {
+      return std::hash<const program_t*>{}(e.prog) ^
+             (static_cast<size_t>(e.offset) * 2654435761u);
+    }
+  };
+  InhEntry small_seen[32];
+  size_t small_len = 0;
+  std::unique_ptr<std::unordered_set<InhEntry, InhHash>> overflow_seen;
+  auto mark_seen = [&](const InhEntry& e) -> bool {
+    if (!overflow_seen) {
+      for (size_t i = 0; i < small_len; i++) {
+        if (small_seen[i] == e) return false;
+      }
+      if (small_len < std::size(small_seen)) {
+        small_seen[small_len++] = e;
+        return true;
+      }
+      overflow_seen = std::make_unique<std::unordered_set<InhEntry, InhHash>>();
+      for (size_t i = 0; i < small_len; i++) overflow_seen->insert(small_seen[i]);
+    }
+    return overflow_seen->insert(e).second;
+  };
+  InhEntry small_stack[32];
+  size_t small_stack_len = 0;
+  std::unique_ptr<std::vector<InhEntry>> overflow_stack;
+  auto push_stack = [&](const InhEntry& e) {
+    if (!overflow_stack) {
+      if (small_stack_len < std::size(small_stack)) {
+        small_stack[small_stack_len++] = e;
+        return;
+      }
+      overflow_stack = std::make_unique<std::vector<InhEntry>>();
+      overflow_stack->reserve(std::size(small_stack) * 2);
+      overflow_stack->assign(small_stack, small_stack + small_stack_len);
+    }
+    overflow_stack->push_back(e);
+  };
+  auto pop_stack = [&](InhEntry& out) -> bool {
+    if (overflow_stack) {
+      if (overflow_stack->empty()) return false;
+      out = overflow_stack->back();
+      overflow_stack->pop_back();
+      return true;
+    }
+    if (small_stack_len == 0) return false;
+    out = small_stack[--small_stack_len];
+    return true;
+  };
+  push_stack({root, 0});
+  InhEntry cur{};
+  while (pop_stack(cur)) {
+    for (int i = 0; i < cur.prog->num_inherited; i++) {
+      const auto& inh = cur.prog->inherit[i];
+      if (!inh.prog) continue;
+      int const off = cur.offset + inh.variable_index_offset;
+      if (inh.prog == target && off == want_offset) return true;
+      InhEntry next{inh.prog, off};
+      if (mark_seen(next)) push_stack(next);
+    }
+  }
+  return false;
+}
+
 void scan_prog_globals(program_t* p, const char* shared_name, int offset, int inh_type, bool direct,
-                       int& visible_idx, int& hidden_idx,
-                       std::unordered_set<GlobalScanKey, GlobalScanKeyHash>& visited) {
+                       int& visible_idx, int& hidden_idx, GlobalVisitedSet& visited) {
   if (!p || p->num_variables_total == 0 || visible_idx >= 0) {
     return;
   }
-  if (!direct && !visited.insert({p, inh_type & DECL_ACCESS}).second) {
+  if (!direct && !visited.insert({p, inh_type & DECL_ACCESS})) {
     return;
   }
   int const first =
@@ -733,37 +666,7 @@ void scan_prog_globals(program_t* p, const char* shared_name, int offset, int in
 
 svalue_t* resolve_global(object_t* ob, const std::string& name, std::string& err,
                        program_t* scope_prog = nullptr, int var_offset = 0) {
-  if (!ob || (ob->flags & O_DESTRUCTED) || !ob->prog || !ob->variables) {
-    err = "object is gone";
-    return nullptr;
-  }
-  const char* shared = findstring(name.c_str());
-  if (!shared) {
-    err = "no such variable: " + name;
-    return nullptr;
-  }
-  int const total = ob->prog->num_variables_total;
-  if (scope_prog && scope_prog != ob->prog && var_offset >= 0 &&
-      var_offset + scope_prog->num_variables_total <= total) {
-    int vis = -1;
-    int hid = -1;
-    std::unordered_set<GlobalScanKey, GlobalScanKeyHash> visited;
-    scan_prog_globals(scope_prog, shared, var_offset, 0, true, vis, hid, visited);
-    int const idx = (vis >= 0) ? vis : hid;
-    if (idx >= 0 && idx < total) {
-      return &ob->variables[idx];
-    }
-  }
-  int vis = -1;
-  int hid = -1;
-  std::unordered_set<GlobalScanKey, GlobalScanKeyHash> visited;
-  scan_prog_globals(ob->prog, shared, 0, 0, true, vis, hid, visited);
-  int const idx = (vis >= 0) ? vis : hid;
-  if (idx >= 0 && idx < total) {
-    return &ob->variables[idx];
-  }
-  err = "no such variable: " + name;
-  return nullptr;
+  return resolve_global_var(ob, name, err, scope_prog, var_offset);
 }
 
 bool parse_index_name(const std::string& name, bool is_class, int& out) {
@@ -1019,6 +922,313 @@ bool sanitize_mudlib_path(const std::string& in, std::string& rel) {
 
 }  // namespace
 
+bool is_plain_lpc_value(uint32_t t) { return t != 0 && (t & T_ANY) == t && t != T_REF; }
+
+bool get_frame_regs(int idx, FrameRegs& out) {
+  if (idx >= kCoroFrameBase) {
+    lpc_coroutine_t* coro = coroutine_for_tid(idx - kCoroFrameBase);
+    if (!coro || !coro->prog) {
+      return false;
+    }
+    bool const ob_valid = coro->ob && !(coro->ob->flags & O_DESTRUCTED) &&
+                          coro->prog_generation == coro->ob->prog_generation &&
+                          coro->ob->prog == coro->object_prog;
+    out.synth.framekind = FRAME_FUNCTION;
+    out.synth.fr.table_index = coro->table_index;
+    out.entry = &out.synth;
+    out.prog = coro->prog;
+    out.ob = ob_valid ? coro->ob : nullptr;
+    out.prev_ob =
+        (ob_valid && coro->prev_ob && !(coro->prev_ob->flags & O_DESTRUCTED)) ? coro->prev_ob
+                                                                              : nullptr;
+    out.is_coro = true;
+    out.pc_ = coro->prog->program + coro->pc_offset;
+    out.fp_ = coro->frame;
+    out.top = true;
+    out.pre_fetch = false;
+    out.var_offset = coro->variable_index_offset;
+    out.nslots = coro->frame_size;
+    return true;
+  }
+  if (idx < 0 || idx >= frame_count()) {
+    return false;
+  }
+  control_stack_t* p = csp - idx;
+  out.entry = p;
+  out.top = (p == csp);
+  out.pre_fetch = out.top && !g_session.stopped_post_fetch;
+  if (out.top) {
+    out.prog = current_prog;
+    out.ob = current_object;
+    out.pc_ = pc;
+    out.fp_ = fp;
+    out.var_offset = variable_index_offset;
+  } else {
+    out.prog = p[1].prog;
+    out.ob = p[1].ob;
+    out.pc_ = p[1].pc;
+    out.fp_ = p[1].fp;
+    out.var_offset = p[1].variable_index_offset;
+  }
+  if (!out.prog) {
+    return false;
+  }
+  if (!out.fp_ || out.fp_ < start_of_stack || out.fp_ > sp) {
+    out.nslots = 0;
+  } else {
+    ptrdiff_t avail = std::min<ptrdiff_t>(sp - out.fp_ + 1, end_of_stack - out.fp_);
+    if (!out.top) {
+      control_stack_t* q = p + 1;
+      while (q <= csp &&
+             (frame_kind(q->framekind) == FRAME_CATCH || frame_kind(q->framekind) == FRAME_FAKE)) {
+        q++;
+      }
+      if (q <= csp && !(q == csp && is_uninitialized_top_frame(q))) {
+        svalue_t* callee_fp = (q == csp) ? fp : q[1].fp;
+        if (callee_fp >= out.fp_ && callee_fp <= end_of_stack) {
+          avail = std::min<ptrdiff_t>(avail, callee_fp - out.fp_);
+        }
+      }
+    }
+    out.nslots = static_cast<int>(std::min<ptrdiff_t>(avail, static_cast<ptrdiff_t>(INT_MAX)));
+    if (out.top) {
+      int na = -1;
+      int nl = -1;
+      frame_slot_counts(out, na, nl);
+      if (is_uninitialized_top_frame(p) || (na >= 0 && nl >= 0 && out.nslots < na + nl)) {
+        out.nslots = 0;
+      }
+    }
+  }
+  return true;
+}
+
+void frame_line_info(const FrameRegs& f, const char** file, int* line) {
+  if (!f.pc_ || !f.prog || f.prog == &fake_prog) {
+    get_explicit_line_number_info(f.pc_, f.prog, file, line);
+    return;
+  }
+  char* qpc = f.pre_fetch ? f.pc_ + 1 : f.pc_;
+  char* const end_pc = f.prog->program + f.prog->program_size;
+  if (qpc > end_pc) {
+    qpc = end_pc;
+  }
+  get_explicit_line_number_info(qpc, f.prog, file, line);
+}
+
+djson source_json_for_path(const char* file) { return source_json_for_impl(file); }
+
+svalue_t* resolve_frame_local(const FrameRegs& f, std::string_view name) {
+  if (!f.fp_ || name.empty()) {
+    return nullptr;
+  }
+  int na = -1;
+  int nl = -1;
+  frame_slot_counts(f, na, nl);
+  if (na < 0) {
+    return nullptr;
+  }
+  const control_stack_t* eff = enclosing_func_entry(f);
+  const lpc_local_names_t* slot_names = nullptr;
+  if (eff && frame_kind(eff->framekind) == FRAME_FUNCTION && f.prog) {
+    int const findex = static_cast<int>(eff->fr.table_index);
+    if (findex >= 0 && findex < f.prog->num_functions_defined) {
+      lpc_local_names_t** table = lpc_debugger_local_names(f.prog);
+      slot_names = table ? table[findex] : nullptr;
+    }
+  }
+  for (int pass = 0; pass < 2; pass++) {
+    bool const args = pass == 0;
+    int const n = slot_count(f, args, na, nl);
+    for (int i = 0; i < n; i++) {
+      int const slot = args ? i : na + i;
+      if (!is_plain_lpc_value(f.fp_[slot].type)) {
+        continue;
+      }
+      const char* real = slot_names ? slot_names->at(slot) : nullptr;
+      if (real) {
+        if (name == real) {
+          return f.fp_ + slot;
+        }
+      } else {
+        char fallback[24];
+        int const flen = snprintf(fallback, sizeof(fallback), "%s%d", args ? "arg" : "local", i);
+        if (flen > 0 && name == std::string_view(fallback, static_cast<size_t>(flen))) {
+          return f.fp_ + slot;
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
+svalue_t* resolve_global_var_ptr(object_t* ob, std::string_view name, std::string* err,
+                                 program_t* scope_prog, int var_offset) {
+  if (!ob || (ob->flags & O_DESTRUCTED) || !ob->prog || !ob->variables) {
+    if (err) *err = "object is gone";
+    return nullptr;
+  }
+  const char* shared = nullptr;
+  if (name.size() < 256) {
+    char buf[256];
+    if (!name.empty()) memcpy(buf, name.data(), name.size());
+    buf[name.size()] = '\0';
+    shared = findstring(buf);
+  } else {
+    std::string tmp(name);
+    shared = findstring(tmp.c_str());
+  }
+  if (!shared) {
+    if (err) *err = "no such variable: " + std::string(name);
+    return nullptr;
+  }
+  int const total = ob->prog->num_variables_total;
+  if (scope_prog && scope_prog != ob->prog && var_offset >= 0 &&
+      var_offset + scope_prog->num_variables_total <= total &&
+      program_inherits_at(ob->prog, scope_prog, var_offset)) {
+    int vis = -1;
+    int hid = -1;
+    GlobalVisitedSet visited;
+    scan_prog_globals(scope_prog, shared, var_offset, 0, true, vis, hid, visited);
+    int const idx = (vis >= 0) ? vis : hid;
+    if (idx >= 0 && idx < total) {
+      return &ob->variables[idx];
+    }
+  }
+  int vis = -1;
+  int hid = -1;
+  GlobalVisitedSet visited;
+  scan_prog_globals(ob->prog, shared, 0, 0, true, vis, hid, visited);
+  int const idx = (vis >= 0) ? vis : hid;
+  if (idx >= 0 && idx < total) {
+    return &ob->variables[idx];
+  }
+  if (err) *err = "no such variable: " + std::string(name);
+  return nullptr;
+}
+
+svalue_t* resolve_global_var(object_t* ob, const std::string& name, std::string& err,
+                             program_t* scope_prog, int var_offset) {
+  return resolve_global_var_ptr(ob, name, &err, scope_prog, var_offset);
+}
+
+const char* type_name_svalue(const svalue_t* sv) {
+  switch (sv->type) {
+    case T_NUMBER:
+      return "int";
+    case T_REAL:
+      return "float";
+    case T_STRING:
+      return "string";
+    case T_ARRAY:
+      return "array";
+    case T_MAPPING:
+      return "mapping";
+    case T_OBJECT:
+      return "object";
+    case T_FUNCTION:
+      return "function";
+    case T_BUFFER:
+      return "buffer";
+    case T_CLASS:
+      return "class";
+    case T_PROMISE:
+      return "promise";
+    case T_REF:
+      return "ref";
+    default:
+      return "mixed";
+  }
+}
+
+std::string preview_svalue(const svalue_t* sv) {
+  char buf[128];
+  switch (sv->type) {
+    case T_NUMBER:
+      return std::to_string(sv->u.number);
+    case T_REAL:
+      snprintf(buf, sizeof(buf), "%.10g", sv->u.real);
+      return buf;
+    case T_STRING:
+      return preview_string(sv);
+    case T_OBJECT:
+      if (!sv->u.ob || (sv->u.ob->flags & O_DESTRUCTED)) {
+        return "<destructed object>";
+      }
+      snprintf(buf, sizeof(buf), "OBJ(/%s)", sv->u.ob->obname);
+      return buf;
+    case T_ARRAY:
+      snprintf(buf, sizeof(buf), "({ %d elements })", sv->u.arr->size);
+      return buf;
+    case T_CLASS:
+      snprintf(buf, sizeof(buf), "class (%d members)", sv->u.arr->size);
+      return buf;
+    case T_MAPPING:
+      snprintf(buf, sizeof(buf), "([ %u entries ])", MAP_COUNT(sv->u.map));
+      return buf;
+    case T_FUNCTION:
+      return "(: function :)";
+    case T_BUFFER:
+      snprintf(buf, sizeof(buf), "<buffer %u bytes>", sv->u.buf->size);
+      return buf;
+    case T_PROMISE:
+      snprintf(buf, sizeof(buf), "<promise %s>",
+               sv->u.prom ? promise_state_name(sv->u.prom->state) : "?");
+      return buf;
+    case T_REF:
+      return "<reference>";
+    default:
+      snprintf(buf, sizeof(buf), "<type 0x%x>", sv->type);
+      return buf;
+  }
+}
+
+djson render_var_svalue(const std::string& name, svalue_t* sv, bool allow_handles) {
+  int ref = 0;
+  if (allow_handles) {
+    switch (sv->type) {
+      case T_ARRAY:
+        if (sv->u.arr->size > 0) {
+          ref = make_handle({VarHandle::kArray, 0, sv->u.arr});
+        }
+        break;
+      case T_CLASS:
+        if (sv->u.arr->size > 0) {
+          ref = make_handle({VarHandle::kClass, 0, sv->u.arr});
+        }
+        break;
+      case T_MAPPING:
+        if (MAP_COUNT(sv->u.map) > 0) {
+          ref = make_handle({VarHandle::kMapping, 0, sv->u.map});
+        }
+        break;
+      case T_BUFFER:
+        if (sv->u.buf->size > 0) {
+          ref = make_handle({VarHandle::kBuffer, 0, sv->u.buf});
+        }
+        break;
+      case T_OBJECT:
+        if (sv->u.ob && !(sv->u.ob->flags & O_DESTRUCTED) && sv->u.ob->prog &&
+            sv->u.ob->prog->num_variables_total > 0) {
+          ref = make_handle({VarHandle::kObject, 0, sv->u.ob});
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  djson var = {{"name", name},
+               {"value", preview_svalue(sv)},
+               {"type", type_name_svalue(sv)},
+               {"variablesReference", ref}};
+  if (sv->type == T_ARRAY) {
+    var["indexedVariables"] = sv->u.arr->size;
+  } else if (sv->type == T_MAPPING) {
+    var["namedVariables"] = MAP_COUNT(sv->u.map);
+  }
+  return var;
+}
+
 std::string strip_client_root_prefix(const std::string& path) {
   if (path.empty()) {
     return path;
@@ -1066,7 +1276,7 @@ djson render_frame(int id, const FrameRegs& f) {
 
   djson frame = {{"id", id},
                  {"name", fname + " (/" + (f.ob ? f.ob->obname : "?") + ")"},
-                 {"source", source_json_for(file)},
+                 {"source", source_json_for_path(file)},
                  {"line", line},
                  {"column", 1}};
   short const kind = frame_kind(f.entry->framekind);
@@ -1346,7 +1556,7 @@ djson build_loaded_sources() {
     if (!p || !seen.insert(p).second) {
       continue;
     }
-    sources.push_back(source_json_for(p->filename));
+    sources.push_back(source_json_for_path(p->filename));
   }
   return djson{{"sources", std::move(sources)}};
 }
@@ -1642,304 +1852,121 @@ bool read_mudlib_file(const std::string& path, std::string& out, std::string& er
 }
 
 // ---------------------------------------------------------------------------
-// Hover resolution (expression evaluation disabled for now)
+// Expression evaluation (pure C++ safe evaluator; eval.cc)
 // ---------------------------------------------------------------------------
 
 namespace {
 
-std::string trim_ascii(const std::string& s) {
-  size_t const b = s.find_first_not_of(" \t\r\n");
-  if (b == std::string::npos) {
-    return "";
-  }
-  size_t const e = s.find_last_not_of(" \t\r\n");
-  if (e == std::string::npos || e < b) {
-    return "";
-  }
-  return s.substr(b, e - b + 1);
-}
-
-std::string parse_ident_at(const std::string& s, size_t& pos) {
-  if (pos >= s.size() || !(isalpha(static_cast<unsigned char>(s[pos])) || s[pos] == '_')) {
-    return "";
-  }
-  size_t const start = pos++;
-  while (pos < s.size() && (isalnum(static_cast<unsigned char>(s[pos])) || s[pos] == '_')) {
-    pos++;
-  }
-  return s.substr(start, pos - start);
-}
-
-bool parse_quoted_string_at(const std::string& s, size_t& pos, std::string& out) {
-  if (pos >= s.size() || s[pos] != '"') {
-    return false;
-  }
-  pos++;
-  out.clear();
-  while (pos < s.size()) {
-    char const c = s[pos++];
-    if (c == '"') {
-      return true;
-    }
-    if (c == '\\' && pos < s.size()) {
-      char const n = s[pos++];
-      switch (n) {
-        case 'n':
-          out += '\n';
-          break;
-        case 't':
-          out += '\t';
-          break;
-        case 'r':
-          out += '\r';
-          break;
-        case '"':
-          out += '"';
-          break;
-        case '\\':
-          out += '\\';
-          break;
-        default:
-          out += c;
-          out += n;
-          break;
-      }
-      continue;
-    }
-    out += c;
-  }
-  return false;
-}
-
-void frame_slots(const FrameRegs& f, std::vector<std::string>& names,
-                 std::vector<svalue_t*>& slots) {
-  std::string fname;
-  int na, nl;
-  frame_func(f, fname, na, nl);
-  if (na < 0 || !f.fp_) {
-    return;
-  }
-  const control_stack_t* eff = enclosing_func_entry(f);
-  const lpc_local_names_t* slot_names = nullptr;
-  if (eff && frame_kind(eff->framekind) == FRAME_FUNCTION && f.prog) {
-    int const findex = static_cast<int>(eff->fr.table_index);
-    if (findex >= 0 && findex < f.prog->num_functions_defined) {
-      lpc_local_names_t** table = lpc_debugger_local_names(f.prog);
-      slot_names = table ? table[findex] : nullptr;
-    }
-  }
-  for (int pass = 0; pass < 2; pass++) {
-    bool const args = pass == 0;
-    int const n = slot_count(f, args, na, nl);
-    for (int i = 0; i < n; i++) {
-      int const slot = args ? i : na + i;
-      if (!is_plain_lpc_value(f.fp_[slot].type)) {
-        continue;  // raw T_REF / internal lvalue / error-handler slots cannot be inspected directly
-      }
-      const char* real = slot_names ? slot_names->at(slot) : nullptr;
-      std::string name = real ? real : ((args ? "arg" : "local") + std::to_string(i));
-      names.push_back(std::move(name));
-      slots.push_back(f.fp_ + slot);
-    }
-  }
-}
-
-bool resolve_hover_path(const FrameRegs& f, const std::string& raw_expr, const svalue_t*& out_sv,
-                        svalue_t& temp_byte, std::string& err) {
-  constexpr size_t kMaxHoverExprBytes = 4096;
-  constexpr size_t kMaxHoverSteps = 64;
-  if (raw_expr.size() > kMaxHoverExprBytes) {
-    err = "hover expression too long";
-    return false;
-  }
-  std::string const expr = trim_ascii(raw_expr);
-  size_t pos = 0;
-  std::string const base = parse_ident_at(expr, pos);
-  if (base.empty()) {
-    err = "hover shows plain variables and member paths";
-    return false;
-  }
-  std::vector<std::string> names;
-  std::vector<svalue_t*> slots;
-  frame_slots(f, names, slots);
-  const svalue_t* cur = nullptr;
-  for (size_t i = 0; i < names.size() && !cur; i++) {
-    if (names[i] == base) {
-      cur = slots[i];
-    }
-  }
-  if (!cur) {
-    std::string ignored;
-    cur = resolve_global(f.ob, base, ignored, f.prog, f.var_offset);
-  }
-  if (!cur) {
-    err = "not a variable here";
-    return false;
-  }
-
-  auto skip_spaces = [&] {
-    while (pos < expr.size() && (expr[pos] == ' ' || expr[pos] == '\t')) {
-      pos++;
-    }
-  };
-  size_t steps = 0;
-  while (pos < expr.size()) {
-    if (++steps > kMaxHoverSteps) {
-      err = "hover path too deep";
-      return false;
-    }
-    if (expr[pos] == '[') {
-      pos++;
-      skip_spaces();
-      if (pos < expr.size() && expr[pos] == '"') {
-        std::string key;
-        if (!parse_quoted_string_at(expr, pos, key)) {
-          err = "hover shows plain variables and member paths";
-          return false;
-        }
-        skip_spaces();
-        if (pos >= expr.size() || expr[pos] != ']') {
-          err = "hover shows plain variables and member paths";
-          return false;
-        }
-        pos++;
-        if (cur->type != T_MAPPING || !cur->u.map) {
-          err = "string index requires a mapping";
-          return false;
-        }
-        svalue_t* v = find_string_in_mapping(cur->u.map, key.c_str());
-        if (v == &const0u) {
-          err = "no such mapping key";
-          return false;
-        }
-        cur = v;
-      } else {
-        size_t const num_start = pos;
-        if (pos < expr.size() && expr[pos] == '-') {
-          pos++;
-        }
-        size_t const digits = pos;
-        while (pos < expr.size() && isdigit(static_cast<unsigned char>(expr[pos]))) {
-          pos++;
-        }
-        if (pos == digits) {
-          err = "hover shows plain variables and member paths";
-          return false;
-        }
-        errno = 0;
-        char* endp = nullptr;
-        long long const idx = strtoll(expr.substr(num_start, pos - num_start).c_str(), &endp, 10);
-        if (errno != 0) {
-          err = "index out of range";
-          return false;
-        }
-        skip_spaces();
-        if (pos >= expr.size() || expr[pos] != ']') {
-          err = "hover shows plain variables and member paths";
-          return false;
-        }
-        pos++;
-        if ((cur->type == T_ARRAY || cur->type == T_CLASS) && cur->u.arr) {
-          if (idx < 0 || idx >= cur->u.arr->size) {
-            err = "index out of range";
-            return false;
+size_t estimate_svalue_bytes(const svalue_t* sv, int depth = 0, size_t cap = kMaxEvalTempBytes) {
+  if (!sv || cap == 0) return 0;
+  size_t total = sizeof(svalue_t);
+  switch (sv->type) {
+    case T_STRING:
+      total += sv->u.string ? static_cast<size_t>(SVALUE_STRLEN(sv)) + 1 : 0;
+      break;
+    case T_BUFFER:
+      total += sv->u.buf ? sizeof(buffer_t) + sv->u.buf->size : 0;
+      break;
+    case T_ARRAY:
+    case T_CLASS:
+      if (sv->u.arr) {
+        total += sizeof(array_t) + static_cast<size_t>(sv->u.arr->size) * sizeof(svalue_t);
+        if (depth < 3 && total < cap) {
+          int const n = sv->u.arr->size;
+          for (int i = 0; i < n && total < cap; i++) {
+            total += estimate_svalue_bytes(&sv->u.arr->item[i], depth + 1, cap - total);
           }
-          cur = &cur->u.arr->item[idx];
-        } else if (cur->type == T_BUFFER && cur->u.buf) {
-          if (idx < 0 || idx >= static_cast<long long>(cur->u.buf->size)) {
-            err = "index out of range";
-            return false;
-          }
-          temp_byte = const0;
-          temp_byte.type = T_NUMBER;
-          temp_byte.subtype = 0;
-          temp_byte.u.number = cur->u.buf->item[idx];
-          cur = &temp_byte;
-        } else if (cur->type == T_MAPPING && cur->u.map) {
-          svalue_t key{};
-          key.type = T_NUMBER;
-          key.u.number = static_cast<LPC_INT>(idx);
-          svalue_t* v = find_in_mapping(cur->u.map, key);
-          if (v == &const0u) {
-            err = "no such mapping key";
-            return false;
-          }
-          cur = v;
-        } else {
-          err = "cannot index value";
-          return false;
         }
       }
-    } else if (expr[pos] == '.') {
-      pos++;
-      std::string const key = parse_ident_at(expr, pos);
-      if (key.empty()) {
-        err = "hover shows plain variables and member paths";
-        return false;
+      break;
+    case T_MAPPING:
+      if (sv->u.map) {
+        mapping_t* m = sv->u.map;
+        unsigned int const count = MAP_COUNT(m);
+        total += sizeof(mapping_t) +
+                 (static_cast<size_t>(m->table_size) + 1) * sizeof(mapping_node_t*) +
+                 static_cast<size_t>(count) * sizeof(mapping_node_t);
+        if (count > 0 && depth < 3 && total < cap) {
+          unsigned int seen = 0;
+          for (unsigned int b = 0; b <= m->table_size && total < cap && seen < count; b++) {
+            for (mapping_node_t* node = m->table[b]; node && total < cap; node = node->next) {
+              seen++;
+              total += estimate_svalue_bytes(&node->values[0], depth + 1, cap - total);
+              if (total < cap) {
+                total += estimate_svalue_bytes(&node->values[1], depth + 1, cap - total);
+              }
+            }
+          }
+        }
       }
-      if (cur->type != T_MAPPING || !cur->u.map) {
-        err = "member lookup requires a mapping";
-        return false;
+      break;
+    case T_OBJECT:
+      if (sv->u.ob && !(sv->u.ob->flags & O_DESTRUCTED) && sv->u.ob->prog) {
+        total += sizeof(object_t) +
+                 static_cast<size_t>(sv->u.ob->prog->num_variables_total) * sizeof(svalue_t);
       }
-      svalue_t* v = find_string_in_mapping(cur->u.map, key.c_str());
-      if (v == &const0u) {
-        err = "no such mapping key";
-        return false;
-      }
-      cur = v;
-    } else if (pos + 1 < expr.size() && expr[pos] == '-' && expr[pos + 1] == '>') {
-      pos += 2;
-      std::string const member = parse_ident_at(expr, pos);
-      if (member.empty()) {
-        err = "hover shows plain variables and member paths";
-        return false;
-      }
-      if (cur->type != T_OBJECT || !cur->u.ob || (cur->u.ob->flags & O_DESTRUCTED)) {
-        err = "-> lookup requires a live object";
-        return false;
-      }
-      std::string ignored;
-      svalue_t* v = resolve_global(cur->u.ob, member, ignored);
-      if (!v) {
-        err = "no such object variable";
-        return false;
-      }
-      cur = v;
-    } else {
-      err = "hover shows plain variables and member paths";
-      return false;
-    }
+      break;
+    default:
+      break;
   }
-  out_sv = cur;
-  return true;
+  return std::min(total, cap);
 }
 
 }  // namespace
 
-djson evaluate_request(const djson& args, std::string& err) {
+djson evaluate_request(const djson& args, std::string& err, bool allow_frame) {
   std::string const expr = json_str(args, "expression");
-  std::string const context = json_str(args, "context");
-  int const frame_id = json_arg_int(args, "frameId", 0);
-
-  if (context == "hover") {
-    FrameRegs f;
-    if (!get_frame(frame_id, f)) {
-      err = "no such frame";
-      return djson();
+  FrameRegs f;
+  const FrameRegs* frame_ptr = nullptr;
+  if (allow_frame) {
+    if (args.contains("frameId") && !args["frameId"].is_null()) {
+      int const frame_id = json_arg_int(args, "frameId", -1);
+      if (!get_frame_regs(frame_id, f)) {
+        err = "no such frame";
+        return djson();
+      }
+      frame_ptr = &f;
+    } else if (frame_count() > 0 && get_frame_regs(0, f)) {
+      frame_ptr = &f;
     }
-    const svalue_t* target = nullptr;
-    svalue_t temp_byte = const0;
-    if (!resolve_hover_path(f, expr, target, temp_byte, err)) {
-      return djson();
-    }
-    djson var = render_var(expr, const_cast<svalue_t*>(target));
-    return djson{{"result", var["value"]},
-                 {"type", var["type"]},
-                 {"variablesReference", var["variablesReference"]}};
   }
 
-  err = "expression evaluation is disabled";
-  return djson();
+  EvalValue result_val;
+  if (!eval_expr_text(expr, frame_ptr, result_val, err)) {
+    return djson();
+  }
+
+  svalue_t& sv = result_val.mut_sv();
+  void* const compound_ptr = compound_handle_ptr(&sv);
+  bool const can_try_pin = (g_session.stopped && allow_frame && compound_ptr != nullptr);
+  bool const already_pinned = can_try_pin && (g_session.eval_temp_ptrs.count(compound_ptr) > 0);
+  size_t const est_bytes =
+      (can_try_pin && !already_pinned && g_session.eval_temps.size() < kMaxEvalTemps)
+          ? estimate_svalue_bytes(&sv, 0, kMaxEvalTempBytes + 1)
+          : 0;
+  bool const can_pin =
+      can_try_pin &&
+      (already_pinned ||
+       (g_session.eval_temps.size() < kMaxEvalTemps && est_bytes <= kMaxEvalTempBytes &&
+        g_session.eval_temp_bytes <= kMaxEvalTempBytes - est_bytes));
+  djson var = render_var_svalue(expr, &sv, can_pin);
+  int const vref = json_arg_int(var, "variablesReference", 0);
+  if (vref > 0 && compound_ptr != nullptr &&
+      g_session.eval_temp_ptrs.insert(compound_ptr).second) {
+    g_session.eval_temps.push_back(result_val.release());
+    g_session.eval_temp_bytes += est_bytes;
+  }
+
+  djson body = {{"result", var["value"]},
+                {"type", var["type"]},
+                {"variablesReference", vref}};
+  if (var.contains("indexedVariables")) {
+    body["indexedVariables"] = var["indexedVariables"];
+  }
+  if (var.contains("namedVariables")) {
+    body["namedVariables"] = var["namedVariables"];
+  }
+  return body;
 }
 
 // ---------------------------------------------------------------------------
@@ -2077,7 +2104,7 @@ djson disassemble_request(const djson& args, std::string& err) {
     }
     if (r.file && r.line > 0) {
       if (r.file != last_file || r.line != last_line) {
-        ins["location"] = source_json_for(r.file);
+        ins["location"] = source_json_for_path(r.file);
         ins["line"] = r.line;
         last_file = r.file;
         last_line = r.line;

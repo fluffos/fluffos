@@ -8,7 +8,7 @@ title: cli / lpcdbg
 running FluffOS drivers. It connects directly to the driver's plain-TCP
 [Debug Adapter Protocol (DAP)](/concepts/general/debugger) listener (`Content-Length`
 framing) with no extra runtime dependencies (links vendored libevent), letting you
-set breakpoints, single-step source or bytecode, inspect and edit live variables,
+set breakpoints, single-step source or bytecode, evaluate expressions, inspect and edit live variables,
 inspect parked `async` coroutines, and browse loaded mudlib objects right from an
 SSH terminal. All source files are fetched directly from the running driver over
 the DAP `source` request rather than read from local disk.
@@ -69,9 +69,9 @@ console:
 
 | Command | Aliases | Description |
 |---|---|---|
-| `b [file:]line [hit <cond>]` | `break` | Set a line breakpoint (pending if file is not loaded yet) with an optional `hitCondition` (e.g. `hit >= 3`). |
-| `b <func> [hit <cond>]` / `fb <func>` | — | Set a function breakpoint (`create` or `/std/room::create`). |
-| `info breakpoints` | `i b`, `i bp` | List all line and function breakpoints with state and hit conditions. |
+| `b [file:]line [if <expr>] [hit <cond>] [log <msg>]` | `break` | Set a line breakpoint (pending if file is not loaded yet) with optional condition (`if`), hit condition (`hit >= 3`), and logpoint message (`log "x={x}"`). |
+| `b <func> [clauses]` / `fb <func> [clauses]` | — | Set a function breakpoint (`create` or `/std/room::create`) with optional `if`/`hit`/`log` clauses. |
+| `info breakpoints` | `i b`, `i bp` | List all line and function breakpoints with state, conditions, hit conditions, and logpoint messages. |
 | `delete [num]` | `d [num]` | Delete one breakpoint by number, or all breakpoints if omitted. |
 | `c` | `continue` | Resume execution (also resumes if you later `quit` while paused). |
 | `n` / `s` / `fin` | `next`, `step`, `finish` | Step over (`n`), step into (`s`), or step out (`fin`). |
@@ -81,7 +81,7 @@ console:
 | `bt` | `backtrace`, `where` | Print the call stack with program names, source paths, and line numbers. |
 | `frame <n>` / `up` / `down` | `f <n>` | Select a frame in the current call stack for variable/source inspection. |
 | `info locals` / `args` / `globals` | `i locals`, `i lo` | Print frame arguments, locals (with expanded mappings/arrays), and object globals. |
-| `p <expr>` | `print <expr>` | Read-only hover lookup (`m["k"]`, `arr[0]`, `ob->var`) with no code execution. |
+| `p <expr>` / `eval <expr>` | `print <expr>` | Evaluate a side-effect-free LPC expression (`sizeof(arr)`, `m["k"]`, `ob->var`; works stopped via `evaluate` and running via `fluffos/eval`). |
 | `set <var> = <literal>` | — | Mutate a local, argument, or object global in-place (`int`, `float`, or `"string"`). |
 | `info threads` / `thread <id>` | `i th`, `t <id>` | List Thread #1 and any `async` coroutines parked on `await`, and switch focus between them. |
 | `list [file[:line]]` | `l` | Fetch mudlib source over the DAP session and print 11 lines around the current frame or target file/line. |
@@ -104,8 +104,9 @@ Inside `(lpcdbg)`:
 (lpcdbg) b /demo/combat.lpc:25
 Breakpoint 1 at /demo/combat.lpc:25 (pending until loaded)
 Breakpoint 1, resolve_attack () at /demo/combat.lpc:25
-(lpcdbg) p sword["name"]
-$1 = "Frostbrand" (string)
+(lpcdbg) p sword["name"] + " (" + sizeof(keys(sword)) + ")"
+$1 = "Frostbrand (3)" (string)
+(lpcdbg) b /std/room:42 if hp < 10 hit >= 2 log "low hp={hp}"
 (lpcdbg) set bonus = 50
 bonus = 50 (int)
 (lpcdbg) s

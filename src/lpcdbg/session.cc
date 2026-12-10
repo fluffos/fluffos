@@ -153,22 +153,237 @@ std::string short_func_name(const std::string& full_name) {
 }
 
 // Parse optional `hit <cond>` clause; return false if `hit` was given with no condition.
-bool split_hit_clause(std::string& spec, std::string& hit_cond) {
-  hit_cond.clear();
-  std::string lower(spec.size(), '\0');
-  for (size_t i = 0; i < spec.size(); ++i) {
-    lower[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(spec[i])));
+bool match_kw_ci(std::string_view sv, size_t pos, std::string_view kw) {
+  if (pos + kw.size() > sv.size()) return false;
+  for (size_t k = 0; k < kw.size(); ++k) {
+    if (std::tolower(static_cast<unsigned char>(sv[pos + k])) != kw[k]) return false;
   }
-  size_t pos = lower.rfind(" hit ");
-  if (pos != std::string::npos) {
-    hit_cond = trim_copy(std::string_view(spec).substr(pos + 5));
-    spec = trim_copy(std::string_view(spec).substr(0, pos));
-    return !hit_cond.empty();
-  }
-  if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, " hit") == 0) {
+  if (pos + kw.size() < sv.size() &&
+      !std::isspace(static_cast<unsigned char>(sv[pos + kw.size()]))) {
     return false;
   }
   return true;
+}
+
+void skip_quoted_token(std::string_view sv, size_t& i) {
+  char const q = sv[i++];
+  while (i < sv.size()) {
+    char const c = sv[i++];
+    if (c == '\\' && i < sv.size()) {
+      ++i;
+      continue;
+    }
+    if (c == q) break;
+  }
+}
+
+static bool parse_quoted_log_segment(std::string_view sv, size_t& i, std::string& decoded,
+                                     std::string& err) {
+  ++i;  // consume opening '"'
+  decoded.clear();
+  bool closed = false;
+  while (i < sv.size()) {
+    char const sc = sv[i++];
+    if (sc == '"') {
+      closed = true;
+      break;
+    }
+    if (sc == '\\' && i < sv.size()) {
+      char const esc = sv[i++];
+      switch (esc) {
+        case 'n':
+          decoded += '\n';
+          break;
+        case 'r':
+          decoded += '\r';
+          break;
+        case 't':
+          decoded += '\t';
+          break;
+        case '"':
+          decoded += '"';
+          break;
+        case '\\':
+          decoded += '\\';
+          break;
+        default:
+          decoded += '\\';
+          decoded += esc;
+          break;
+      }
+    } else {
+      decoded += sc;
+    }
+  }
+  if (!closed) {
+    err = "Unterminated quoted string after 'log'.";
+    return false;
+  }
+  if (decoded.empty()) {
+    err = "Empty message after 'log'.";
+    return false;
+  }
+  return true;
+}
+
+static std::string format_bp_log_display(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (char ch : raw) {
+    switch (ch) {
+      case '\\':
+        out += "\\\\";
+        break;
+      case '"':
+        out += "\\\"";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        out.push_back(ch);
+        break;
+    }
+  }
+  return out;
+}
+
+bool parse_bp_clauses(const std::string& raw, std::string& target, std::string& cond,
+                      std::string& hit_cond, std::string& log_msg, std::string& err) {
+  target.clear();
+  cond.clear();
+  hit_cond.clear();
+  log_msg.clear();
+  err.clear();
+
+  enum class Clause : uint8_t { kTarget, kIf, kHit, kLog };
+  Clause active = Clause::kTarget;
+  bool seen[4] = {false, false, false, false};
+
+  std::string_view sv(raw);
+  size_t seg_start = 0;
+  size_t i = 0;
+  int depth = 0;
+
+  auto commit_seg = [&](Clause cl, std::string_view seg) -> bool {
+    std::string trimmed = trim_copy(seg);
+    switch (cl) {
+      case Clause::kTarget:
+        target = std::move(trimmed);
+        return true;
+      case Clause::kIf:
+        if (trimmed.empty()) {
+          err = "Missing expression after 'if'.";
+          return false;
+        }
+        cond = std::move(trimmed);
+        return true;
+      case Clause::kHit:
+        if (trimmed.empty()) {
+          err = "Missing condition after 'hit'.";
+          return false;
+        }
+        hit_cond = std::move(trimmed);
+        return true;
+      case Clause::kLog:
+        if (trimmed.empty()) {
+          err = "Missing message after 'log'.";
+          return false;
+        }
+        log_msg = std::move(trimmed);
+        return true;
+    }
+    return true;
+  };
+
+  auto enter_kw = [&](Clause cl, size_t kw_len) -> bool {
+    size_t idx = static_cast<size_t>(cl);
+    if (seen[idx]) {
+      const char* name = (cl == Clause::kIf) ? "if" : (cl == Clause::kHit ? "hit" : "log");
+      err = std::string("Duplicate '") + name + "' clause.";
+      return false;
+    }
+    seen[idx] = true;
+    i += kw_len;
+    while (i < sv.size() && std::isspace(static_cast<unsigned char>(sv[i]))) ++i;
+    active = cl;
+    seg_start = i;
+    return true;
+  };
+
+  while (i < sv.size()) {
+    char const c = sv[i];
+    if (c == '"' || c == '\'') {
+      skip_quoted_token(sv, i);
+      continue;
+    }
+    if (c == '(' || c == '[' || c == '{') {
+      ++depth;
+      ++i;
+      continue;
+    }
+    if (c == ')' || c == ']' || c == '}') {
+      if (depth > 0) --depth;
+      ++i;
+      continue;
+    }
+    if (depth == 0 && (i == 0 || std::isspace(static_cast<unsigned char>(sv[i - 1])))) {
+      auto has_nonspace_after = [&](size_t pos) {
+        while (pos < sv.size() && std::isspace(static_cast<unsigned char>(sv[pos]))) ++pos;
+        return pos < sv.size();
+      };
+      Clause next_cl = active;
+      size_t kw_len = 0;
+      if (match_kw_ci(sv, i, "if")) {
+        next_cl = Clause::kIf;
+        kw_len = 2;
+      } else if (match_kw_ci(sv, i, "hit") && (i > 0 || has_nonspace_after(i + 3))) {
+        next_cl = Clause::kHit;
+        kw_len = 3;
+      } else if (match_kw_ci(sv, i, "log") && (i > 0 || has_nonspace_after(i + 3))) {
+        next_cl = Clause::kLog;
+        kw_len = 3;
+      }
+      if (kw_len > 0) {
+        if (!commit_seg(active, sv.substr(seg_start, i - seg_start))) return false;
+        if (!enter_kw(next_cl, kw_len)) return false;
+        if (next_cl != Clause::kLog) continue;
+        if (i >= sv.size()) {
+          err = "Missing message after 'log'.";
+          return false;
+        }
+        if (sv[i] != '"') {
+          return commit_seg(Clause::kLog, sv.substr(i));
+        }
+        if (!parse_quoted_log_segment(sv, i, log_msg, err)) return false;
+        while (i < sv.size() && std::isspace(static_cast<unsigned char>(sv[i]))) ++i;
+        if (i >= sv.size()) return true;
+        if (match_kw_ci(sv, i, "if")) {
+          if (!enter_kw(Clause::kIf, 2)) return false;
+          continue;
+        }
+        if (match_kw_ci(sv, i, "hit")) {
+          if (!enter_kw(Clause::kHit, 3)) return false;
+          continue;
+        }
+        if (match_kw_ci(sv, i, "log")) {
+          err = "Duplicate 'log' clause.";
+          return false;
+        }
+        err = "Unexpected text after quoted 'log' message.";
+        return false;
+      }
+    }
+    ++i;
+  }
+
+  return commit_seg(active, sv.substr(seg_start));
 }
 
 bool is_rejected_bp_msg(std::string_view msg) {
@@ -187,13 +402,14 @@ bool is_rejected_bp_msg(std::string_view msg) {
   return true;
 }
 
-constexpr std::array<std::string_view, 48> kCommands = {{
+constexpr std::array<std::string_view, 49> kCommands = {{
     "b",       "backtrace", "break",    "bt",     "c",       "catch",  "continue", "d",
-    "delete",  "detach",    "disas",    "disassemble", "down", "f",     "fb",       "files",
-    "fin",     "finish",    "frame",    "h",      "help",    "i",      "info",     "l",
-    "layout",  "list",      "n",        "next",   "nexti",   "ni",     "object",   "objects",
-    "p",       "pause",     "print",    "q",      "quit",    "s",      "set",      "si",
-    "sources", "step",      "stepi",    "t",      "thread",  "up",     "wait",     "where",
+    "delete",  "detach",    "disas",    "disassemble", "down", "eval",  "f",        "fb",
+    "files",   "fin",       "finish",   "frame",  "h",       "help",   "i",        "info",
+    "l",       "layout",    "list",     "n",      "next",    "nexti",  "ni",       "object",
+    "objects", "p",         "pause",    "print",  "q",       "quit",   "s",        "set",
+    "si",      "sources",   "step",     "stepi",  "t",       "thread", "up",       "wait",
+    "where",
 }};
 
 }  // namespace
@@ -989,6 +1205,12 @@ bool DebugSession::sync_line_breakpoints(const std::string& bp_key) {
       if (!line_bps_[i].hit_condition.empty()) {
         entry["hitCondition"] = line_bps_[i].hit_condition;
       }
+      if (!line_bps_[i].condition.empty()) {
+        entry["condition"] = line_bps_[i].condition;
+      }
+      if (!line_bps_[i].log_message.empty()) {
+        entry["logMessage"] = line_bps_[i].log_message;
+      }
       req_bps.push_back(std::move(entry));
     }
   }
@@ -1034,6 +1256,12 @@ bool DebugSession::sync_func_breakpoints() {
     if (!fbp.hit_condition.empty()) {
       entry["hitCondition"] = fbp.hit_condition;
     }
+    if (!fbp.condition.empty()) {
+      entry["condition"] = fbp.condition;
+    }
+    if (!fbp.log_message.empty()) {
+      entry["logMessage"] = fbp.log_message;
+    }
     req_bps.push_back(std::move(entry));
   }
 
@@ -1061,14 +1289,19 @@ bool DebugSession::sync_func_breakpoints() {
 }
 
 bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
-  std::string spec = trim_copy(raw_arg);
-  if (spec.empty()) {
-    log("Usage: b [file:]line [hit <cond>]  or  b <func> [hit <cond>]", MsgLevel::Warn);
+  std::string trimmed = trim_copy(raw_arg);
+  if (trimmed.empty()) {
+    log("Usage: b [file:]line [if <expr>] [hit <cond>] [log <msg>]  or  fb <func> [if <expr>] [hit <cond>] [log <msg>]",
+        MsgLevel::Warn);
     return false;
   }
-  std::string hit_cond;
-  if (!split_hit_clause(spec, hit_cond)) {
-    log("Missing condition after 'hit'.", MsgLevel::Warn);
+  std::string spec, cond_expr, hit_cond, log_msg, parse_err;
+  if (!parse_bp_clauses(trimmed, spec, cond_expr, hit_cond, log_msg, parse_err)) {
+    log(parse_err, MsgLevel::Warn);
+    return false;
+  }
+  if (spec.empty()) {
+    log("Missing breakpoint target before clauses.", MsgLevel::Warn);
     return false;
   }
 
@@ -1115,6 +1348,8 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
     bp.req_line = parsed_line;
     bp.line = parsed_line;
     bp.hit_condition = std::move(hit_cond);
+    bp.condition = std::move(cond_expr);
+    bp.log_message = std::move(log_msg);
     line_bps_.push_back(bp);
     if (!sync_line_breakpoints(bp.bp_key)) {
       line_bps_.pop_back();
@@ -1151,6 +1386,8 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
   fbp.num = next_bp_num_;
   fbp.name = std::move(spec);
   fbp.hit_condition = std::move(hit_cond);
+  fbp.condition = std::move(cond_expr);
+  fbp.log_message = std::move(log_msg);
   func_bps_.push_back(std::move(fbp));
   if (!sync_func_breakpoints()) {
     func_bps_.pop_back();
@@ -1398,7 +1635,7 @@ bool DebugSession::print_scopes_filtered(const std::string& filter_scope) {
         ++expanded_count;
         nlohmann::json ch_resp;
         err.clear();
-        if (!send_req("variables", {{"variablesReference", child_ref}, {"start", 0}, {"count", 16}},
+        if (!send_req("variables", {{"variablesReference", child_ref}, {"start", 0}, {"count", 17}},
                       ch_resp, err)) {
           if (!is_connected() || !err.empty()) {
             log("variables failed: " + err, MsgLevel::Error);
@@ -1421,7 +1658,7 @@ bool DebugSession::print_scopes_filtered(const std::string& filter_scope) {
                 summary += j_str(children[ci], "name") + ": " + j_str(children[ci], "value");
               }
             }
-            if (children.size() >= 16) {
+            if (children.size() > 16) {
               summary += ", ...";
             }
             summary += is_arr_like ? " })" : " ])";
@@ -1453,17 +1690,23 @@ bool DebugSession::cmd_info(const std::string& raw_arg) {
     log("Num  Type       State     What", MsgLevel::Info);
     for (const auto& bp : line_bps_) {
       std::string st = bp.verified ? "verified" : "pending ";
-      std::string hit = bp.hit_condition.empty() ? "" : ("  hit " + bp.hit_condition);
+      std::string extra =
+          (bp.condition.empty() ? "" : ("  if " + bp.condition)) +
+          (bp.hit_condition.empty() ? "" : ("  hit " + bp.hit_condition)) +
+          (bp.log_message.empty() ? "" : ("  log \"" + format_bp_log_display(bp.log_message) + "\""));
       std::string note = bp.message.empty() ? "" : ("  (" + bp.message + ")");
       log(" " + std::to_string(bp.num) + "   line       " + st + "  " + bp.path + ":" +
-              std::to_string(bp.line) + hit + note,
+              std::to_string(bp.line) + extra + note,
           MsgLevel::Normal);
     }
     for (const auto& fbp : func_bps_) {
       std::string st = fbp.verified ? "verified" : "pending ";
-      std::string hit = fbp.hit_condition.empty() ? "" : ("  hit " + fbp.hit_condition);
+      std::string extra =
+          (fbp.condition.empty() ? "" : ("  if " + fbp.condition)) +
+          (fbp.hit_condition.empty() ? "" : ("  hit " + fbp.hit_condition)) +
+          (fbp.log_message.empty() ? "" : ("  log \"" + format_bp_log_display(fbp.log_message) + "\""));
       std::string note = fbp.message.empty() ? "" : ("  (" + fbp.message + ")");
-      log(" " + std::to_string(fbp.num) + "   function   " + st + "  " + fbp.name + hit + note,
+      log(" " + std::to_string(fbp.num) + "   function   " + st + "  " + fbp.name + extra + note,
           MsgLevel::Normal);
     }
     return true;
@@ -1489,18 +1732,25 @@ bool DebugSession::cmd_info(const std::string& raw_arg) {
 bool DebugSession::cmd_print(const std::string& raw_expr) {
   std::string expr = trim_copy(raw_expr);
   if (expr.empty()) {
-    log("Usage: p <variable-or-path>", MsgLevel::Warn);
-    return false;
-  }
-  const FrameInfo* fr = current_frame();
-  if (!paused_ || !fr) {
-    log("Hover inspection requires the VM to be paused.", MsgLevel::Warn);
+    log("Usage: p <expr>  |  eval <expr>", MsgLevel::Warn);
     return false;
   }
   nlohmann::json resp;
   std::string err;
-  if (!send_req("evaluate", {{"expression", expr}, {"frameId", fr->id}, {"context", "hover"}}, resp,
-                err)) {
+  bool sent = false;
+  if (paused_) {
+    const FrameInfo* fr = current_frame();
+    if (!fr) {
+      log("No frame selected.", MsgLevel::Warn);
+      return false;
+    }
+    sent = send_req("evaluate",
+                    {{"expression", std::move(expr)}, {"frameId", fr->id}, {"context", "repl"}},
+                    resp, err);
+  } else {
+    sent = send_req("fluffos/eval", {{"expression", std::move(expr)}}, resp, err);
+  }
+  if (!sent) {
     log("evaluate failed: " + err, MsgLevel::Error);
     return false;
   }
@@ -1518,7 +1768,7 @@ bool DebugSession::cmd_print(const std::string& raw_expr) {
   int child_ref = j_int(b, "variablesReference", 0);
   if (child_ref > 0) {
     nlohmann::json ch_resp;
-    if (send_req("variables", {{"variablesReference", child_ref}, {"start", 0}, {"count", 20}},
+    if (send_req("variables", {{"variablesReference", child_ref}, {"start", 0}, {"count", 21}},
                  ch_resp, err) &&
         j_bool(ch_resp, "success", false)) {
       const auto& children = j_arr(j_obj(ch_resp, "body"), "variables");
@@ -1529,7 +1779,7 @@ bool DebugSession::cmd_print(const std::string& raw_expr) {
         log("  " + j_str(c, "name") + " = " + j_str(c, "value") + " (" + j_str(c, "type") + ")",
             MsgLevel::Normal);
       }
-      if (children.size() >= 20) {
+      if (children.size() > 20) {
         log("  ... (more elements truncated)", MsgLevel::Info);
       }
     }
@@ -1960,11 +2210,11 @@ bool DebugSession::cmd_wait(const std::string& raw_arg) {
 }
 
 bool DebugSession::cmd_help(const std::string& /*topic*/) {
-  log("Breakpoints: b [file:]line [hit cond] | b <func> | fb <func> | i b | d [num]",
+  log("Breakpoints: b [file:]line [if <expr>] [hit <cond>] [log <msg>] | fb <func> [...] | i b | d [num]",
       MsgLevel::Info);
   log("Execution:   c (continue) | n (next) | s (step) | fin (finish) | si/stepi | ni/nexti | pause | wait [s]",
       MsgLevel::Info);
-  log("Inspection:  bt | frame [n] | up | down | i locals | i args | i globals | p <expr>",
+  log("Inspection:  bt | frame [n] | up | down | i locals | i args | i globals | p/eval <expr>",
       MsgLevel::Info);
   log("Mutation:    set <var> = <literal>  (int, float, or \"string\")", MsgLevel::Info);
   log("Coroutines:  i threads | thread <id> | list [file:line] | disas [n] | catch <mode>",
@@ -2063,7 +2313,7 @@ bool DebugSession::dispatch_inspect_cmd(const std::string& verb, const std::stri
   if (verb == "up") return cmd_frame(std::to_string(static_cast<int>(selected_frame_) + 1));
   if (verb == "down") return cmd_frame(std::to_string(static_cast<int>(selected_frame_) - 1));
   if (verb == "i" || verb == "info") return cmd_info(arg);
-  if (verb == "p" || verb == "print") return cmd_print(arg);
+  if (verb == "p" || verb == "print" || verb == "eval") return cmd_print(arg);
   if (verb == "set") return cmd_set_var(arg);
   if (verb == "l" || verb == "list") return cmd_list(arg);
   if (verb == "t" || verb == "thread") return cmd_thread(arg);

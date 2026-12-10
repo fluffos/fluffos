@@ -1459,6 +1459,194 @@ TEST(DebugSessionTest, BreakpointBurstCoalescesSourceFetchAndLogCapsNewlines) {
   EXPECT_FALSE(session.execute_command("q"));
 }
 
+TEST(DebugSessionTest, BreakpointClausesIfHitLogAndRunningEvalWork) {
+  std::vector<nlohmann::json> sent_line_bps;
+  std::vector<nlohmann::json> sent_func_bps;
+  std::atomic<bool> saw_fluffos_eval{false};
+  std::atomic<bool> saw_repl_eval{false};
+  std::atomic<int> vars_mode{0};  // 2: return empty stackFrames from stackTrace
+
+  MockDapServer server([&](const nlohmann::json& req, SockFd fd) {
+    std::string cmd = req.value("command", "");
+    const auto args = req.value("arguments", nlohmann::json::object());
+    if (cmd == "initialize" || cmd == "attach" || cmd == "configurationDone") {
+      MockDapServer::send_resp(fd, req, true, {});
+      if (cmd == "attach") MockDapServer::send_event(fd, "initialized", {});
+    } else if (cmd == "threads") {
+      MockDapServer::send_resp(fd, req, true, {{"threads", {{{"id", 1}, {"name", "LPC"}}}}});
+    } else if (cmd == "setBreakpoints") {
+      sent_line_bps.push_back(args);
+      nlohmann::json res_bps = nlohmann::json::array();
+      int id = 1;
+      for (const auto& b : args["breakpoints"]) {
+        res_bps.push_back({{"id", id++}, {"line", b.value("line", 1)}, {"verified", true}});
+      }
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+    } else if (cmd == "setFunctionBreakpoints") {
+      sent_func_bps.push_back(args);
+      nlohmann::json res_bps = nlohmann::json::array();
+      int id = 100;
+      for (const auto& b : args["breakpoints"]) {
+        (void)b;
+        res_bps.push_back({{"id", id++}, {"verified", true}});
+      }
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+    } else if (cmd == "fluffos/eval") {
+      saw_fluffos_eval.store(true);
+      MockDapServer::send_resp(fd, req, true,
+                               {{"result", "42"}, {"type", "int"}, {"variablesReference", 0}});
+    } else if (cmd == "pause") {
+      MockDapServer::send_resp(fd, req, true, {});
+      MockDapServer::send_event(fd, "stopped", {{"reason", "pause"}, {"threadId", 1}});
+    } else if (cmd == "evaluate") {
+      if (args.value("context", "") == "repl") saw_repl_eval.store(true);
+      int const vref = (args.value("expression", "") == "arr20") ? 700
+                       : (args.value("expression", "") == "arr21") ? 701
+                                                                   : 0;
+      MockDapServer::send_resp(fd, req, true,
+                               {{"result", "5"}, {"type", "int"}, {"variablesReference", vref}});
+    } else if (cmd == "variables") {
+      int const vref = args.value("variablesReference", 0);
+      int const req_count = args.value("count", 0);
+      int const total = (vref == 700) ? 20 : (vref == 701 ? 21 : 0);
+      nlohmann::json arr = nlohmann::json::array();
+      for (int k = 0; k < total && k < req_count; k++) {
+        arr.push_back({{"name", "[" + std::to_string(k) + "]"},
+                       {"value", std::to_string(k)},
+                       {"type", "int"},
+                       {"variablesReference", 0}});
+      }
+      MockDapServer::send_resp(fd, req, true, {{"variables", arr}});
+    } else if (cmd == "stackTrace") {
+      if (vars_mode.load() == 2) {
+        MockDapServer::send_resp(fd, req, true, {{"stackFrames", nlohmann::json::array()}});
+      } else {
+        MockDapServer::send_resp(
+            fd, req, true,
+            {{"stackFrames",
+              {{{"id", 0}, {"name", "fn"}, {"line", 4}, {"source", {{"path", "/demo/foo.lpc"}}}}}}});
+      }
+    } else {
+      MockDapServer::send_resp(fd, req, true, {});
+    }
+  });
+
+  lpcdbg::SessionOptions opts;
+  opts.host = "127.0.0.1";
+  opts.port = server.port();
+  lpcdbg::DebugSession session(opts);
+  std::string err;
+  ASSERT_TRUE(session.connect_and_attach(err)) << err;
+
+  // Running eval works without pausing via fluffos/eval.
+  EXPECT_TRUE(session.execute_command("eval sizeof(objects())"));
+  EXPECT_TRUE(saw_fluffos_eval.load());
+
+  // Quoted log allows trailing if/hit; keywords inside strings/parens are ignored.
+  EXPECT_TRUE(session.execute_command(
+      "b /demo/foo.lpc:4 if s == \"log hit\" && (a > 0) hit >= 2 log \"a={a}\""));
+  EXPECT_TRUE(session.execute_command("b /demo/foo.lpc:8 log unquoted hit {x} if {y}"));
+  EXPECT_TRUE(session.execute_command("fb add if x > 1 log \"fn {x}\""));
+
+  ASSERT_FALSE(sent_line_bps.empty());
+  const auto& last_lbps = sent_line_bps.back()["breakpoints"];
+  ASSERT_EQ(last_lbps.size(), 2u);
+  EXPECT_EQ(last_lbps[0]["condition"], "s == \"log hit\" && (a > 0)");
+  EXPECT_EQ(last_lbps[0]["hitCondition"], ">= 2");
+  EXPECT_EQ(last_lbps[0]["logMessage"], "a={a}");
+  EXPECT_EQ(last_lbps[1]["logMessage"], "unquoted hit {x} if {y}");
+
+  ASSERT_FALSE(sent_func_bps.empty());
+  const auto& last_fbps = sent_func_bps.back()["breakpoints"];
+  ASSERT_EQ(last_fbps.size(), 1u);
+  EXPECT_EQ(last_fbps[0]["condition"], "x > 1");
+  EXPECT_EQ(last_fbps[0]["logMessage"], "fn {x}");
+
+  // Invalid / duplicate / missing-target clauses rejected cleanly.
+  EXPECT_TRUE(session.execute_command("b /demo/foo.lpc:5 if"));
+  EXPECT_FALSE(session.last_command_ok());
+  EXPECT_TRUE(session.execute_command("b /demo/foo.lpc:5 log \"hi\" if x > 0 if y > 0"));
+  EXPECT_FALSE(session.last_command_ok());
+  EXPECT_TRUE(session.execute_command("b /demo/foo.lpc:5 log \"hi\" log \"dup\""));
+  EXPECT_FALSE(session.last_command_ok());
+
+  size_t const fbp_before = sent_func_bps.size();
+  EXPECT_TRUE(session.execute_command("b if x > 0"));
+  EXPECT_FALSE(session.last_command_ok());
+  EXPECT_TRUE(session.execute_command("b log \"hi\""));
+  EXPECT_FALSE(session.last_command_ok());
+  EXPECT_TRUE(session.execute_command("b hit >= 3"));
+  EXPECT_FALSE(session.last_command_ok());
+  EXPECT_TRUE(session.execute_command("fb if x > 0"));
+  EXPECT_FALSE(session.last_command_ok());
+  EXPECT_EQ(sent_func_bps.size(), fbp_before);
+
+  // Bare `fb log` / `b hit` remain valid function breakpoint targets.
+  EXPECT_TRUE(session.execute_command("fb log"));
+  EXPECT_TRUE(session.last_command_ok());
+  EXPECT_EQ(sent_func_bps.size(), fbp_before + 1);
+  ASSERT_EQ(sent_func_bps.back()["breakpoints"].back()["name"], "log");
+
+  EXPECT_TRUE(session.execute_command("i b"));
+  bool saw_bp_info = false;
+  for (const auto& ol : session.output_lines()) {
+    if (ol.text.find("if s == \"log hit\"") != std::string::npos) saw_bp_info = true;
+  }
+  EXPECT_TRUE(saw_bp_info);
+
+  EXPECT_TRUE(session.execute_command("pause"));
+  EXPECT_TRUE(session.execute_command("p a + b"));
+  EXPECT_TRUE(saw_repl_eval.load());
+
+  // Exact 20-element container must NOT print truncation notice; 21-element DOES.
+  auto count_trunc = [&](size_t start_idx) {
+    bool saw = false;
+    for (size_t k = start_idx; k < session.output_lines().size(); k++) {
+      if (session.output_lines()[k].text.find("(more elements truncated)") != std::string::npos) {
+        saw = true;
+      }
+    }
+    return saw;
+  };
+  size_t off = session.output_lines().size();
+  EXPECT_TRUE(session.execute_command("p arr20"));
+  EXPECT_FALSE(count_trunc(off));
+  off = session.output_lines().size();
+  EXPECT_TRUE(session.execute_command("p arr21"));
+  EXPECT_TRUE(count_trunc(off));
+
+  // Quoted log with embedded newline/quote escapes cleanly in `info breakpoints`.
+  EXPECT_TRUE(session.execute_command(R"(b /demo/foo.lpc:9 log "q=\"ok\"\nline2")"));
+  off = session.output_lines().size();
+  EXPECT_TRUE(session.execute_command("i b"));
+  bool saw_escaped_log = false;
+  for (size_t k = off; k < session.output_lines().size(); k++) {
+    if (session.output_lines()[k].text.find(R"(log "q=\"ok\"\nline2")") != std::string::npos) {
+      saw_escaped_log = true;
+    }
+  }
+  EXPECT_TRUE(saw_escaped_log);
+
+  // While paused with no frame selected (empty stackTrace), `p` refuses instead of falling back.
+  EXPECT_TRUE(session.execute_command("c"));
+  vars_mode.store(2);
+  EXPECT_TRUE(session.execute_command("pause"));
+  saw_fluffos_eval.store(false);
+  off = session.output_lines().size();
+  EXPECT_TRUE(session.execute_command("p 1 + 1"));
+  EXPECT_FALSE(session.last_command_ok());
+  EXPECT_FALSE(saw_fluffos_eval.load());
+  bool saw_no_frame = false;
+  for (size_t k = off; k < session.output_lines().size(); k++) {
+    if (session.output_lines()[k].text.find("No frame selected") != std::string::npos) {
+      saw_no_frame = true;
+    }
+  }
+  EXPECT_TRUE(saw_no_frame);
+
+  EXPECT_FALSE(session.execute_command("q"));
+}
+
 TEST(DebugSessionTest, BatchPipeInitialQuitReturnsNonZeroAfterUncleanDisconnect) {
   MockDapServer server([&](const nlohmann::json& req, SockFd fd) {
     std::string cmd = req.value("command", "");
