@@ -140,7 +140,7 @@ struct VarHandle {
     kMapping,  // ptr = mapping_t*
     kBuffer,   // ptr = buffer_t*
     kObject,   // ptr = object_t*
-  } kind;
+  } kind = kScopeArgs;
   int frame = 0;
   void* ptr = nullptr;
 };

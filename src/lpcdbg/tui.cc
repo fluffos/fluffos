@@ -531,7 +531,7 @@ void append_prompt_row(std::string& out, const std::string& input_buf, size_t cu
   }
 }
 
-void write_stdout_all(const std::string& data) {
+void write_stdout_all(std::string_view data) {
 #ifdef _WIN32
   std::fwrite(data.data(), 1, data.size(), stdout);
   std::fflush(stdout);
@@ -638,7 +638,9 @@ struct StdinPauseGuard {
   }
   ~StdinPauseGuard() {
     if (was_active && ev) {
-      event_add(ev, nullptr);
+      if (event_add(ev, nullptr) != 0) {
+        was_active = false;
+      }
     }
   }
 };
@@ -812,7 +814,7 @@ struct EditState {
         lcp.resize(k);
       }
       if (lcp.size() > buf.size()) {
-        buf = lcp;
+        buf = std::move(lcp);
         cursor = buf.size();
       }
     }
@@ -905,7 +907,9 @@ struct InteractiveCtx {
     if (!esc_timer) return;
     struct timeval tv{};
     tv.tv_usec = 35000;
-    evtimer_add(esc_timer, &tv);
+    if (evtimer_add(esc_timer, &tv) != 0) {
+      esc_buf.clear();
+    }
   }
   void cancel_esc_timer() {
     if (esc_timer) {
@@ -1165,7 +1169,10 @@ std::shared_ptr<WinLoopState> start_win_stdin_reader(struct event_base* base) {
   st->keepalive_ev = event_new(base, -1, EV_PERSIST, on_win_keepalive, nullptr);
   if (st->keepalive_ev) {
     struct timeval tv{0, 200000};
-    event_add(st->keepalive_ev, &tv);
+    if (event_add(st->keepalive_ev, &tv) != 0) {
+      event_free(st->keepalive_ev);
+      st->keepalive_ev = nullptr;
+    }
   }
 
   {
@@ -1394,7 +1401,12 @@ class WinCtrlHandlerGuard {
 
 struct WinReaderGuard {
   std::shared_ptr<WinLoopState> st;
-  ~WinReaderGuard() { release(); }
+  ~WinReaderGuard() {
+    try {
+      release();
+    } catch (...) {
+    }
+  }
   void release() {
     if (st) {
       stop_win_stdin_reader(st);
@@ -1668,10 +1680,17 @@ int run_interactive(DebugSession& session, bool start_in_tui,
     }
   } ev_guard{{stdin_ev, winch_ev, int_ev, term_ev, hup_ev, ctx.esc_timer}};
 
-  if (winch_ev) evsignal_add(winch_ev, nullptr);
-  if (int_ev) evsignal_add(int_ev, nullptr);
-  if (term_ev) evsignal_add(term_ev, nullptr);
-  if (hup_ev) evsignal_add(hup_ev, nullptr);
+  auto add_optional_ev = [](struct event*& slot, struct event*& guard_slot) {
+    if (slot && evsignal_add(slot, nullptr) != 0) {
+      event_free(slot);
+      slot = nullptr;
+      guard_slot = nullptr;
+    }
+  };
+  add_optional_ev(winch_ev, ev_guard.evs[1]);
+  add_optional_ev(int_ev, ev_guard.evs[2]);
+  add_optional_ev(term_ev, ev_guard.evs[3]);
+  add_optional_ev(hup_ev, ev_guard.evs[4]);
   session.set_interrupt_check([&ctx]() { return ctx.got_int || ctx.fatal_sig != 0; });
 
   sync_interactive_sink(ctx);
@@ -1704,7 +1723,12 @@ int run_interactive(DebugSession& session, bool start_in_tui,
   }
 
   get_terminal_size(ctx.cols, ctx.rows);
-  if (stdin_ev) event_add(stdin_ev, nullptr);
+  if (!stdin_ev || event_add(stdin_ev, nullptr) != 0) {
+    int_guard.release();
+    ev_guard.release();
+    term.exit_raw();
+    return 1;
+  }
 
   auto redraw_full = [&]() {
     if (ctx.tui_active) {
@@ -1935,9 +1959,16 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
       ctx.stdin_ev = nullptr;
       stdin_ev = nullptr;
     }
-    if (int_ev) evsignal_add(int_ev, nullptr);
-    if (term_ev) evsignal_add(term_ev, nullptr);
-    if (hup_ev) evsignal_add(hup_ev, nullptr);
+    auto add_optional_sig = [](struct event*& slot, struct event*& guard_slot) {
+      if (slot && evsignal_add(slot, nullptr) != 0) {
+        event_free(slot);
+        slot = nullptr;
+        guard_slot = nullptr;
+      }
+    };
+    add_optional_sig(int_ev, guard.evs[1]);
+    add_optional_sig(term_ev, guard.evs[2]);
+    add_optional_sig(hup_ev, guard.evs[3]);
     session.set_interrupt_check([&ctx]() { return ctx.fatal_sig.load() != 0; });
 
     size_t pos = 0;
@@ -1987,9 +2018,12 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
         StdinPauseGuard pause_stdin(stdin_ev, pollable && !ctx.stdin_eof);
         while (pos < ctx.pending.size() && ctx.running && session.is_connected() &&
                ctx.fatal_sig.load() == 0) {
+          if (ctx.scan_pos < pos) {
+            ctx.scan_pos = pos;
+          }
           size_t nl = ctx.pending.find('\n', ctx.scan_pos);
           std::string line;
-          if (nl != std::string::npos) {
+          if (nl != std::string::npos && nl >= pos) {
             line = ctx.pending.substr(pos, nl - pos);
             pos = ctx.scan_pos = nl + 1;
           } else if (ctx.stdin_eof) {
@@ -2011,7 +2045,7 @@ int run_batch_or_pipe(DebugSession& session, const std::vector<std::string>& ini
           pos = ctx.scan_pos = 0;
         } else if (pos > 4096) {
           ctx.pending.erase(0, pos);
-          ctx.scan_pos -= pos;
+          ctx.scan_pos = (ctx.scan_pos > pos) ? (ctx.scan_pos - pos) : 0;
           pos = 0;
         }
       }

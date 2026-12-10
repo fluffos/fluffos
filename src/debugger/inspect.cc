@@ -894,7 +894,7 @@ svalue_t* resolve_lvalue(int ref, const std::string& name, std::string& err) {
 bool parse_literal(const std::string& text, svalue_t& out, std::string& err) {
   size_t const b = text.find_first_not_of(" \t\r\n");
   size_t const e = text.find_last_not_of(" \t\r\n");
-  if (b == std::string::npos) {
+  if (b == std::string::npos || e == std::string::npos || e < b) {
     err = "empty value";
     return false;
   }
@@ -1013,7 +1013,7 @@ bool sanitize_mudlib_path(const std::string& in, std::string& rel) {
     }
     i = j;
   }
-  rel = cleaned;
+  rel = std::move(cleaned);
   return true;
 }
 
@@ -1245,7 +1245,7 @@ djson build_variables(int ref, int start, int count) {
     }
     case VarHandle::kMapping: {
       auto* m = static_cast<mapping_t*>(h.ptr);
-      int seen = 0;
+      long long seen = 0;
       long long const end = static_cast<long long>(start) + count;
       for (unsigned int b = 0; b <= m->table_size && seen < end; b++) {
         for (mapping_node_t* node = m->table[b]; node && seen < end; node = node->next) {
@@ -1264,7 +1264,8 @@ djson build_variables(int ref, int start, int count) {
     }
     case VarHandle::kBuffer: {
       auto* buf = static_cast<buffer_t*>(h.ptr);
-      int const end = page_end(static_cast<int>(buf->size), start, count);
+      int const buf_total = static_cast<int>(std::min<size_t>(buf->size, static_cast<size_t>(INT_MAX)));
+      int const end = page_end(buf_total, start, count);
       char nbuf[32];
       for (int i = start; i < end; i++) {
         snprintf(nbuf, sizeof(nbuf), "[%d]", i);
@@ -1362,7 +1363,7 @@ djson build_objects_list(const std::string& filter, int start, int count) {
   start = page_start(start);
   long long const hi = static_cast<long long>(start) + count;
   djson objects = djson::array();
-  int matched = 0;
+  long long matched = 0;
   for (object_t* ob = obj_list; ob; ob = ob->next_all) {
     if (!ob->obname) {
       continue;
@@ -1381,7 +1382,7 @@ djson build_objects_list(const std::string& filter, int start, int count) {
                    {"total", static_cast<int>(ObjectTable::instance().size())}};
     }
   }
-  return djson{{"objects", std::move(objects)}, {"total", matched}};
+  return djson{{"objects", std::move(objects)}, {"total", static_cast<int>(matched)}};
 }
 
 djson build_object_info(const std::string& name) {
@@ -1464,7 +1465,7 @@ djson build_file_list(const std::string& path, int start, int count) {
                  {"truncated", false}};
   }
 #endif
-  int matched = 0;
+  long long matched = 0;
   int scanned = 0;
   bool truncated = false;
   for (fs::directory_iterator it(canon_dir, ec); !ec && it != fs::directory_iterator();
@@ -1521,7 +1522,9 @@ djson build_file_list(const std::string& path, int start, int count) {
     }
     matched++;
   }
-  return djson{{"files", std::move(entries)}, {"total", matched}, {"truncated", truncated}};
+  return djson{{"files", std::move(entries)},
+               {"total", static_cast<int>(matched)},
+               {"truncated", truncated}};
 }
 
 bool read_mudlib_file(const std::string& path, std::string& out, std::string& err) {
@@ -1650,6 +1653,9 @@ std::string trim_ascii(const std::string& s) {
     return "";
   }
   size_t const e = s.find_last_not_of(" \t\r\n");
+  if (e == std::string::npos || e < b) {
+    return "";
+  }
   return s.substr(b, e - b + 1);
 }
 

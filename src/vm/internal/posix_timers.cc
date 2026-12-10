@@ -241,7 +241,9 @@ void posix_eval_timer_restore_ns(uint64_t nanos, volatile sig_atomic_t* outoftim
   pthread_sigmask(SIG_BLOCK, &mask, &oldmask);
 
   struct itimerspec zero{};
-  timer_settime(eval_timer_id, 0, &zero, NULL);
+  if (timer_settime(eval_timer_id, 0, &zero, NULL) < 0) {
+    perror("posix_eval_timer_restore_ns: timer_settime");
+  }
   eval_timer_armed = 0;
 
   struct timespec zero_ts{};

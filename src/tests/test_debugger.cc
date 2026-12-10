@@ -12,6 +12,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <thread>
 #ifndef _WIN32
@@ -42,6 +43,16 @@
 
 #include "debugger/debug_hook.h"
 #include "debugger/debugger.h"
+
+namespace {
+
+void remove_temp_file(const char* path) noexcept {
+  if (std::remove(path) != 0 && errno != ENOENT) {
+    std::fprintf(stderr, "DebuggerTest: failed to remove %s: %s\n", path, std::strerror(errno));
+  }
+}
+
+}  // namespace
 
 class DebuggerTest : public ::testing::Test {
  public:
@@ -409,7 +420,7 @@ TEST_F(DebuggerTest, ProgramFreeInvalidatesItsBreakpointAddresses) {
 // given a line here.
 TEST_F(DebuggerTest, BreakpointInsideIncludedHeaderFileResolves) {
   const char* header_path = "data/dbgtest_header_probe.h";
-  DEFER { std::remove(header_path); };
+  DEFER { remove_temp_file(header_path); };
   {
     std::ofstream out(header_path);
     ASSERT_TRUE(out.good());
@@ -436,7 +447,7 @@ TEST_F(DebuggerTest, BreakpointInsideIncludedHeaderFileResolves) {
   EXPECT_TRUE(bps[0]["verified"].get<bool>()) << resp.dump();
   EXPECT_EQ(bps[0]["line"].get<int>(), 2) << resp.dump();
 
-  std::remove(header_path);
+  remove_temp_file(header_path);
 }
 
 // Hot reload (recompile_object()) re-binds breakpoints into the new
@@ -446,7 +457,7 @@ TEST_F(DebuggerTest, BreakpointInsideIncludedHeaderFileResolves) {
 // and the breakpoint snaps further down.
 TEST_F(DebuggerTest, HotReloadReportsABreakpointWhoseLineMoved) {
   const char* file = "data/dbgtest_reload.lpc";
-  DEFER { std::remove(file); };
+  DEFER { remove_temp_file(file); };
   {
     std::ofstream out(file);
     ASSERT_TRUE(out.good());
@@ -520,7 +531,7 @@ TEST_F(DebuggerTest, HotReloadReportsABreakpointWhoseLineMoved) {
     }
     pop_context(&econ);
   }
-  std::remove(file);
+  remove_temp_file(file);
 }
 
 // A step that followed its async body across an `await` (the body parked) is
@@ -571,7 +582,7 @@ TEST_F(DebuggerTest, StepWaitingOnACoroutineEndsWhenItIsFreed) {
 // (if anything) is inside.
 TEST_F(DebuggerTest, BreakpointOnImplicitReturnHeaderFunctionResolves) {
   const char* header_path = "data/dbgtest_header_probe2.h";
-  DEFER { std::remove(header_path); };
+  DEFER { remove_temp_file(header_path); };
   {
     std::ofstream out(header_path);
     ASSERT_TRUE(out.good());
@@ -597,7 +608,7 @@ TEST_F(DebuggerTest, BreakpointOnImplicitReturnHeaderFunctionResolves) {
   EXPECT_TRUE(bps[0]["verified"].get<bool>()) << resp.dump();
   EXPECT_EQ(bps[0]["line"].get<int>(), 1) << resp.dump();
 
-  std::remove(header_path);
+  remove_temp_file(header_path);
 }
 
 namespace {
@@ -1481,8 +1492,8 @@ TEST_F(DebuggerTest, FunctionBreakpointsBindToDefiningProgramsAndWaitForLoads) {
   const char* base_file = "data/dbgtest_fb_base.lpc";
   const char* child_file = "data/dbgtest_fb_child.lpc";
   DEFER {
-    std::remove(child_file);
-    std::remove(base_file);
+    remove_temp_file(child_file);
+    remove_temp_file(base_file);
   };
   {
     std::ofstream b(base_file);
@@ -1555,8 +1566,8 @@ TEST_F(DebuggerTest, FunctionBreakpointsBindToDefiningProgramsAndWaitForLoads) {
   s.outq.clear();
   EXPECT_TRUE(bound) << "pending function breakpoint did not report binding";
 
-  std::remove(child_file);
-  std::remove(base_file);
+  remove_temp_file(child_file);
+  remove_temp_file(base_file);
 }
 
 // ---- TCP transport framing ('debugger port') ------------------------------
@@ -1904,9 +1915,9 @@ TEST_F(DebuggerTest, MudlibFileAccessRejectsBackslashDriveNulAndSymlinkEscape) {
 
 #ifndef _WIN32
   const char* link_path = "data/dbgtest_escape_symlink";
-  std::remove(link_path);
+  remove_temp_file(link_path);
   if (symlink("/etc", link_path) == 0) {
-    DEFER { std::remove(link_path); };
+    DEFER { remove_temp_file(link_path); };
     EXPECT_FALSE(dbg::read_mudlib_file("/data/dbgtest_escape_symlink/hosts", content, err));
     dbg::djson dir = dbg::build_file_list("/data/dbgtest_escape_symlink");
     EXPECT_TRUE(dir.contains("error"));
@@ -2267,7 +2278,7 @@ TEST_F(DebuggerTest, DebuggerTickPreservesPendingCloseWithinTimeoutAndCapsIt) {
 
 TEST_F(DebuggerTest, ShadowedGlobalsResolveToDerivedInHoverAndSetVariable) {
   const char* pfile = "data/dbgtest_shadow_parent.lpc";
-  DEFER { std::remove(pfile); };
+  DEFER { remove_temp_file(pfile); };
   {
     std::ofstream out(pfile);
     ASSERT_TRUE(out.good());
@@ -2344,7 +2355,7 @@ TEST_F(DebuggerTest, ShadowedGlobalsResolveToDerivedInHoverAndSetVariable) {
   current_object = saved_ob;
   pc = saved_pc;
 
-  std::remove(pfile);
+  remove_temp_file(pfile);
 }
 
 TEST_F(DebuggerTest, NullFrameIdTreatedAsOmittedAndCoroutineStackPaginates) {
@@ -2728,8 +2739,8 @@ TEST_F(DebuggerTest, RecompileObjectBindsNewGenerationWhenLinesMoveDownWithSurvi
   const char* bfile = "data/dbgtest_gen_base.lpc";
   const char* cfile = "data/dbgtest_gen_child.lpc";
   DEFER {
-    std::remove(bfile);
-    std::remove(cfile);
+    remove_temp_file(bfile);
+    remove_temp_file(cfile);
   };
   {
     std::ofstream out(bfile);
@@ -2823,16 +2834,16 @@ TEST_F(DebuggerTest, RecompileObjectBindsNewGenerationWhenLinesMoveDownWithSurvi
     pop_context(&econ);
   }
   EXPECT_FALSE(bps[0].verified);
-  std::remove(bfile);
-  std::remove(cfile);
+  remove_temp_file(bfile);
+  remove_temp_file(cfile);
 }
 
 TEST_F(DebuggerTest, InheritedPrivateVariableDoesNotShadowInheritedPublic) {
   const char* pfile = "data/dbgtest_pub_base.lpc";
   const char* mfile = "data/dbgtest_priv_mix.lpc";
   DEFER {
-    std::remove(pfile);
-    std::remove(mfile);
+    remove_temp_file(pfile);
+    remove_temp_file(mfile);
   };
   {
     std::ofstream out(pfile);
@@ -2933,8 +2944,8 @@ TEST_F(DebuggerTest, InheritedPrivateVariableDoesNotShadowInheritedPublic) {
   current_object = saved_ob;
   pc = saved_pc;
 
-  std::remove(pfile);
-  std::remove(mfile);
+  remove_temp_file(pfile);
+  remove_temp_file(mfile);
 }
 
 TEST_F(DebuggerTest, TransportOverflowDrainAndPendingCloseGuard) {
@@ -3516,7 +3527,7 @@ TEST_F(DebuggerTest, ScanProgGlobalsMemoizesDiamondInheritance) {
   std::vector<object_t*> obs;
   DEFER {
     for (const std::string& f : files) {
-      std::remove(f.c_str());
+      remove_temp_file(f.c_str());
     }
   };
   auto load_path = [&](const std::string& vpath, const std::string& code) -> object_t* {
@@ -3589,7 +3600,7 @@ TEST_F(DebuggerTest, ScanProgGlobalsMemoizesDiamondInheritance) {
   }
   pop_context(&econ);
   for (const std::string& f : files) {
-    std::remove(f.c_str());
+    remove_temp_file(f.c_str());
   }
 }
 
@@ -4462,8 +4473,8 @@ TEST_F(DebuggerTest, HeaderBreakpointsLeadingSlashRecompileInitAndReplaceProgram
       }
       pop_context(&econ);
     }
-    std::remove(hfile);
-    std::remove(lfile);
+    remove_temp_file(hfile);
+    remove_temp_file(lfile);
   };
   {
     std::ofstream hout(hfile);
@@ -4555,8 +4566,8 @@ TEST_F(DebuggerTest, HeaderBreakpointsLeadingSlashRecompileInitAndReplaceProgram
       restore_context(&econ);
     }
     pop_context(&econ);
-    std::remove(rp_child);
-    std::remove(rp_base);
+    remove_temp_file(rp_child);
+    remove_temp_file(rp_base);
   };
   {
     std::ofstream bout(rp_base);
@@ -4837,9 +4848,9 @@ TEST_F(DebuggerTest, HeaderAndPrimaryHotReloadEdgeCases) {
     DEFER {
       destr_p(ob_a, false);
       destr_p(ob_c, true);
-      std::remove(hfile);
-      std::remove(cfile);
-      std::remove(afile);
+      remove_temp_file(hfile);
+      remove_temp_file(cfile);
+      remove_temp_file(afile);
       dbg::breakpoints_clear_all();
     };
     {
@@ -4880,8 +4891,8 @@ TEST_F(DebuggerTest, HeaderAndPrimaryHotReloadEdgeCases) {
     object_t* host = nullptr;
     DEFER {
       destr_p(host, true);
-      std::remove(hfile);
-      std::remove(lfile);
+      remove_temp_file(hfile);
+      remove_temp_file(lfile);
       s.attached = false;
       s.outq.clear();
       dbg::breakpoints_clear_all();
@@ -4956,8 +4967,8 @@ TEST_F(DebuggerTest, HeaderAndPrimaryHotReloadEdgeCases) {
     DEFER {
       destr_p(ob_old, false);
       destr_p(ob_new, true);
-      std::remove(hfile);
-      std::remove(lfile);
+      remove_temp_file(hfile);
+      remove_temp_file(lfile);
       dbg::breakpoints_clear_all();
     };
     {
@@ -4999,8 +5010,8 @@ TEST_F(DebuggerTest, HeaderAndPrimaryHotReloadEdgeCases) {
     DEFER {
       destr_p(cob, false);
       destr_p(bob, true);
-      std::remove(cfile);
-      std::remove(bfile);
+      remove_temp_file(cfile);
+      remove_temp_file(bfile);
       s.attached = false;
       s.outq.clear();
       dbg::breakpoints_clear_all();
@@ -5053,4 +5064,13 @@ TEST_F(DebuggerTest, HeaderAndPrimaryHotReloadEdgeCases) {
     }
     EXPECT_EQ(moved_to, 6);
   }
+}
+
+TEST_F(DebuggerTest, UnwindHooksAreNoexcept) {
+  static_assert(noexcept(lpc_debugger_on_program_freed(nullptr)));
+  static_assert(noexcept(lpc_debugger_on_coroutine_freed(0)));
+  static_assert(noexcept(lpc_debugger_on_eval_exit()));
+  lpc_debugger_on_program_freed(nullptr);
+  lpc_debugger_on_coroutine_freed(0);
+  lpc_debugger_on_eval_exit();
 }

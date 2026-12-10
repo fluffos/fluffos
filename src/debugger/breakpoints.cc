@@ -142,7 +142,7 @@ bool parse_hit_condition(const std::string& cond, HitOp& op, int64_t& n, std::st
 
 constexpr size_t kBpAddrSetThreshold = 16;
 
-bool register_addr(program_t* p, int offset, int bp_id) {
+bool register_addr(program_t* p, size_t offset, int bp_id) {
   auto& s = g_session;
   char* addr = p->program + offset;
   auto it = s.bp_addrs.find(addr);
@@ -371,7 +371,7 @@ void bind_fbps_in_program(program_t* p, std::vector<djson>* changed_events) {
 
 struct RunRef {
   program_t* prog;
-  int addr;
+  size_t addr;
   int line;
 };
 
@@ -415,11 +415,11 @@ void scan_program_runs(program_t* p, ResolveTarget&& resolve_target) {
 
   unsigned char* li = p->line_info;
   auto* li_end = reinterpret_cast<unsigned char*>(reinterpret_cast<char*>(fi) + fi[0]);
-  int addr = 0;
+  size_t addr = 0;
   int prev_file = -1;
   int prev_line = -1;
   while (li + 1 + sizeof(ADDRESS_TYPE) <= li_end) {
-    int const len = *li++;
+    unsigned char const len = *li++;
     ADDRESS_TYPE abs_line;
     memcpy(&abs_line, li, sizeof(ADDRESS_TYPE));
     li += sizeof(ADDRESS_TYPE);
@@ -776,7 +776,7 @@ djson set_breakpoints_request(const djson& args, std::string* err) {
         bp.hit_condition_valid =
             parse_hit_condition(bp.hit_condition, bp.hit_op, bp.hit_n, bp_err);
       }
-      hit_errs.push_back(bp.hit_condition_valid ? "" : bp_err);
+      hit_errs.push_back(bp.hit_condition_valid ? std::string() : std::move(bp_err));
       list.push_back(std::move(bp));
     }
     for (auto& bp : list) {
@@ -870,7 +870,7 @@ djson set_function_breakpoints_request(const djson& args, std::string* err) {
           fb.path = canonical_lpc_path(raw_name.substr(0, sep).c_str());
           fb.fn = raw_name.substr(sep + 2);
         } else {
-          fb.fn = raw_name;
+          fb.fn = std::move(raw_name);
         }
         fb.bp.hit_condition = std::move(raw_hit);
         fb.bp.hit_condition_valid =
@@ -880,7 +880,7 @@ djson set_function_breakpoints_request(const djson& args, std::string* err) {
           bp_err = "expected a function name, or path::function";
         }
       }
-      errs.push_back(fb.bp.hit_condition_valid ? "" : bp_err);
+      errs.push_back(fb.bp.hit_condition_valid ? std::string() : std::move(bp_err));
       s.fbps.push_back(std::move(fb));
     }
   }
