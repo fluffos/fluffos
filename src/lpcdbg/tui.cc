@@ -235,8 +235,8 @@ void render_source_pane(std::string& out, const DebugSession& session, int y0, i
       (session.is_paused() && cur && !cur->path.empty())
           ? DebugSession::canonical_bp_key(session.to_mudlib_path(cur->path))
           : std::string();
-  bool cur_in_src = (src && !cur_bp_key.empty() && cur_bp_key == src->bp_key);
-  int active_line = cur_in_src ? cur->line : 0;
+  bool cur_in_src = (src && cur && !cur_bp_key.empty() && cur_bp_key == src->bp_key);
+  int active_line = (cur_in_src && cur) ? cur->line : 0;
 
   if (src) {
     src->ensure_highlighted();

@@ -1350,21 +1350,28 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
     bp.hit_condition = std::move(hit_cond);
     bp.condition = std::move(cond_expr);
     bp.log_message = std::move(log_msg);
-    line_bps_.push_back(bp);
-    if (!sync_line_breakpoints(bp.bp_key)) {
+    std::string bp_key = bp.bp_key;
+    line_bps_.push_back(std::move(bp));
+    if (!sync_line_breakpoints(bp_key)) {
       line_bps_.pop_back();
       return false;
     }
-    const auto saved = line_bps_.back();
+    const LineBp& saved = line_bps_.back();
     if (!saved.verified && is_rejected_bp_msg(saved.message)) {
-      std::string key = saved.bp_key;
+      std::string msg = saved.message;
       line_bps_.pop_back();
-      (void)sync_line_breakpoints(key);
-      log("Breakpoint rejected: " + saved.message, MsgLevel::Error);
+      (void)sync_line_breakpoints(bp_key);
+      log("Breakpoint rejected: " + msg, MsgLevel::Error);
       return false;
     }
     ++next_bp_num_;
-    bool keep_cur = !current_file_.empty() && canonical_bp_key(current_file_) == bp.bp_key &&
+    std::string state = saved.verified ? "verified" : "pending until loaded";
+    if (!saved.message.empty()) {
+      state += ": " + saved.message;
+    }
+    std::string bp_summary = "Breakpoint " + std::to_string(saved.num) + " at " + saved.path +
+                             ":" + std::to_string(saved.line) + " (" + state + ")";
+    bool keep_cur = !current_file_.empty() && canonical_bp_key(current_file_) == bp_key &&
                     current_source() != nullptr;
     if (!keep_cur && (current_file_.empty() || !paused_)) {
       current_file_ = path;
@@ -1372,13 +1379,7 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
         ensure_source(path, 0);
       }
     }
-    std::string state = saved.verified ? "verified" : "pending until loaded";
-    if (!saved.message.empty()) {
-      state += ": " + saved.message;
-    }
-    log("Breakpoint " + std::to_string(saved.num) + " at " + saved.path + ":" +
-            std::to_string(saved.line) + " (" + state + ")",
-        MsgLevel::Info);
+    log(bp_summary, MsgLevel::Info);
     return true;
   }
 
@@ -1393,11 +1394,12 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
     func_bps_.pop_back();
     return false;
   }
-  const auto saved = func_bps_.back();
+  const FuncBp& saved = func_bps_.back();
   if (!saved.verified && is_rejected_bp_msg(saved.message)) {
+    std::string msg = saved.message;
     func_bps_.pop_back();
     (void)sync_func_breakpoints();
-    log("Function breakpoint rejected: " + saved.message, MsgLevel::Error);
+    log("Function breakpoint rejected: " + msg, MsgLevel::Error);
     return false;
   }
   ++next_bp_num_;

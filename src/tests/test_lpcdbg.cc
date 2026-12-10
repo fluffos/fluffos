@@ -74,7 +74,10 @@ class MockDapServer {
     (void)winsock_anchor;
 
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    EXPECT_NE(listen_fd_, kBadSock);
+    if (listen_fd_ == kBadSock) {
+      ADD_FAILURE() << "socket() failed";
+      return;
+    }
 
     int yes = 1;
     EXPECT_EQ(setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes),
@@ -408,7 +411,7 @@ TEST(DebugSessionTest, AuthRejectedCleanly) {
   opts.host = "127.0.0.1";
   opts.port = server.port();
   opts.token = "wrong";
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   EXPECT_FALSE(session.connect_and_attach(err));
   EXPECT_NE(err.find("authentication failed"), std::string::npos);
@@ -561,7 +564,7 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
   opts.token = "secret";
   opts.timeout_ms = 5000;
 
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   session.set_eager_source_fetch(true);
   std::vector<std::string> logged;
   session.set_line_sink([&](const lpcdbg::OutputLine& ol) { logged.push_back(ol.text); });
@@ -667,7 +670,7 @@ TEST(DebugSessionTest, LocalRootCanonicalizesPathsAndGutterMarkers) {
   opts.local_root = root + "/";
   opts.timeout_ms = 5000;
 
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   session.set_eager_source_fetch(true);
   EXPECT_EQ(session.to_mudlib_path(root + "\\demo\\combat.lpc"), "/demo/combat.lpc");
 
@@ -735,7 +738,7 @@ TEST(DebugSessionTest, SourceReadingAlwaysUsesDapNeverLocalDisk) {
   opts.local_root = tmp.root;
   opts.timeout_ms = 5000;
 
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   session.set_eager_source_fetch(true);
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
@@ -831,7 +834,7 @@ TEST(DebugSessionTest, CanonicalBreakpointsFuncStopsAndFifoEvents) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   session.set_eager_source_fetch(true);
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
@@ -955,7 +958,7 @@ TEST(DebugSessionTest, AdversarialJsonSanitizerAndBoundarySafety) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   session.set_eager_source_fetch(true);
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
@@ -1048,7 +1051,7 @@ TEST(DebugSessionTest, BreakpointRejectionSetVarFallthroughAndEmptyFileList) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
 
@@ -1151,7 +1154,7 @@ TEST(DebugSessionTest, CombiningCapBidiAndMidUtf8Cursor) {
   EXPECT_EQ(cyr_used, 1);
 
   lpcdbg::SessionOptions opts;
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   // cursor_pos == 4 lands in the middle byte of multi-byte UTF-8 "中" in "b 中文".
   std::string frame = lpcdbg::render_tui_frame(session, "b 中文", 4, 80, 24, 0);
   EXPECT_FALSE(frame.empty());
@@ -1177,7 +1180,7 @@ TEST(DebugSessionTest, MidRequestDisconnectIsUncleanDetach) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
 
@@ -1246,7 +1249,7 @@ TEST(DebugSessionTest, StoppedBurstCoalescedAndHitIdBoundsSafe) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
 
@@ -1295,7 +1298,7 @@ TEST(DebugSessionTest, DevNullStdinExitsCleanlyWithoutSpin) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
 
@@ -1349,7 +1352,7 @@ TEST(DebugSessionTest, PendingEventsNotBlockedAndDisconnectDoesNotIssueRpcs) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
   int threads_after_attach = thread_calls.load();
@@ -1427,7 +1430,7 @@ TEST(DebugSessionTest, BreakpointBurstCoalescesSourceFetchAndLogCapsNewlines) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   session.set_eager_source_fetch(true);
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
@@ -1534,7 +1537,7 @@ TEST(DebugSessionTest, BreakpointClausesIfHitLogAndRunningEvalWork) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
 
@@ -1665,7 +1668,7 @@ TEST(DebugSessionTest, BatchPipeInitialQuitReturnsNonZeroAfterUncleanDisconnect)
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
 

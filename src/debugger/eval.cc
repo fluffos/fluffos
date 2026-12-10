@@ -1546,6 +1546,9 @@ size_t kmp_find_if(std::string_view hay, size_t start, size_t end, std::string_v
     }
     return std::string_view::npos;
   }
+  if (!lps) {
+    return std::string_view::npos;
+  }
   size_t j = 0;
   for (size_t i = start; i < end;) {
     if (hay[i] == pat[j]) {
@@ -1574,6 +1577,9 @@ size_t kmp_rfind_if(std::string_view hay, std::string_view pat, const int32_t* r
     for (size_t i = hay.size(); i > 0; i--) {
       if (hay[i - 1] == ch && aligned(i - 1)) return i - 1;
     }
+    return std::string_view::npos;
+  }
+  if (pat.empty() || !rev_lps) {
     return std::string_view::npos;
   }
   size_t const m = pat.size();

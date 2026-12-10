@@ -381,9 +381,11 @@ bool handle_breakpoint_hit() {
       if (!s.attached) return false;
     }
     if (action == BpHitAction::kLog) {
-      if (!got_line && ensure_frame()) {
-        got_line = true;
-        frame_line_info(*frame_ptr, &hit_file, &hit_line);
+      if (!got_line) {
+        if (const FrameRegs* fr = ensure_frame()) {
+          got_line = true;
+          frame_line_info(*fr, &hit_file, &hit_line);
+        }
       }
       djson ev = {{"category", "console"}, {"output", log_text + "\n"}};
       if (hit_file) {
