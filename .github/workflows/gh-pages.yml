@@ -30,11 +30,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Build job
+  # Build job. Forks build the site as a check; only fluffos/fluffos deploys it.
   build:
-    # A fork syncing master has no Pages site to deploy to. Pull requests still
-    # build, and a fork with Pages enabled can deploy through workflow_dispatch.
-    if: github.event_name != 'push' || github.repository == 'fluffos/fluffos'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -48,7 +45,7 @@ jobs:
           cache: npm
           cache-dependency-path: docs/package-lock.json
       - name: Setup Pages
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.repository == 'fluffos/fluffos'
         uses: actions/configure-pages@v6
       - name: Install dependencies
         run: |
@@ -59,14 +56,14 @@ jobs:
           cd docs
           npm run build
       - name: Upload artifact
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.repository == 'fluffos/fluffos'
         uses: actions/upload-pages-artifact@v5
         with:
           path: docs/build
 
   # Deployment job
   deploy:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.repository == 'fluffos/fluffos'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
