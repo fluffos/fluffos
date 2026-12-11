@@ -27,9 +27,17 @@ void symbol_start(const char* filename) {
   symbolfile.append(filename);
 
 #ifdef _WIN32
-  _mkdir(symbol_dir.c_str());
+  if (_mkdir(symbol_dir.c_str()) != 0 && errno != EEXIST) {
+    fprintf(stderr, "symbol: unable to create directory %s: %s\n", symbol_dir.c_str(),
+            strerror(errno));
+    return;
+  }
 #else
-  mkdir(symbol_dir.c_str(), 0700);
+  if (mkdir(symbol_dir.c_str(), 0700) != 0 && errno != EEXIST) {
+    fprintf(stderr, "symbol: unable to create directory %s: %s\n", symbol_dir.c_str(),
+            strerror(errno));
+    return;
+  }
 #endif
   for (size_t i = symbol_dir.length(); i < symbolfile.length(); i++) {
     if (symbolfile[i] == '/') symbolfile[i] = '#';

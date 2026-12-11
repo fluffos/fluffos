@@ -74,7 +74,10 @@ class MockDapServer {
     (void)winsock_anchor;
 
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    EXPECT_NE(listen_fd_, kBadSock);
+    if (listen_fd_ == kBadSock) {
+      ADD_FAILURE() << "socket() failed";
+      return;
+    }
 
     int yes = 1;
     EXPECT_EQ(setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes),
@@ -408,7 +411,7 @@ TEST(DebugSessionTest, AuthRejectedCleanly) {
   opts.host = "127.0.0.1";
   opts.port = server.port();
   opts.token = "wrong";
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   EXPECT_FALSE(session.connect_and_attach(err));
   EXPECT_NE(err.find("authentication failed"), std::string::npos);
@@ -447,13 +450,13 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
         int id = next_bp_id++;
         res_bps.push_back({{"id", id}, {"line", b["line"]}, {"verified", true}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "setFunctionBreakpoints") {
       nlohmann::json res_bps = nlohmann::json::array();
       for (size_t i = 0; i < args["breakpoints"].size(); ++i) {
         res_bps.push_back({{"id", next_bp_id++}, {"verified", false}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "pause") {
       MockDapServer::send_resp(fd, req, true, {});
       MockDapServer::send_event(fd, "stopped", {{"reason", "pause"}, {"threadId", 1}});
@@ -561,7 +564,7 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
   opts.token = "secret";
   opts.timeout_ms = 5000;
 
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   session.set_eager_source_fetch(true);
   std::vector<std::string> logged;
   session.set_line_sink([&](const lpcdbg::OutputLine& ol) { logged.push_back(ol.text); });
@@ -601,10 +604,12 @@ TEST(DebugSessionTest, FullCommandAndTuiFlowAgainstMockServer) {
   EXPECT_TRUE(session.execute_command("layout split"));
   EXPECT_EQ(session.layout(), lpcdbg::LayoutMode::Split);
   EXPECT_TRUE(session.execute_command("si"));
+  ASSERT_NE(session.current_frame(), nullptr);
   EXPECT_EQ(session.current_frame()->ip_ref, "0x14000001b");
 
   // `ni` steps over at instruction granularity cleanly.
   EXPECT_TRUE(session.execute_command("ni"));
+  ASSERT_NE(session.current_frame(), nullptr);
   EXPECT_EQ(session.current_frame()->ip_ref, "0x14000001d");
 
   // Empty line repeats `ni` -> sends next(instruction) again without error.
@@ -644,7 +649,7 @@ TEST(DebugSessionTest, LocalRootCanonicalizesPathsAndGutterMarkers) {
       for (const auto& b : req["arguments"]["breakpoints"]) {
         res_bps.push_back({{"id", 1}, {"line", b["line"]}, {"verified", true}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "pause") {
       MockDapServer::send_resp(fd, req, true, {});
       MockDapServer::send_event(fd, "stopped", {{"reason", "pause"}, {"threadId", 1}});
@@ -667,7 +672,7 @@ TEST(DebugSessionTest, LocalRootCanonicalizesPathsAndGutterMarkers) {
   opts.local_root = root + "/";
   opts.timeout_ms = 5000;
 
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   session.set_eager_source_fetch(true);
   EXPECT_EQ(session.to_mudlib_path(root + "\\demo\\combat.lpc"), "/demo/combat.lpc");
 
@@ -735,7 +740,7 @@ TEST(DebugSessionTest, SourceReadingAlwaysUsesDapNeverLocalDisk) {
   opts.local_root = tmp.root;
   opts.timeout_ms = 5000;
 
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   session.set_eager_source_fetch(true);
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
@@ -792,11 +797,11 @@ TEST(DebugSessionTest, CanonicalBreakpointsFuncStopsAndFifoEvents) {
         active_bp_ids.push_back(id);
         res_bps.push_back({{"id", id}, {"line", b["line"]}, {"verified", false}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "setFunctionBreakpoints") {
       nlohmann::json res_bps = nlohmann::json::array();
       res_bps.push_back({{"id", 77}, {"verified", true}});
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "source") {
       ++source_calls;
       const char* content = (src_version.load() == 1)
@@ -831,7 +836,7 @@ TEST(DebugSessionTest, CanonicalBreakpointsFuncStopsAndFifoEvents) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   session.set_eager_source_fetch(true);
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
@@ -946,7 +951,7 @@ TEST(DebugSessionTest, AdversarialJsonSanitizerAndBoundarySafety) {
       for (int i = 1; i <= 1020; ++i) {
         big += "int v" + std::to_string(i) + " = " + std::to_string(i) + ";\n";
       }
-      MockDapServer::send_resp(fd, req, true, {{"content", big}});
+      MockDapServer::send_resp(fd, req, true, {{"content", std::move(big)}});
     } else {
       MockDapServer::send_resp(fd, req, true, {});
     }
@@ -955,7 +960,7 @@ TEST(DebugSessionTest, AdversarialJsonSanitizerAndBoundarySafety) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   session.set_eager_source_fetch(true);
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
@@ -1011,7 +1016,7 @@ TEST(DebugSessionTest, BreakpointRejectionSetVarFallthroughAndEmptyFileList) {
           res_bps.push_back({{"id", id++}, {"line", line}, {"verified", false}});
         }
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "pause") {
       MockDapServer::send_resp(fd, req, true, {});
       MockDapServer::send_event(fd, "stopped", {{"reason", "pause"}, {"threadId", 1}});
@@ -1036,7 +1041,7 @@ TEST(DebugSessionTest, BreakpointRejectionSetVarFallthroughAndEmptyFileList) {
       if (vref == 10 && vname == "arg1") {
         MockDapServer::send_resp(fd, req, false, nullptr, "no such variable: " + vname);
       } else if (vref == 20 && vname == "arg1") {
-        MockDapServer::send_resp(fd, req, true, {{"value", val}, {"type", "int"}});
+        MockDapServer::send_resp(fd, req, true, {{"value", std::move(val)}, {"type", "int"}});
       } else {
         MockDapServer::send_resp(fd, req, false, nullptr, "variable is read-only");
       }
@@ -1048,7 +1053,7 @@ TEST(DebugSessionTest, BreakpointRejectionSetVarFallthroughAndEmptyFileList) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
 
@@ -1151,7 +1156,7 @@ TEST(DebugSessionTest, CombiningCapBidiAndMidUtf8Cursor) {
   EXPECT_EQ(cyr_used, 1);
 
   lpcdbg::SessionOptions opts;
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   // cursor_pos == 4 lands in the middle byte of multi-byte UTF-8 "中" in "b 中文".
   std::string frame = lpcdbg::render_tui_frame(session, "b 中文", 4, 80, 24, 0);
   EXPECT_FALSE(frame.empty());
@@ -1177,7 +1182,7 @@ TEST(DebugSessionTest, MidRequestDisconnectIsUncleanDetach) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
 
@@ -1212,7 +1217,7 @@ TEST(DebugSessionTest, StoppedBurstCoalescedAndHitIdBoundsSafe) {
         // Omit "id" so local LineBp::dap_id stays 0.
         res_bps.push_back({{"line", b.value("line", 1)}, {"verified", false}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "stackTrace") {
       ++stack_calls;
       MockDapServer::send_resp(
@@ -1246,7 +1251,7 @@ TEST(DebugSessionTest, StoppedBurstCoalescedAndHitIdBoundsSafe) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
 
@@ -1295,7 +1300,7 @@ TEST(DebugSessionTest, DevNullStdinExitsCleanlyWithoutSpin) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
 
@@ -1314,8 +1319,9 @@ TEST(DebugSessionTest, DevNullStdinExitsCleanlyWithoutSpin) {
 
   int devnull = ::open("/dev/null", O_RDONLY);
   ASSERT_GE(devnull, 0);
-  ASSERT_GE(::dup2(devnull, STDIN_FILENO), 0);
+  int dup_rc = ::dup2(devnull, STDIN_FILENO);
   ::close(devnull);
+  ASSERT_GE(dup_rc, 0);
 
   int rc = lpcdbg::run_batch_or_pipe(session, {"files /"}, "", false, true);
   EXPECT_EQ(rc, 0);
@@ -1349,7 +1355,7 @@ TEST(DebugSessionTest, PendingEventsNotBlockedAndDisconnectDoesNotIssueRpcs) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
   int threads_after_attach = thread_calls.load();
@@ -1386,7 +1392,7 @@ TEST(DebugSessionTest, BreakpointBurstCoalescesSourceFetchAndLogCapsNewlines) {
         bp_ids.push_back(id);
         res_bps.push_back({{"id", id}, {"line", b.value("line", 1)}, {"verified", false}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "source") {
       ++source_calls;
       MockDapServer::send_resp(fd, req, true, {{"content", "int a;\nint b;\nint c;\nint d;\n"}});
@@ -1417,7 +1423,7 @@ TEST(DebugSessionTest, BreakpointBurstCoalescesSourceFetchAndLogCapsNewlines) {
       for (int i = 0; i < 2500; ++i) {
         flood += "x\n";
       }
-      MockDapServer::send_event(fd, "output", {{"category", "console"}, {"output", flood}});
+      MockDapServer::send_event(fd, "output", {{"category", "console"}, {"output", std::move(flood)}});
       MockDapServer::send_resp(fd, req, true, {{"result", "1"}, {"type", "int"}});
     } else {
       MockDapServer::send_resp(fd, req, true, {});
@@ -1427,7 +1433,7 @@ TEST(DebugSessionTest, BreakpointBurstCoalescesSourceFetchAndLogCapsNewlines) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   session.set_eager_source_fetch(true);
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
@@ -1468,29 +1474,29 @@ TEST(DebugSessionTest, BreakpointClausesIfHitLogAndRunningEvalWork) {
 
   MockDapServer server([&](const nlohmann::json& req, SockFd fd) {
     std::string cmd = req.value("command", "");
-    const auto args = req.value("arguments", nlohmann::json::object());
+    auto args = req.value("arguments", nlohmann::json::object());
     if (cmd == "initialize" || cmd == "attach" || cmd == "configurationDone") {
       MockDapServer::send_resp(fd, req, true, {});
       if (cmd == "attach") MockDapServer::send_event(fd, "initialized", {});
     } else if (cmd == "threads") {
       MockDapServer::send_resp(fd, req, true, {{"threads", {{{"id", 1}, {"name", "LPC"}}}}});
     } else if (cmd == "setBreakpoints") {
-      sent_line_bps.push_back(args);
       nlohmann::json res_bps = nlohmann::json::array();
       int id = 1;
       for (const auto& b : args["breakpoints"]) {
         res_bps.push_back({{"id", id++}, {"line", b.value("line", 1)}, {"verified", true}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      sent_line_bps.push_back(std::move(args));
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "setFunctionBreakpoints") {
-      sent_func_bps.push_back(args);
       nlohmann::json res_bps = nlohmann::json::array();
       int id = 100;
       for (const auto& b : args["breakpoints"]) {
         (void)b;
         res_bps.push_back({{"id", id++}, {"verified", true}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"breakpoints", res_bps}});
+      sent_func_bps.push_back(std::move(args));
+      MockDapServer::send_resp(fd, req, true, {{"breakpoints", std::move(res_bps)}});
     } else if (cmd == "fluffos/eval") {
       saw_fluffos_eval.store(true);
       MockDapServer::send_resp(fd, req, true,
@@ -1516,7 +1522,7 @@ TEST(DebugSessionTest, BreakpointClausesIfHitLogAndRunningEvalWork) {
                        {"type", "int"},
                        {"variablesReference", 0}});
       }
-      MockDapServer::send_resp(fd, req, true, {{"variables", arr}});
+      MockDapServer::send_resp(fd, req, true, {{"variables", std::move(arr)}});
     } else if (cmd == "stackTrace") {
       if (vars_mode.load() == 2) {
         MockDapServer::send_resp(fd, req, true, {{"stackFrames", nlohmann::json::array()}});
@@ -1534,7 +1540,7 @@ TEST(DebugSessionTest, BreakpointClausesIfHitLogAndRunningEvalWork) {
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
 
@@ -1665,7 +1671,7 @@ TEST(DebugSessionTest, BatchPipeInitialQuitReturnsNonZeroAfterUncleanDisconnect)
   lpcdbg::SessionOptions opts;
   opts.host = "127.0.0.1";
   opts.port = server.port();
-  lpcdbg::DebugSession session(opts);
+  lpcdbg::DebugSession session(std::move(opts));
   std::string err;
   ASSERT_TRUE(session.connect_and_attach(err)) << err;
 

@@ -236,8 +236,10 @@ static bool dump_stage_tokens_impl(int fd, const char* name, StageDumpMode mode,
   }
   if (ok && mode == StageDumpMode::kPreprocessed) fputc('\n', out);
   if (ok && mode == StageDumpMode::kTokensJson) {
-    nlohmann::json envelope = {
-        {"fluffos_lpcc", 1}, {"stage", "tokens"}, {"file", name}, {"tokens", jtokens}};
+    nlohmann::json envelope = {{"fluffos_lpcc", 1},
+                               {"stage", "tokens"},
+                               {"file", name},
+                               {"tokens", std::move(jtokens)}};
     // Source bytes aren't guaranteed UTF-8; replace instead of throwing.
     fputs(envelope.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).c_str(), out);
     fputc('\n', out);

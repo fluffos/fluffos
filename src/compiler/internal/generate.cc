@@ -849,8 +849,8 @@ void dump_program_ast_json(const char* filename, parse_node_t* tree_main,
   ast_json_seq(main_roots, tree_main);
   nlohmann::json init_roots = nlohmann::json::array();
   ast_json_seq(init_roots, tree_init);
-  envelope["trees"].push_back({{"title", "TREE_MAIN"}, {"roots", main_roots}});
-  envelope["trees"].push_back({{"title", "TREE_INIT"}, {"roots", init_roots}});
+  envelope["trees"].push_back({{"title", "TREE_MAIN"}, {"roots", std::move(main_roots)}});
+  envelope["trees"].push_back({{"title", "TREE_INIT"}, {"roots", std::move(init_roots)}});
   // Filenames/instr names are ASCII, but stay consistent with the other
   // envelopes: never throw on stray bytes.
   printf("%s\n",

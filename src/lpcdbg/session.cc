@@ -448,7 +448,7 @@ std::string DebugSession::canonical_bp_key(std::string_view mudlib_path) {
   return norm;
 }
 
-std::string DebugSession::to_mudlib_path(std::string path) const {
+std::string DebugSession::to_mudlib_path(std::string_view path) const {
   std::string norm = normalize_mudlib_path(path);
   if (!normalized_local_root_.empty()) {
     if (norm == normalized_local_root_) {
@@ -927,7 +927,7 @@ bool DebugSession::wait_for_stop(int timeout_ms, std::string* out_err) {
     std::string err;
     if (!client_.wait_any_event(static_cast<int>(rem.count()), ev, err)) {
       if (out_err) *out_err = err;
-      process_events(false);
+      (void)process_events(false);
       if (err != "Interrupted") {
         flush_deferred_source();
       }
@@ -1096,8 +1096,7 @@ const CachedSource* DebugSession::ensure_source(const std::string& raw_path, int
   }
 
   source_cache_bytes_ += src.raw_bytes;
-  auto [ins_it, ok] = source_cache_.emplace(key, std::move(src));
-  (void)ok;
+  (void)source_cache_.emplace(key, std::move(src));
   touch_source(key);
   evict_sources_if_needed();
   auto it2 = source_cache_.find(key);
@@ -1326,7 +1325,7 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
           return false;
         }
         std::string raw_path = trim_copy(std::string_view(spec).substr(0, colon));
-        path = raw_path.empty() ? current_file_ : to_mudlib_path(std::move(raw_path));
+        path = raw_path.empty() ? current_file_ : to_mudlib_path(raw_path);
         if (path.empty()) {
           log("No current file selected. Use 'b <file>:<line>'.", MsgLevel::Warn);
           return false;
@@ -1350,35 +1349,36 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
     bp.hit_condition = std::move(hit_cond);
     bp.condition = std::move(cond_expr);
     bp.log_message = std::move(log_msg);
-    line_bps_.push_back(bp);
-    if (!sync_line_breakpoints(bp.bp_key)) {
+    std::string bp_key = bp.bp_key;
+    line_bps_.push_back(std::move(bp));
+    if (!sync_line_breakpoints(bp_key)) {
       line_bps_.pop_back();
       return false;
     }
-    const auto saved = line_bps_.back();
+    const LineBp& saved = line_bps_.back();
     if (!saved.verified && is_rejected_bp_msg(saved.message)) {
-      std::string key = saved.bp_key;
+      std::string msg = saved.message;
       line_bps_.pop_back();
-      (void)sync_line_breakpoints(key);
-      log("Breakpoint rejected: " + saved.message, MsgLevel::Error);
+      (void)sync_line_breakpoints(bp_key);
+      log("Breakpoint rejected: " + msg, MsgLevel::Error);
       return false;
     }
     ++next_bp_num_;
-    bool keep_cur = !current_file_.empty() && canonical_bp_key(current_file_) == bp.bp_key &&
-                    current_source() != nullptr;
-    if (!keep_cur && (current_file_.empty() || !paused_)) {
-      current_file_ = path;
-      if (eager_source_fetch_) {
-        ensure_source(path, 0);
-      }
-    }
     std::string state = saved.verified ? "verified" : "pending until loaded";
     if (!saved.message.empty()) {
       state += ": " + saved.message;
     }
-    log("Breakpoint " + std::to_string(saved.num) + " at " + saved.path + ":" +
-            std::to_string(saved.line) + " (" + state + ")",
-        MsgLevel::Info);
+    std::string bp_summary = "Breakpoint " + std::to_string(saved.num) + " at " + saved.path +
+                             ":" + std::to_string(saved.line) + " (" + state + ")";
+    bool keep_cur = !current_file_.empty() && canonical_bp_key(current_file_) == bp_key &&
+                    current_source() != nullptr;
+    if (!keep_cur && (current_file_.empty() || !paused_)) {
+      current_file_ = std::move(path);
+      if (eager_source_fetch_) {
+        (void)ensure_source(current_file_, 0);
+      }
+    }
+    log(bp_summary, MsgLevel::Info);
     return true;
   }
 
@@ -1393,11 +1393,12 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
     func_bps_.pop_back();
     return false;
   }
-  const auto saved = func_bps_.back();
+  const FuncBp& saved = func_bps_.back();
   if (!saved.verified && is_rejected_bp_msg(saved.message)) {
+    std::string msg = saved.message;
     func_bps_.pop_back();
     (void)sync_func_breakpoints();
-    log("Function breakpoint rejected: " + saved.message, MsgLevel::Error);
+    log("Function breakpoint rejected: " + msg, MsgLevel::Error);
     return false;
   }
   ++next_bp_num_;
@@ -1421,7 +1422,7 @@ bool DebugSession::cmd_delete(const std::string& raw_arg) {
       }
     }
     for (const auto& k : keys) {
-      auto prev_lines = line_bps_;
+      std::vector<LineBp> prev_lines = line_bps_;
       line_bps_.erase(std::remove_if(line_bps_.begin(), line_bps_.end(),
                                      [&k](const LineBp& bp) { return bp.bp_key == k; }),
                       line_bps_.end());
@@ -1431,7 +1432,7 @@ bool DebugSession::cmd_delete(const std::string& raw_arg) {
       }
     }
     if (!func_bps_.empty()) {
-      auto prev_func = func_bps_;
+      std::vector<FuncBp> prev_func = func_bps_;
       func_bps_.clear();
       if (!sync_func_breakpoints()) {
         func_bps_ = std::move(prev_func);
@@ -1449,7 +1450,7 @@ bool DebugSession::cmd_delete(const std::string& raw_arg) {
   }
   for (size_t i = 0; i < line_bps_.size(); ++i) {
     if (line_bps_[i].num == target) {
-      auto backup = line_bps_;
+      std::vector<LineBp> backup = line_bps_;
       std::string key = line_bps_[i].bp_key;
       line_bps_.erase(line_bps_.begin() + static_cast<ptrdiff_t>(i));
       if (!sync_line_breakpoints(key)) {
@@ -1462,7 +1463,7 @@ bool DebugSession::cmd_delete(const std::string& raw_arg) {
   }
   for (size_t i = 0; i < func_bps_.size(); ++i) {
     if (func_bps_[i].num == target) {
-      auto backup = func_bps_;
+      std::vector<FuncBp> backup = func_bps_;
       func_bps_.erase(func_bps_.begin() + static_cast<ptrdiff_t>(i));
       if (!sync_func_breakpoints()) {
         func_bps_ = std::move(backup);
@@ -1544,6 +1545,10 @@ bool DebugSession::cmd_frame(const std::string& raw_arg) {
   std::string arg = trim_copy(raw_arg);
   if (arg.empty()) {
     const FrameInfo* cur = current_frame();
+    if (!cur) {
+      log("No stack frames available.", MsgLevel::Warn);
+      return false;
+    }
     log("#" + std::to_string(selected_frame_) + "  " + cur->name + " at " + cur->path + ":" +
             std::to_string(cur->line),
         MsgLevel::Info);
@@ -1558,19 +1563,21 @@ bool DebugSession::cmd_frame(const std::string& raw_arg) {
   selected_frame_ = static_cast<size_t>(idx);
   disasm_.clear();
   const auto& fr = frames_[selected_frame_];
-  if (!fr.path.empty()) {
-    current_file_ = to_mudlib_path(fr.path);
+  int const src_ref = fr.source_ref;
+  std::string const fr_path = fr.path;
+  std::string const summary = "#" + std::to_string(selected_frame_) + "  " + fr.name + " at " +
+                              fr.path + ":" + std::to_string(fr.line);
+  if (!fr_path.empty()) {
+    current_file_ = to_mudlib_path(fr_path);
     if (eager_source_fetch_) {
-      ensure_source(current_file_, fr.source_ref);
+      (void)ensure_source(current_file_, src_ref);
     }
   }
   if (layout_ == LayoutMode::Split || layout_ == LayoutMode::Asm) {
     std::string derr;
     (void)refresh_disasm(16, false, derr);
   }
-  log("#" + std::to_string(selected_frame_) + "  " + fr.name + " at " + fr.path + ":" +
-          std::to_string(fr.line),
-      MsgLevel::Info);
+  log(summary, MsgLevel::Info);
   return true;
 }
 
@@ -1870,13 +1877,13 @@ bool DebugSession::cmd_list(const std::string& raw_arg) {
           parse_int_strict(std::string_view(arg).substr(colon + 1), line_num)) {
         std::string raw_path = trim_copy(std::string_view(arg).substr(0, colon));
         if (!raw_path.empty()) {
-          path = to_mudlib_path(std::move(raw_path));
+          path = to_mudlib_path(raw_path);
           explicit_file = true;
         }
         center = line_num;
         has_explicit_center = true;
       } else {
-        path = to_mudlib_path(std::move(arg));
+        path = to_mudlib_path(arg);
         center = 1;
         has_explicit_center = true;
         explicit_file = true;
@@ -1892,11 +1899,12 @@ bool DebugSession::cmd_list(const std::string& raw_arg) {
   std::string target_bp_key = canonical_bp_key(path);
   bool cur_matches =
       (paused_ && cur && !cur->path.empty() && canonical_bp_key(to_mudlib_path(cur->path)) == target_bp_key);
+  int const cur_line = (cur_matches && cur) ? cur->line : 0;
+  int const src_ref = (cur_matches && cur) ? cur->source_ref : 0;
   if (!has_explicit_center) {
-    center = cur_matches ? cur->line : 1;
+    center = cur_matches ? cur_line : 1;
   }
 
-  int src_ref = cur_matches ? cur->source_ref : 0;
   const CachedSource* src = ensure_source(path, src_ref, explicit_file);
   if (!src) {
     log("Source unavailable for " + path, MsgLevel::Error);
@@ -1915,7 +1923,7 @@ bool DebugSession::cmd_list(const std::string& raw_arg) {
   first = std::max(1, last - 10);
 
   for (int ln = first; ln <= last; ++ln) {
-    bool is_pc = cur_matches && cur->line == ln;
+    bool is_pc = cur_matches && cur_line == ln;
     std::string bp_tag = "  ";
     for (const auto& bp : line_bps_) {
       if (bp.bp_key == src->bp_key && bp.line == ln) {
@@ -1995,7 +2003,12 @@ bool DebugSession::cmd_disassemble(const std::string& raw_arg) {
     log(err, MsgLevel::Error);
     return false;
   }
-  std::string cur_pc = current_frame()->ip_ref;
+  const FrameInfo* fr = current_frame();
+  if (!fr) {
+    log("Disassembly requires a paused frame.", MsgLevel::Warn);
+    return false;
+  }
+  std::string cur_pc = fr->ip_ref;
   std::string last_sym;
   for (const auto& ins : disasm_) {
     if (!ins.symbol.empty() && ins.symbol != last_sym) {
@@ -2034,7 +2047,7 @@ bool DebugSession::cmd_catch(const std::string& raw_arg) {
   std::string filter = trim_copy(raw_arg);
   nlohmann::json filters = nlohmann::json::array();
   if (filter == "uncaught" || filter == "all") {
-    filters.push_back(filter);
+    filters.push_back(std::move(filter));
   } else if (filter == "off" || filter == "none") {
     filters = nlohmann::json::array();
   } else {
@@ -2118,7 +2131,7 @@ bool DebugSession::cmd_object(const std::string& raw_name) {
 
 bool DebugSession::cmd_files(const std::string& raw_path) {
   std::string trimmed = trim_copy(raw_path);
-  std::string path = trimmed.empty() ? "/" : to_mudlib_path(std::move(trimmed));
+  std::string path = trimmed.empty() ? "/" : to_mudlib_path(trimmed);
   nlohmann::json resp;
   std::string err;
   if (!send_req("fluffos/files", {{"path", std::move(path)}, {"start", 0}, {"count", 80}}, resp,
@@ -2330,7 +2343,7 @@ bool DebugSession::dispatch_inspect_cmd(const std::string& verb, const std::stri
 }
 
 bool DebugSession::execute_command(const std::string& raw_line) {
-  process_events();
+  (void)process_events();
 
   std::string trimmed = trim_copy(raw_line);
   if (trimmed.empty()) {
@@ -2344,8 +2357,9 @@ bool DebugSession::execute_command(const std::string& raw_line) {
   }
 
   size_t sp = trimmed.find_first_of(" \t");
-  std::string verb = (sp == std::string::npos) ? trimmed : trimmed.substr(0, sp);
-  std::string arg = (sp == std::string::npos) ? "" : trim_copy(trimmed.substr(sp + 1));
+  std::string arg =
+      (sp == std::string::npos) ? "" : trim_copy(std::string_view(trimmed).substr(sp + 1));
+  std::string verb = (sp == std::string::npos) ? std::move(trimmed) : trimmed.substr(0, sp);
 
   if (verb == "q" || verb == "quit" || verb == "detach") {
     last_cmd_ok_ = true;

@@ -142,7 +142,7 @@ static std::vector<Token> Tokenize(const std::string& source, const char* filena
 class LexerTest : public ::testing::Test {
  public:
   static void SetUpTestSuite() {
-    chdir(TESTSUITE_DIR);
+    ASSERT_EQ(chdir(TESTSUITE_DIR), 0);
     auto* base = init_main("etc/config.test");
     vm_start();
   }

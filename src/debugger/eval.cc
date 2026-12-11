@@ -1177,10 +1177,6 @@ class Parser {
           continue;
         }
 
-        if (!lo) {
-          err = "expected index expression before ']'";
-          return nullptr;
-        }
         if (!expect(TokKind::kRBracket, "expected ']' closing index", err)) return nullptr;
         auto n = make_node(from_end ? ExprNode::Kind::kRIndex : ExprNode::Kind::kIndex, err);
         if (!n) return nullptr;
@@ -1477,8 +1473,9 @@ bool is_pure_ascii_bytes(std::string_view sv) {
 }
 
 bool crlf_splits_pair(std::string_view hay, size_t pos, size_t len) {
-  if (pos > 0 && hay[pos - 1] == '\r' && hay[pos] == '\n') return true;
-  if (pos + len < hay.size() && hay[pos + len - 1] == '\r' && hay[pos + len] == '\n') {
+  if (pos > 0 && pos < hay.size() && hay[pos - 1] == '\r' && hay[pos] == '\n') return true;
+  if (len > 0 && pos < hay.size() && len < hay.size() - pos && hay[pos + len - 1] == '\r' &&
+      hay[pos + len] == '\n') {
     return true;
   }
   return false;
@@ -1546,6 +1543,9 @@ size_t kmp_find_if(std::string_view hay, size_t start, size_t end, std::string_v
     }
     return std::string_view::npos;
   }
+  if (!lps) {
+    return std::string_view::npos;
+  }
   size_t j = 0;
   for (size_t i = start; i < end;) {
     if (hay[i] == pat[j]) {
@@ -1574,6 +1574,9 @@ size_t kmp_rfind_if(std::string_view hay, std::string_view pat, const int32_t* r
     for (size_t i = hay.size(); i > 0; i--) {
       if (hay[i - 1] == ch && aligned(i - 1)) return i - 1;
     }
+    return std::string_view::npos;
+  }
+  if (pat.empty() || !rev_lps) {
     return std::string_view::npos;
   }
   size_t const m = pat.size();
@@ -1683,14 +1686,16 @@ bool eval_string_concat(const svalue_t& a, const svalue_t& b, EvalCtx& ctx, Eval
     if (sv.type == T_NUMBER) {
       char buf[64];
       int const n = snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(sv.u.number));
-      tmp_buf.assign(buf, static_cast<size_t>(n > 0 ? n : 0));
+      size_t const len = (n > 0) ? std::min<size_t>(static_cast<size_t>(n), sizeof(buf) - 1) : 0;
+      tmp_buf.assign(buf, len);
       view = tmp_buf;
       return true;
     }
     if (sv.type == T_REAL) {
       char buf[64];
       int const n = snprintf(buf, sizeof(buf), "%.10g", sv.u.real);
-      tmp_buf.assign(buf, static_cast<size_t>(n > 0 ? n : 0));
+      size_t const len = (n > 0) ? std::min<size_t>(static_cast<size_t>(n), sizeof(buf) - 1) : 0;
+      tmp_buf.assign(buf, len);
       view = tmp_buf;
       return true;
     }
@@ -2322,7 +2327,7 @@ bool eval_slice(const ExprNode& node, const svalue_t& base, const EvalValue& lo_
         int32_t const pos = iter.post_index_to_offset(bounded);
         if (pos > 0) {
           to = pos;
-        } else if (pos == -1 && bounded >= iter.count()) {
+        } else if (pos == -1 && static_cast<size_t>(bounded) >= iter.count()) {
           to = blen;
         } else {
           to = -1;
@@ -2469,23 +2474,22 @@ bool req_builtin_argc(std::string_view fn, const std::vector<EvalValue>& args, s
   return true;
 }
 
-bool get_default_builtin_ob(std::string_view fn, const std::vector<EvalValue>& args,
-                            const EvalCtx& ctx, size_t arg_idx, object_t*& ob, std::string& err) {
+object_t* get_default_builtin_ob(std::string_view fn, const std::vector<EvalValue>& args,
+                                 const EvalCtx& ctx, size_t arg_idx, std::string& err) {
   if (args.size() > arg_idx) {
     const svalue_t& sv = args[arg_idx].sv();
     if (sv.type != T_OBJECT || !sv.u.ob || (sv.u.ob->flags & O_DESTRUCTED)) {
       err = std::string(fn) + "() requires a live object argument";
-      return false;
+      return nullptr;
     }
-    ob = sv.u.ob;
-    return true;
+    return sv.u.ob;
   }
-  ob = ctx.frame ? ctx.frame->ob : nullptr;
+  object_t* ob = ctx.frame ? ctx.frame->ob : nullptr;
   if (!ob || (ob->flags & O_DESTRUCTED)) {
     err = std::string(fn) + "(): no active frame object";
-    return false;
+    return nullptr;
   }
-  return true;
+  return ob;
 }
 
 #ifndef NO_ENVIRONMENT
@@ -2649,8 +2653,8 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
   }
   if (fn == "file_name") {
     if (!req_builtin_argc(fn, args, 0, 1, err)) return false;
-    object_t* ob = nullptr;
-    if (!get_default_builtin_ob(fn, args, ctx, 0, ob, err)) return false;
+    object_t* ob = get_default_builtin_ob(fn, args, ctx, 0, err);
+    if (!ob) return false;
     return make_eval_string(ensure_leading_slash(ob->obname), ctx, out, err);
   }
   if (fn == "base_name") {
@@ -2658,8 +2662,8 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
     std::string raw_storage;
     std::string_view raw;
     if (args.empty()) {
-      object_t* ob = nullptr;
-      if (!get_default_builtin_ob(fn, args, ctx, 0, ob, err)) return false;
+      object_t* ob = get_default_builtin_ob(fn, args, ctx, 0, err);
+      if (!ob) return false;
       raw_storage = ensure_leading_slash(ob->obname);
       raw = raw_storage;
     } else if (args[0].sv().type == T_OBJECT) {
@@ -2700,8 +2704,8 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
   if (fn == "environment") {
     if (!req_builtin_argc(fn, args, 0, 1, err)) return false;
 #ifndef NO_ENVIRONMENT
-    object_t* ob = nullptr;
-    if (!get_default_builtin_ob(fn, args, ctx, 0, ob, err)) return false;
+    object_t* ob = get_default_builtin_ob(fn, args, ctx, 0, err);
+    if (!ob) return false;
     out = EvalValue::from_object(ob->super);
 #else
     out = EvalValue::number(0);
@@ -2711,15 +2715,15 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
   if (fn == "first_inventory") {
     if (!req_builtin_argc(fn, args, 0, 1, err)) return false;
 #ifndef NO_ENVIRONMENT
-    object_t* ob = nullptr;
     if (!args.empty() && args[0].sv().type == T_STRING && args[0].sv().u.string) {
       if (!check_string_scan_budget(args[0].sv(), ctx, err, 4096)) return false;
-      ob = find_object2(args[0].sv().u.string);
+      object_t* ob = find_object2(args[0].sv().u.string);
       out = (ob && !(ob->flags & O_DESTRUCTED)) ? EvalValue::from_object(ob->contains)
                                                 : EvalValue::number(0);
       return true;
     }
-    if (!get_default_builtin_ob(fn, args, ctx, 0, ob, err)) return false;
+    object_t* ob = get_default_builtin_ob(fn, args, ctx, 0, err);
+    if (!ob) return false;
     out = EvalValue::from_object(ob->contains);
 #else
     out = EvalValue::number(0);
@@ -2729,8 +2733,8 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
   if (fn == "next_inventory") {
     if (!req_builtin_argc(fn, args, 0, 1, err)) return false;
 #ifndef NO_ENVIRONMENT
-    object_t* ob = nullptr;
-    if (!get_default_builtin_ob(fn, args, ctx, 0, ob, err)) return false;
+    object_t* ob = get_default_builtin_ob(fn, args, ctx, 0, err);
+    if (!ob) return false;
     out = EvalValue::from_object(ob->next_inv);
 #else
     out = EvalValue::number(0);
@@ -2740,8 +2744,8 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
   if (fn == "all_inventory") {
     if (!req_builtin_argc(fn, args, 0, 1, err)) return false;
 #ifndef NO_ENVIRONMENT
-    object_t* ob = nullptr;
-    if (!get_default_builtin_ob(fn, args, ctx, 0, ob, err)) return false;
+    object_t* ob = get_default_builtin_ob(fn, args, ctx, 0, err);
+    if (!ob) return false;
     size_t const max_arr = max_allowed_array_size();
     std::vector<EvalValue> items;
     for (object_t* cur = ob->contains; cur; cur = cur->next_inv) {
@@ -2777,8 +2781,8 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
       }
       return make_array_from_svalues(items, ctx, out, err);
     }
-    object_t* root = nullptr;
-    if (!get_default_builtin_ob(fn, args, ctx, 0, root, err)) return false;
+    object_t* root = get_default_builtin_ob(fn, args, ctx, 0, err);
+    if (!root) return false;
     if (!deep_inventory_dfs(root, max_arr, 0, seen, items, ctx, err)) return false;
     return make_array_from_svalues(items, ctx, out, err);
 #else
@@ -2788,8 +2792,8 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
   }
   if (fn == "inherit_list" || fn == "deep_inherit_list") {
     if (!req_builtin_argc(fn, args, 0, 1, err)) return false;
-    object_t* ob = nullptr;
-    if (!get_default_builtin_ob(fn, args, ctx, 0, ob, err)) return false;
+    object_t* ob = get_default_builtin_ob(fn, args, ctx, 0, err);
+    if (!ob) return false;
     if (!ob->prog) {
       out = EvalValue::take_array(allocate_empty_array(0));
       return true;
@@ -2836,8 +2840,8 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
       err = "inherits() first argument must be a string";
       return false;
     }
-    object_t* base_ob = nullptr;
-    if (!get_default_builtin_ob(fn, args, ctx, 1, base_ob, err)) return false;
+    object_t* base_ob = get_default_builtin_ob(fn, args, ctx, 1, err);
+    if (!base_ob) return false;
     if (!check_string_scan_budget(args[0].sv(), ctx, err, 4096)) return false;
     object_t* target = find_object2(args[0].sv().u.string);
     if (!target || !target->prog || !base_ob->prog) {
@@ -2875,8 +2879,8 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
       err = "function_exists() first argument must be a string";
       return false;
     }
-    object_t* ob = nullptr;
-    if (!get_default_builtin_ob(fn, args, ctx, 1, ob, err)) return false;
+    object_t* ob = get_default_builtin_ob(fn, args, ctx, 1, err);
+    if (!ob) return false;
     LPC_INT flag = 0;
     if (args.size() >= 3) {
       if (args[2].sv().type != T_NUMBER) {
@@ -2897,8 +2901,9 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
   }
   if (fn == "interactive") {
     if (!req_builtin_argc(fn, args, 0, 1, err)) return false;
-    object_t* ob = args.empty() ? (ctx.frame ? ctx.frame->ob : nullptr) : nullptr;
-    if (!args.empty() && !get_default_builtin_ob(fn, args, ctx, 0, ob, err)) return false;
+    object_t* ob = args.empty() ? (ctx.frame ? ctx.frame->ob : nullptr)
+                                : get_default_builtin_ob(fn, args, ctx, 0, err);
+    if (!args.empty() && !ob) return false;
     out = EvalValue::number((ob && !(ob->flags & O_DESTRUCTED) && ob->interactive) ? 1 : 0);
     return true;
   }
@@ -2919,12 +2924,8 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
   }
   if (fn == "query_ip_number") {
     if (!req_builtin_argc(fn, args, 0, 1, err)) return false;
-    object_t* ob = nullptr;
-    if (!args.empty()) {
-      if (!get_default_builtin_ob(fn, args, ctx, 0, ob, err)) return false;
-    } else {
-      ob = command_giver;
-    }
+    object_t* ob = args.empty() ? command_giver : get_default_builtin_ob(fn, args, ctx, 0, err);
+    if (!args.empty() && !ob) return false;
     const char* ip = ob ? query_ip_number(ob) : nullptr;
     if (!ip) {
       out = EvalValue::number(0);
@@ -3042,7 +3043,7 @@ bool eval_strsrch(const std::vector<EvalValue>& args, EvalCtx& ctx, EvalValue& o
   size_t hay_steps = hay_charged_4k ? ((hay.size() + 4095) / 4096) : 0;
   if (!charge_scan_up_to(hay.size(), hay_steps, 4096, ctx, err)) return false;
 
-  int32_t small_lps[256];
+  int32_t small_lps[256] = {};
   std::vector<int32_t> heap_lps;
   const int32_t* lps = nullptr;
   if (!build_kmp_lps(needle, from_right != 0, /*charge_budget=*/false, small_lps,
@@ -3081,24 +3082,23 @@ bool eval_strsrch(const std::vector<EvalValue>& args, EvalCtx& ctx, EvalValue& o
     err = "invalid UTF-8 string";
     return false;
   }
-  size_t pos = std::string_view::npos;
-  if (from_right) {
+  size_t const pos = from_right ? [&] {
     RevEgcWindow win(iter.operator->());
     auto aligned = [&](size_t m) {
       int32_t const s32 = static_cast<int32_t>(m);
       int32_t const e32 = static_cast<int32_t>(m + needle.size());
       return win.has(e32, e32) && win.has(e32, s32);
     };
-    pos = kmp_rfind_if(hay, needle, lps, aligned);
-  } else {
+    return kmp_rfind_if(hay, needle, lps, aligned);
+  }() : [&] {
     FwdEgcWindow win(iter.operator->());
     auto aligned = [&](size_t m) {
       int32_t const s32 = static_cast<int32_t>(m);
       int32_t const e32 = static_cast<int32_t>(m + needle.size());
       return win.has(s32, s32) && win.has(s32, e32);
     };
-    pos = kmp_find_if(hay, 0, hay.size(), needle, lps, aligned);
-  }
+    return kmp_find_if(hay, 0, hay.size(), needle, lps, aligned);
+  }();
   int32_t const ret =
       (pos == std::string_view::npos) ? -1 : u8_offset_to_egc_index(iter, static_cast<int32_t>(pos));
   out = EvalValue::number(ret);
@@ -3156,7 +3156,9 @@ bool eval_explode(const std::vector<EvalValue>& args, EvalCtx& ctx, EvalValue& o
     }
     int32_t start = iter.first();
     int32_t cur = 0;
-    while (parts.size() < max_arr && (cur = iter.next()) != icu::BreakIterator::DONE) {
+    while (start >= 0 && parts.size() < max_arr &&
+           (cur = iter.next()) != icu::BreakIterator::DONE) {
+      if (cur < start || static_cast<size_t>(cur) > str.size()) break;
       if (!push_part(str.substr(static_cast<size_t>(start), static_cast<size_t>(cur - start)))) {
         return false;
       }
@@ -3220,10 +3222,9 @@ bool eval_explode(const std::vector<EvalValue>& args, EvalCtx& ctx, EvalValue& o
       err = "invalid UTF-8 string in explode()";
       return false;
     }
-    mode = Mode::kUtf8;
   }
 
-  int32_t small_lps[256];
+  int32_t small_lps[256] = {};
   std::vector<int32_t> heap_lps;
   const int32_t* lps = nullptr;
   if (!build_kmp_lps(del, false, /*charge_budget=*/false, small_lps, std::size(small_lps), heap_lps,
@@ -3236,7 +3237,7 @@ bool eval_explode(const std::vector<EvalValue>& args, EvalCtx& ctx, EvalValue& o
   size_t num_leading = 0;
   size_t num_trailing = 0;
 
-  if (mode == Mode::kUtf8) {
+  if (mode == Mode::kUtf8 && utf8_iter) {
     FwdEgcWindow lead_win(utf8_iter->operator->());
     while (hi - lo >= del.size() && str.compare(lo, del.size(), del) == 0 &&
            lead_win.has(static_cast<int32_t>(lo), static_cast<int32_t>(lo)) &&
@@ -3270,7 +3271,7 @@ bool eval_explode(const std::vector<EvalValue>& args, EvalCtx& ctx, EvalValue& o
     return true;
   }
 
-  if (mode == Mode::kUtf8) {
+  if (mode == Mode::kUtf8 && utf8_iter) {
     RevEgcWindow trail_win(utf8_iter->operator->());
     while (hi - lo > del.size() && str.compare(hi - del.size(), del.size(), del) == 0 &&
            trail_win.has(static_cast<int32_t>(hi), static_cast<int32_t>(hi)) &&
@@ -3296,12 +3297,13 @@ bool eval_explode(const std::vector<EvalValue>& args, EvalCtx& ctx, EvalValue& o
   }
 
   std::optional<FwdEgcWindow> split_win;
-  if (mode == Mode::kUtf8) {
+  if (mode == Mode::kUtf8 && utf8_iter) {
     split_win.emplace(utf8_iter->operator->());
   }
   auto is_split_aligned = [&](size_t m) -> bool {
     if (mode == Mode::kAsciiFast) return true;
     if (mode == Mode::kAsciiCr) return !crlf_splits_pair(str, m, del.size());
+    if (!split_win) return false;
     int32_t const s32 = static_cast<int32_t>(m);
     int32_t const e32 = static_cast<int32_t>(m + del.size());
     return split_win->has(s32, s32) && split_win->has(s32, e32);
@@ -3411,13 +3413,13 @@ bool eval_string_builtins(std::string_view fn, const std::vector<EvalValue>& arg
       if (!ctx.tick(err)) return false;
       if (arr->item[i].type != T_STRING || !arr->item[i].u.string) continue;
       std::string_view item = svalue_str_view(arr->item[i]);
-      size_t const add = (first ? 0 : glue.size()) + item.size();
-      if (add > max_str || res.size() > max_str - add) {
+      size_t const sep = first ? 0 : glue.size();
+      if (sep > max_str || item.size() > max_str - sep || res.size() > max_str - sep - item.size()) {
         err = "implode() result exceeds maximum string length";
         return false;
       }
-      if (!first) res.append(glue.data(), glue.size());
-      res.append(item.data(), item.size());
+      if (!first) res.append(glue);
+      res.append(item);
       first = false;
     }
     return make_eval_string(res, ctx, out, err);
@@ -3698,12 +3700,13 @@ bool eval_collection_and_math_builtins(std::string_view fn, const std::vector<Ev
       return true;
     };
     bool want_index = false;
-    bool const array_mode =
-        (args[0].sv().type == T_ARRAY && args[0].sv().u.arr &&
-         (args.size() == 1 || (args.size() == 2 && args[1].sv().type == T_NUMBER)));
-    if (array_mode) {
-      array_t* arr = args[0].sv().u.arr;
-      if (arr->size == 0) {
+    array_t* arr =
+        (args[0].sv().type == T_ARRAY &&
+         (args.size() == 1 || (args.size() == 2 && args[1].sv().type == T_NUMBER)))
+            ? args[0].sv().u.arr
+            : nullptr;
+    if (arr) {
+      if (arr->size <= 0) {
         err = std::string(fn) + "() called on empty array";
         return false;
       }
@@ -3740,9 +3743,18 @@ bool eval_builtin(std::string_view fn, const std::vector<EvalValue>& args, EvalC
   return false;
 }
 
+bool eval_child(const std::shared_ptr<const ExprNode>& child, EvalCtx& ctx, EvalValue& out,
+                std::string& err) {
+  if (!child) {
+    err = "invalid AST node";
+    return false;
+  }
+  return eval_node(*child, ctx, out, err);
+}
+
 bool eval_unary(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& err) {
   EvalValue sub;
-  if (!eval_node(*node.lhs, ctx, sub, err)) return false;
+  if (!eval_child(node.lhs, ctx, sub, err)) return false;
   const svalue_t& sv = sub.sv();
   switch (node.op) {
     case TokKind::kNot:
@@ -3784,7 +3796,7 @@ bool eval_unary(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string&
 
 bool eval_cast(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& err) {
   EvalValue sub;
-  if (!eval_node(*node.lhs, ctx, sub, err)) return false;
+  if (!eval_child(node.lhs, ctx, sub, err)) return false;
   const svalue_t& sv = sub.sv();
   if (node.cast_type == ExprNode::CastType::kInt) {
     if (sv.type == T_NUMBER) {
@@ -3894,7 +3906,7 @@ bool eval_buffer_plus(const svalue_t& a, const svalue_t& b, EvalCtx& ctx, EvalVa
 
 bool eval_binary(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& err) {
   EvalValue lv;
-  if (!eval_node(*node.lhs, ctx, lv, err)) return false;
+  if (!eval_child(node.lhs, ctx, lv, err)) return false;
 
   // Short-circuit operators do NOT evaluate RHS when short-circuited.
   if (node.op == TokKind::kLOr) {
@@ -3902,25 +3914,25 @@ bool eval_binary(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string
       out = std::move(lv);
       return true;
     }
-    return eval_node(*node.rhs, ctx, out, err);
+    return eval_child(node.rhs, ctx, out, err);
   }
   if (node.op == TokKind::kLAnd) {
     if (!eval_is_truthy(lv.sv())) {
       out = std::move(lv);
       return true;
     }
-    return eval_node(*node.rhs, ctx, out, err);
+    return eval_child(node.rhs, ctx, out, err);
   }
   if (node.op == TokKind::kNullish) {
     if (!eval_is_undefined(lv.sv())) {
       out = std::move(lv);
       return true;
     }
-    return eval_node(*node.rhs, ctx, out, err);
+    return eval_child(node.rhs, ctx, out, err);
   }
 
   EvalValue rv;
-  if (!eval_node(*node.rhs, ctx, rv, err)) return false;
+  if (!eval_child(node.rhs, ctx, rv, err)) return false;
   const svalue_t& a = lv.sv();
   const svalue_t& b = rv.sv();
 
@@ -4129,12 +4141,16 @@ bool eval_node(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& 
       items.reserve(node.elems.size());
       for (const auto& el : node.elems) {
         EvalValue ev;
-        if (!eval_node(*el, ctx, ev, err)) return false;
+        if (!eval_child(el, ctx, ev, err)) return false;
         items.push_back(std::move(ev));
       }
       return make_array_from_svalues(items, ctx, out, err);
     }
     case ExprNode::Kind::kMapLit: {
+      if (node.elems.size() != node.map_vals.size()) {
+        err = "invalid AST node";
+        return false;
+      }
       size_t const max_map = max_allowed_mapping_size();
       if (node.elems.size() > max_map) {
         err = "mapping literal exceeds maximum size";
@@ -4144,9 +4160,9 @@ bool eval_node(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& 
       EvalValue mres = EvalValue::take_mapping(allocate_mapping(static_cast<int>(node.elems.size())));
       for (size_t i = 0; i < node.elems.size(); i++) {
         EvalValue k;
-        if (!eval_node(*node.elems[i], ctx, k, err)) return false;
+        if (!eval_child(node.elems[i], ctx, k, err)) return false;
         EvalValue v;
-        if (!eval_node(*node.map_vals[i], ctx, v, err)) return false;
+        if (!eval_child(node.map_vals[i], ctx, v, err)) return false;
         if (!insert_into_mapping_safe(mres.sv().u.map, &k.sv(), &v.sv(), max_map, ctx, err)) {
           return false;
         }
@@ -4159,7 +4175,7 @@ bool eval_node(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& 
       argv.reserve(node.elems.size());
       for (const auto& a : node.elems) {
         EvalValue v;
-        if (!eval_node(*a, ctx, v, err)) return false;
+        if (!eval_child(a, ctx, v, err)) return false;
         argv.push_back(std::move(v));
       }
       return eval_builtin(node.text, argv, ctx, out, err);
@@ -4167,14 +4183,20 @@ bool eval_node(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& 
     case ExprNode::Kind::kIndex:
     case ExprNode::Kind::kRIndex: {
       EvalValue base;
-      if (!eval_node(*node.lhs, ctx, base, err)) return false;
+      if (!eval_child(node.lhs, ctx, base, err)) return false;
       EvalValue idx;
-      if (!eval_node(*node.rhs, ctx, idx, err)) return false;
+      if (!eval_child(node.rhs, ctx, idx, err)) return false;
       bool const from_end = (node.kind == ExprNode::Kind::kRIndex);
       if (base.sv().type == T_MAPPING && base.sv().u.map && !from_end) {
-        if (idx.sv().type == T_STRING && idx.sv().u.string && idx.sv().subtype != STRING_SHARED &&
-            !check_string_scan_budget(idx.sv(), ctx, err, 4096)) {
-          return false;
+        if (idx.sv().type == T_STRING) {
+          if (!idx.sv().u.string) {
+            out = EvalValue::undefined();
+            return true;
+          }
+          if (idx.sv().subtype != STRING_SHARED &&
+              !check_string_scan_budget(idx.sv(), ctx, err, 4096)) {
+            return false;
+          }
         }
         svalue_t* v = find_in_mapping(base.sv().u.map, idx.sv());
         out = (v == &const0u) ? EvalValue::undefined() : EvalValue::copy_from(v);
@@ -4188,7 +4210,7 @@ bool eval_node(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& 
     }
     case ExprNode::Kind::kSlice: {
       EvalValue base;
-      if (!eval_node(*node.lhs, ctx, base, err)) return false;
+      if (!eval_child(node.lhs, ctx, base, err)) return false;
       EvalValue lo;
       if (node.rhs && !eval_node(*node.rhs, ctx, lo, err)) return false;
       EvalValue hi;
@@ -4197,7 +4219,7 @@ bool eval_node(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& 
     }
     case ExprNode::Kind::kMemberDot: {
       EvalValue base;
-      if (!eval_node(*node.lhs, ctx, base, err)) return false;
+      if (!eval_child(node.lhs, ctx, base, err)) return false;
       if (base.sv().type != T_MAPPING || !base.sv().u.map) {
         err = "member '.' lookup requires a mapping";
         return false;
@@ -4208,7 +4230,7 @@ bool eval_node(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& 
     }
     case ExprNode::Kind::kMemberArrow: {
       EvalValue base;
-      if (!eval_node(*node.lhs, ctx, base, err)) return false;
+      if (!eval_child(node.lhs, ctx, base, err)) return false;
       const svalue_t& sv = base.sv();
       if (sv.type == T_CLASS) {
         err = "class member access via -> is not supported (class metadata has no runtime field names; use [index])";
@@ -4237,8 +4259,8 @@ bool eval_node(const ExprNode& node, EvalCtx& ctx, EvalValue& out, std::string& 
       return eval_cast(node, ctx, out, err);
     case ExprNode::Kind::kTernary: {
       EvalValue cond;
-      if (!eval_node(*node.lhs, ctx, cond, err)) return false;
-      return eval_node(eval_is_truthy(cond.sv()) ? *node.rhs : *node.extra, ctx, out, err);
+      if (!eval_child(node.lhs, ctx, cond, err)) return false;
+      return eval_child(eval_is_truthy(cond.sv()) ? node.rhs : node.extra, ctx, out, err);
     }
     case ExprNode::Kind::kBinary:
       return eval_binary(node, ctx, out, err);
@@ -4391,7 +4413,7 @@ bool eval_expr_ast(const ExprNode& ast, const FrameRegs* frame, EvalValue& out, 
 
 bool eval_expr_text(std::string_view src, const FrameRegs* frame, EvalValue& out, std::string& err) {
   std::shared_ptr<const ExprNode> ast;
-  if (!parse_expr(src, ast, err)) return false;
+  if (!parse_expr(src, ast, err) || !ast) return false;
   return eval_expr_ast(*ast, frame, out, err);
 }
 

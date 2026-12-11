@@ -148,13 +148,19 @@ void on_lpc_sock_write(evutil_socket_t fd, short what, void* arg) {
   socket_write_select_handler(data->idx);
 }
 
+[[maybe_unused]] void socket_event_add(struct event* ev, int fd, const char* which) {
+  if (ev && event_add(ev, nullptr) != 0) {
+    debug(sockets, "socket %d: event_add(%s) failed.\n", fd, which);
+  }
+}
+
 void handle_tls_handshake(int fd) {
   auto ret = SSL_connect(lpc_socks[fd].ssl);
   if (ret == 1) {
     socket_set_state(fd, STATE_DATA_XFER);
     lpc_socks[fd].flags |= S_BLOCKED;
     debug(sockets, ("handle_tls_handshake: TLS: handshake successful\n"));
-    event_add(lpc_socks[fd].ev_write, nullptr);
+    socket_event_add(lpc_socks[fd].ev_write, fd, "write");
     // Drive the write handler once to clear S_BLOCKED and fire the write callback.
     socket_write_select_handler(fd);
     return;
@@ -165,7 +171,7 @@ void handle_tls_handshake(int fd) {
       // read event is persistent
       return;
     case SSL_ERROR_WANT_WRITE:
-      event_add(lpc_socks[fd].ev_write, nullptr);
+      socket_event_add(lpc_socks[fd].ev_write, fd, "write");
       return;
     default:
       debug(sockets, "STATE_HANDSHAKE: SSL_connect error: %s.\n", ERR_error_string(err, nullptr));
@@ -181,7 +187,7 @@ void handle_tls_server_handshake(int fd) {
     socket_set_state(fd, STATE_DATA_XFER);
     lpc_socks[fd].flags |= S_BLOCKED;
     debug(sockets, ("handle_tls_server_handshake: TLS: handshake successful\n"));
-    event_add(lpc_socks[fd].ev_write, nullptr);
+    socket_event_add(lpc_socks[fd].ev_write, fd, "write");
     // Drive the write handler once to clear S_BLOCKED and fire the write callback.
     socket_write_select_handler(fd);
     return;
@@ -192,7 +198,7 @@ void handle_tls_server_handshake(int fd) {
       // read event is persistent
       return;
     case SSL_ERROR_WANT_WRITE:
-      event_add(lpc_socks[fd].ev_write, nullptr);
+      socket_event_add(lpc_socks[fd].ev_write, fd, "write");
       return;
     default:
       debug(sockets, "STATE_HANDSHAKE: SSL_accept error: %s.\n", ERR_error_string(err, nullptr));
@@ -655,7 +661,7 @@ int socket_bind(int fd, int port, const char* addr) {
 
   // register read event.
   if (lpc_socks[fd].mode == DATAGRAM || lpc_socks[fd].mode == DATAGRAM_BINARY) {
-    event_add(lpc_socks[fd].ev_read, nullptr);
+    socket_event_add(lpc_socks[fd].ev_read, fd, "read");
   }
 
   return EESUCCESS;
@@ -722,7 +728,7 @@ int socket_listen(int fd, svalue_t* callback) {
 
   current_object->flags |= O_EFUN_SOCKET;
 
-  event_add(lpc_socks[fd].ev_read, nullptr);
+  socket_event_add(lpc_socks[fd].ev_read, fd, "read");
 
   debug(sockets, "socket_listen: listen on socket %d\n", fd);
 
@@ -841,8 +847,8 @@ int socket_accept(int fd, svalue_t* read_callback, svalue_t* write_callback) {
 
     current_object->flags |= O_EFUN_SOCKET;
 
-    event_add(lpc_socks[i].ev_read, nullptr);
-    event_add(lpc_socks[i].ev_write, nullptr);
+    socket_event_add(lpc_socks[i].ev_read, i, "read");
+    socket_event_add(lpc_socks[i].ev_write, i, "write");
 
     debug(sockets, "socket_accept: accept on socket %d\n", fd);
     debug(sockets, "socket_accept: new socket %d on fd %d\n", i, accept_fd);
@@ -991,8 +997,8 @@ int socket_connect(int fd, const char* name, svalue_t* read_callback, svalue_t* 
     }
   }
 
-  event_add(lpc_socks[fd].ev_read, nullptr);
-  event_add(lpc_socks[fd].ev_write, nullptr);
+  socket_event_add(lpc_socks[fd].ev_read, fd, "read");
+  socket_event_add(lpc_socks[fd].ev_write, fd, "write");
 
   debug(sockets, "socket_connect: lpc socket %d (real fd %" FMT_SOCKET_FD ") connecting.\n", fd,
         lpc_socks[fd].fd);
@@ -1272,7 +1278,7 @@ int socket_write(int fd, svalue_t* message, const char* name) {
     lpc_socks[fd].w_off = off;
     lpc_socks[fd].w_len = len - off;
     debug(sockets, "socket_write: wrote %d out of %d bytes, will call back.\n", off, len);
-    event_add(lpc_socks[fd].ev_write, nullptr);
+    socket_event_add(lpc_socks[fd].ev_write, fd, "write");
     return EECALLBACK;
   }
   FREE(buf);
@@ -1746,7 +1752,7 @@ void socket_write_select_handler(int fd) {
         switch (err) {
           case SSL_ERROR_WANT_READ:
           case SSL_ERROR_WANT_WRITE:
-            event_add(lpc_socks[fd].ev_write, nullptr);
+            socket_event_add(lpc_socks[fd].ev_write, fd, "write");
             break;
           default:
             debug(sockets, "write_socket_handler: SSL_write error: %s.\n",
@@ -1769,7 +1775,7 @@ void socket_write_select_handler(int fd) {
         auto e = evutil_socket_geterror(lpc_socks[fd].fd);
         if (cc == -1 &&
             (e == ERR(EWOULDBLOCK) || e == EAGAIN /* linux only */ || e == ERR(EINTR))) {
-          event_add(lpc_socks[fd].ev_write, nullptr);
+          socket_event_add(lpc_socks[fd].ev_write, fd, "write");
           return;
         }
         debug(sockets,
@@ -1799,7 +1805,7 @@ void socket_write_select_handler(int fd) {
     lpc_socks[fd].w_len -= cc;
     if (lpc_socks[fd].w_len != 0) {
       // trigger send again
-      event_add(lpc_socks[fd].ev_write, nullptr);
+      socket_event_add(lpc_socks[fd].ev_write, fd, "write");
       return;
     }
     FREE(lpc_socks[fd].w_buf);
@@ -1824,7 +1830,7 @@ void socket_write_select_handler(int fd) {
 
   // trigger send again
   if (lpc_socks[fd].w_len != 0) {
-    event_add(lpc_socks[fd].ev_write, nullptr);
+    socket_event_add(lpc_socks[fd].ev_write, fd, "write");
     return;
   }
 }

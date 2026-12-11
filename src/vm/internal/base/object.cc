@@ -1,5 +1,6 @@
 #include "base/std.h"
 
+#include <cerrno>
 #include <chrono>
 #include <climits>  // for INT_MAX
 #include <ctype.h>  // for isdigit
@@ -1787,7 +1788,9 @@ int save_object(object_t* ob, const char* file, int save_zeros) {
 
   if (!success) {
     debug_message("Failed to completely save file. Disk could be full.\n");
-    std::remove(tmp_name);
+    if (std::remove(tmp_name) != 0 && errno != ENOENT) {
+      debug_perror("save_object: remove", tmp_name);
+    }
   } else {
     std::error_code error_code;
     auto base = fs::current_path(error_code);
@@ -1795,7 +1798,9 @@ int save_object(object_t* ob, const char* file, int save_zeros) {
     if (error_code) {
       debug_message("Failed to rename /%s to /%s: Error: %d (%s)\n", tmp_name, file,
                     error_code.value(), error_code.message().c_str());
-      std::remove(tmp_name);
+      if (std::remove(tmp_name) != 0 && errno != ENOENT) {
+        debug_perror("save_object: remove", tmp_name);
+      }
       debug_message("Failed to save object!\n");
       // The save file was never created: report the failure to the caller
       // instead of returning the byte count as a success.
@@ -1806,7 +1811,9 @@ int save_object(object_t* ob, const char* file, int save_zeros) {
       strcpy(buf, file);
       len = strlen(buf) - SAVE_EXTENSION_GZ_LENGTH;
       strcpy(buf + len, SAVE_EXTENSION);
-      std::remove(buf);
+      if (std::remove(buf) != 0 && errno != ENOENT) {
+        debug_perror("save_object: remove", buf);
+      }
     }
   }
 

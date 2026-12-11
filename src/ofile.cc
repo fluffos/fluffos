@@ -118,7 +118,7 @@ std::string type_2_name(int type) {
   }
 }
 
-int name_2_type(const std::string name) {
+int name_2_type(const std::string& name) {
   if (name == "string") {
     return T_STRING;
   } else if (name == "number") {
@@ -160,7 +160,7 @@ nlohmann::json svalue_to_json_recurse(const svalue_t* sv) {
       for (int i = 0; i < sv->u.arr->size; i++) {
         arr.push_back(svalue_to_json_recurse(&sv->u.arr->item[i]));
       }
-      j["value"] = arr;
+      j["value"] = std::move(arr);
       break;
     }
     case T_OBJECT:
@@ -173,10 +173,10 @@ nlohmann::json svalue_to_json_recurse(const svalue_t* sv) {
           nlohmann::json item;
           item["key"] = svalue_to_json_recurse(&node->values[0]);
           item["value"] = svalue_to_json_recurse(&node->values[1]);
-          items.push_back(item);
+          items.push_back(std::move(item));
         }
       }
-      j["value"] = items;
+      j["value"] = std::move(items);
       break;
     }
     case T_BUFFER:
@@ -190,10 +190,10 @@ nlohmann::json svalue_to_json_recurse(const svalue_t* sv) {
   return j;
 }
 
-svalue_t svalue_from_json_recurse(nlohmann::json j) {
+svalue_t svalue_from_json_recurse(const nlohmann::json& j) {
   svalue_t sv = {};
   sv.type = name_2_type(j["type"]);
-  auto value = j["value"];
+  const auto& value = j["value"];
   switch (sv.type) {
     case T_NUMBER:
       if (!value.is_number_integer()) {
@@ -241,7 +241,7 @@ svalue_t svalue_from_json_recurse(nlohmann::json j) {
       array_t* map_values = allocate_array(value.size());
 
       int i = 0;
-      for (auto it : value.get<std::vector<nlohmann::json>>()) {
+      for (const auto& it : value) {
         auto sv_key = svalue_from_json_recurse(it["key"]);
         assign_svalue_no_free(&map_keys->item[i], &sv_key);
         free_svalue(&sv_key, "svalue_from_json_recurse");
@@ -260,9 +260,16 @@ svalue_t svalue_from_json_recurse(nlohmann::json j) {
       if (!value.is_string()) {
         throw std::runtime_error("Invalid buffer value: " + value.dump());
       }
-      sv.u.buf = allocate_buffer(value.size());
-      auto decoded = base64_decode(value);
-      memcpy(sv.u.buf->item, decoded.data(), decoded.size());
+      auto decoded = base64_decode(value.get<std::string>());
+      sv.u.buf = allocate_buffer(decoded.size());
+      if (!decoded.empty()) {
+        if (decoded.size() > static_cast<size_t>(sv.u.buf->size)) {
+          free_buffer(sv.u.buf);
+          sv.u.buf = nullptr;
+          throw std::runtime_error("Invalid buffer size");
+        }
+        memcpy(sv.u.buf->item, decoded.data(), decoded.size());
+      }
       break;
     }
     default:
@@ -281,7 +288,7 @@ nlohmann::json OFile::to_json() {
     nlohmann::json item;
     item["name"] = v.first;
     item["value"] = svalue_to_json_recurse(&v.second);
-    j["variables"].push_back(item);
+    j["variables"].push_back(std::move(item));
   }
   return j;
 }
@@ -311,7 +318,7 @@ OFile::OFile(const std::string& o_str) {
     if (res != 0) {
       throw std::runtime_error("Invalid o file: malformed variable value");
     }
-    this->variables.emplace_back(name, sv);
+    this->variables.emplace_back(std::move(name), sv);
   }
 }
 

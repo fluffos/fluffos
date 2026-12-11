@@ -491,7 +491,9 @@ void arm_pipe_reader(ExternalHandle* h, int id, int stream, evutil_socket_t fd) 
     h->ev_err = ev;
     h->err_fd = fd;
   }
-  event_add(ev, nullptr);
+  if (event_add(ev, nullptr) != 0) {
+    debug_message("external: event_add(pipe reader) failed.\n");
+  }
 }
 
 void close_stdin_write(ExternalHandle* h) {
@@ -540,7 +542,9 @@ void arm_stdin_writer(ExternalHandle* h, int id) {
     h->ev_in = event_new(g_event_base, h->in_fd, EV_WRITE | EV_PERSIST, on_handle_stdin_writable,
                          reinterpret_cast<void*>(static_cast<intptr_t>(id)));
   }
-  event_add(h->ev_in, nullptr);
+  if (h->ev_in && event_add(h->ev_in, nullptr) != 0) {
+    debug_message("external: event_add(stdin writer) failed.\n");
+  }
 }
 
 void flush_stdin(ExternalHandle* h, int id) {
@@ -1067,8 +1071,9 @@ int external_start(int which, svalue_t* args, svalue_t* arg1, svalue_t* arg2, sv
 
   current_object->flags |= O_EFUN_SOCKET;
 
-  event_add(sock->ev_write, nullptr);
-  event_add(sock->ev_read, nullptr);
+  if (event_add(sock->ev_write, nullptr) != 0 || event_add(sock->ev_read, nullptr) != 0) {
+    debug(external_start, "external_start: event_add() failed for fd %d.\n", fd);
+  }
 
   pid_t pid;
   char* newenviron[] = {nullptr};
@@ -1178,8 +1183,9 @@ int external_start(int which, svalue_t* args, svalue_t* arg1, svalue_t* arg2, sv
 
   current_object->flags |= O_EFUN_SOCKET;
 
-  event_add(sock->ev_write, NULL);
-  event_add(sock->ev_read, NULL);
+  if (event_add(sock->ev_write, NULL) != 0 || event_add(sock->ev_read, NULL) != 0) {
+    debug(external_start, "external_start: event_add() failed for fd %d.\n", fd);
+  }
 
   PROCESS_INFORMATION processInfo{};
   if (!win32_create_process(&cmdline, reinterpret_cast<HANDLE>(sv[0]),

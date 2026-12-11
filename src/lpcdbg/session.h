@@ -148,7 +148,7 @@ class DebugSession {
   const std::string& current_file() const { return current_file_; }
   const CachedSource* current_source() const;
   const std::deque<OutputLine>& output_lines() const { return output_; }
-  std::string to_mudlib_path(std::string path) const;
+  std::string to_mudlib_path(std::string_view path) const;
 
   static std::string canonical_bp_key(std::string_view mudlib_path);
 

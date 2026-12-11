@@ -42,7 +42,7 @@ void RunGuarded(F&& fn) {
 class DriverTest : public ::testing::Test {
  public:
   static void SetUpTestSuite() {
-    chdir(TESTSUITE_DIR);
+    ASSERT_EQ(chdir(TESTSUITE_DIR), 0);
     // Initialize libevent, This should be done before executing LPC.
     auto* base = init_main("etc/config.test");
     vm_start();
@@ -1664,7 +1664,9 @@ TEST_F(DriverTest, RecompileReArmsReset) {
   RunGuarded([&] { recompile_object(ob); });
   EXPECT_TRUE(ob->flags & O_WILL_RESET);
 
-  unlink(path.c_str());
+  if (unlink(path.c_str()) != 0 && errno != ENOENT) {
+    ADD_FAILURE() << "unlink " << path << ": " << strerror(errno);
+  }
   RunGuarded([&] { destruct_object(ob); });
   RunGuarded([&] { remove_destructed_objects(); });
 }

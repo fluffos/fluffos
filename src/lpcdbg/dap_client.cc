@@ -571,6 +571,9 @@ bool DapClient::connect(const std::string& host, int port, std::string& err, int
   std::string port_str = std::to_string(port);
   int gai = evutil_getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
   if (gai != 0 || !res) {
+    if (res) {
+      evutil_freeaddrinfo(res);
+    }
     err = "Cannot resolve " + host + ":" + port_str + ": " + evutil_gai_strerror(gai);
     return false;
   }
