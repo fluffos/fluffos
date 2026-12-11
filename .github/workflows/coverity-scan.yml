@@ -11,6 +11,8 @@ on:
 
 jobs:
   build:
+    # Needs COVERITY_SCAN_TOKEN, which forks do not have.
+    if: github.repository == 'fluffos/fluffos'
     runs-on: ubuntu-24.04
 
     steps:

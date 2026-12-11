@@ -32,6 +32,9 @@ concurrency:
 jobs:
   # Build job
   build:
+    # A fork syncing master has no Pages site to deploy to. Pull requests still
+    # build, and a fork with Pages enabled can deploy through workflow_dispatch.
+    if: github.event_name != 'push' || github.repository == 'fluffos/fluffos'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
