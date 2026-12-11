@@ -1607,11 +1607,18 @@ class FwdEgcWindow {
       if (cur_ != icu::BreakIterator::DONE) window_.push_back(cur_);
     }
   }
-  bool has(int32_t prune_floor, int32_t pos) {
-    if (!brk_) return false;
-    while (!window_.empty() && window_.front() < prune_floor) {
+  // True when [begin, end) starts and ends on EGC boundaries. `begin` must not decrease between
+  // calls: boundaries before it are dropped.
+  bool has_span(int32_t begin, int32_t end) {
+    while (!window_.empty() && window_.front() < begin) {
       window_.pop_front();
     }
+    return is_boundary(begin) && is_boundary(end);
+  }
+
+ private:
+  bool is_boundary(int32_t pos) {
+    if (!brk_) return false;
     while (cur_ != icu::BreakIterator::DONE && cur_ < pos) {
       cur_ = brk_->next();
       if (cur_ != icu::BreakIterator::DONE) window_.push_back(cur_);
@@ -1619,7 +1626,6 @@ class FwdEgcWindow {
     return std::binary_search(window_.begin(), window_.end(), pos);
   }
 
- private:
   icu::BreakIterator* brk_ = nullptr;
   int32_t cur_ = icu::BreakIterator::DONE;
   std::deque<int32_t> window_;
@@ -1634,11 +1640,18 @@ class RevEgcWindow {
       if (cur_ != icu::BreakIterator::DONE) window_.push_front(cur_);
     }
   }
-  bool has(int32_t prune_ceil, int32_t pos) {
-    if (!brk_) return false;
-    while (!window_.empty() && window_.back() > prune_ceil) {
+  // True when [begin, end) starts and ends on EGC boundaries. `end` must not increase between
+  // calls: boundaries after it are dropped.
+  bool has_span(int32_t begin, int32_t end) {
+    while (!window_.empty() && window_.back() > end) {
       window_.pop_back();
     }
+    return is_boundary(end) && is_boundary(begin);
+  }
+
+ private:
+  bool is_boundary(int32_t pos) {
+    if (!brk_) return false;
     while (cur_ != icu::BreakIterator::DONE && cur_ > pos) {
       cur_ = brk_->previous();
       if (cur_ != icu::BreakIterator::DONE) window_.push_front(cur_);
@@ -1646,7 +1659,6 @@ class RevEgcWindow {
     return std::binary_search(window_.begin(), window_.end(), pos);
   }
 
- private:
   icu::BreakIterator* brk_ = nullptr;
   int32_t cur_ = icu::BreakIterator::DONE;
   std::deque<int32_t> window_;
@@ -2188,12 +2200,14 @@ bool eval_slice(const ExprNode& node, const svalue_t& base, const EvalValue& lo_
       out = EvalValue::take_array(allocate_empty_array(0));
       return true;
     }
-    size_t const slice_len = static_cast<size_t>(to - from + 1);
+    // 0 <= from <= to < sz here, so the slice has at least one element; array_t already holds it.
+    size_t const extra_items = static_cast<size_t>(to - from);
+    size_t const slice_len = extra_items + 1;
     if (slice_len > max_allowed_array_size()) {
       err = "resulting array slice exceeds maximum size";
       return false;
     }
-    size_t const alloc_sz = sizeof(array_t) + (slice_len - 1) * sizeof(svalue_t);
+    size_t const alloc_sz = sizeof(array_t) + extra_items * sizeof(svalue_t);
     if (!ctx.charge_alloc(alloc_sz, err)) return false;
     array_t* arr = allocate_empty_array(static_cast<LPC_INT>(slice_len));
     for (size_t i = 0; i < slice_len; i++) {
@@ -3087,7 +3101,7 @@ bool eval_strsrch(const std::vector<EvalValue>& args, EvalCtx& ctx, EvalValue& o
     auto aligned = [&](size_t m) {
       int32_t const s32 = static_cast<int32_t>(m);
       int32_t const e32 = static_cast<int32_t>(m + needle.size());
-      return win.has(e32, e32) && win.has(e32, s32);
+      return win.has_span(s32, e32);
     };
     return kmp_rfind_if(hay, needle, lps, aligned);
   }() : [&] {
@@ -3095,7 +3109,7 @@ bool eval_strsrch(const std::vector<EvalValue>& args, EvalCtx& ctx, EvalValue& o
     auto aligned = [&](size_t m) {
       int32_t const s32 = static_cast<int32_t>(m);
       int32_t const e32 = static_cast<int32_t>(m + needle.size());
-      return win.has(s32, s32) && win.has(s32, e32);
+      return win.has_span(s32, e32);
     };
     return kmp_find_if(hay, 0, hay.size(), needle, lps, aligned);
   }();
@@ -3240,8 +3254,7 @@ bool eval_explode(const std::vector<EvalValue>& args, EvalCtx& ctx, EvalValue& o
   if (mode == Mode::kUtf8 && utf8_iter) {
     FwdEgcWindow lead_win(utf8_iter->operator->());
     while (hi - lo >= del.size() && str.compare(lo, del.size(), del) == 0 &&
-           lead_win.has(static_cast<int32_t>(lo), static_cast<int32_t>(lo)) &&
-           lead_win.has(static_cast<int32_t>(lo), static_cast<int32_t>(lo + del.size()))) {
+           lead_win.has_span(static_cast<int32_t>(lo), static_cast<int32_t>(lo + del.size()))) {
       if (!ctx.tick(err)) return false;
       lo += del.size();
       num_leading++;
@@ -3274,8 +3287,7 @@ bool eval_explode(const std::vector<EvalValue>& args, EvalCtx& ctx, EvalValue& o
   if (mode == Mode::kUtf8 && utf8_iter) {
     RevEgcWindow trail_win(utf8_iter->operator->());
     while (hi - lo > del.size() && str.compare(hi - del.size(), del.size(), del) == 0 &&
-           trail_win.has(static_cast<int32_t>(hi), static_cast<int32_t>(hi)) &&
-           trail_win.has(static_cast<int32_t>(hi), static_cast<int32_t>(hi - del.size()))) {
+           trail_win.has_span(static_cast<int32_t>(hi - del.size()), static_cast<int32_t>(hi))) {
       if (!ctx.tick(err)) return false;
       hi -= del.size();
       num_trailing++;
@@ -3306,7 +3318,7 @@ bool eval_explode(const std::vector<EvalValue>& args, EvalCtx& ctx, EvalValue& o
     if (!split_win) return false;
     int32_t const s32 = static_cast<int32_t>(m);
     int32_t const e32 = static_cast<int32_t>(m + del.size());
-    return split_win->has(s32, s32) && split_win->has(s32, e32);
+    return split_win->has_span(s32, e32);
   };
 
   size_t pos = lo;
