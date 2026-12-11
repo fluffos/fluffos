@@ -5860,6 +5860,16 @@ TEST_F(DebuggerTest, Round2EvalEdgeCasesAndPrecisionAndMemory) {
   EXPECT_EQ(eval_ok("implode(explode(\"é:é:é\", \":\"), \"-\")").sv().u.string,
             std::string("é-é-é"));
 
+  // A match inside a cluster (e + U+0301) is skipped from either direction, at the ends and between.
+  EXPECT_EQ(eval_ok("strsrch(\"xe\u0301e\", \"e\")").sv().u.number, 2);
+  EXPECT_EQ(eval_ok("strsrch(\"exe\u0301\", \"e\", 1)").sv().u.number, 0);
+  EXPECT_EQ(eval_ok("implode(explode(\"ae\u0301beb\", \"e\"), \"|\")").sv().u.string,
+            std::string("ae\u0301b|b"));
+  EXPECT_EQ(eval_ok("implode(explode(\"e\u0301beb\", \"e\"), \"|\")").sv().u.string,
+            std::string("e\u0301b|b"));
+  EXPECT_EQ(eval_ok("implode(explode(\"beb\u0301\", \"b\"), \"|\")").sv().u.string,
+            std::string("eb\u0301"));
+
   EXPECT_EQ(eval_ok("strsrch(g_kmp_hay, g_kmp_ndl)").sv().u.number, -1);
   EXPECT_EQ(eval_ok("strsrch(g_kmp_hay, g_kmp_rndl, 1)").sv().u.number, -1);
   EXPECT_EQ(eval_ok("sizeof(explode(g_kmp_hay, g_kmp_ndl))").sv().u.number, 1);

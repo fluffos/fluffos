@@ -203,7 +203,10 @@ void backend(struct event_base* base) {
   }
 
   try {
-    event_base_loop(base, 0);
+    // Only -1 is a failure (the event backend broke); still shut down in order below.
+    if (event_base_loop(base, 0) < 0) {
+      debug_message("backend: event loop failed, shutting down.\n");
+    }
   } catch (...) {  // catch everything
     fatal("BUG: jumped out of event loop!");
   }
