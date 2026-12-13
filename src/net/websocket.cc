@@ -417,7 +417,7 @@ void close_user_websocket(struct lws* wsi) {
         }
         pss->state = WsSessionState::Draining;
         pss->user = nullptr;
-        if (pss->prelogon_rx) {
+        if (ws_has_prelogon_rx(*pss)) {
           evbuffer_free(pss->prelogon_rx);
           pss->prelogon_rx = nullptr;
         }

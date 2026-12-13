@@ -30,6 +30,8 @@ struct ws_session {
   WsSessionState state;
 };
 
+inline bool ws_has_prelogon_rx(const ws_session& pss) { return pss.prelogon_rx != nullptr; }
+
 // Decides how many leading bytes of an outgoing window may be sent without
 // splitting a protocol unit across websocket messages (a UTF-8 codepoint for
 // ascii, a telnet IAC sequence for telnet). `data`/`len` is the copied-out

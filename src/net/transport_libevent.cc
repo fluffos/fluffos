@@ -74,26 +74,18 @@ void on_user_command(evutil_socket_t fd, short what, void* arg) {
   comm_run_scheduled_command(user);
 }
 
-void on_user_logon_timer(evutil_socket_t /*fd*/, short /*what*/, void* arg) {
-  auto* user = reinterpret_cast<interactive_t*>(arg);
-  if (user == nullptr) {
-    return;
-  }
-  if (user->ev_logon != nullptr) {
-    event_free(user->ev_logon);
-    user->ev_logon = nullptr;
-  }
-  on_user_logon(user);
-}
-
 /*
  * Common base for the libevent-backed transports: both use the per-user
  * zero-delay command timer (ip->ev_command) to schedule command
- * execution on the main loop, and ip->ev_logon for deferred logon.
+ * execution on the main loop, and a cancellable logon timer (ev_logon_)
+ * for deferred logon.
  */
 class LibeventTransportBase : public Transport {
  public:
   explicit LibeventTransportBase(interactive_t* ip) : ip_(ip) {}
+  ~LibeventTransportBase() override { cancel_logon(); }
+  LibeventTransportBase(const LibeventTransportBase&) = delete;
+  LibeventTransportBase& operator=(const LibeventTransportBase&) = delete;
 
   void schedule_command() override {
     struct timeval zero_sec = {0, 0};
@@ -103,12 +95,20 @@ class LibeventTransportBase : public Transport {
     }
   }
 
-  void close() override {
-    if (ip_->ev_logon != nullptr) {
-      evtimer_del(ip_->ev_logon);
-      event_free(ip_->ev_logon);
-      ip_->ev_logon = nullptr;
+  void schedule_logon(struct event_base* base) {
+    cancel_logon();
+    ev_logon_ = evtimer_new(base, on_user_logon_timer, this);
+    if (!ev_logon_) {
+      fatal("LibeventTransportBase::schedule_logon: unable to create logon timer");
     }
+    struct timeval zero_sec = {0, 0};
+    if (evtimer_add(ev_logon_, &zero_sec) != 0) {
+      debug_message("LibeventTransportBase::schedule_logon: evtimer_add failed.\n");
+    }
+  }
+
+  void close() override {
+    cancel_logon();
     if (ip_->ev_command != nullptr) {
       evtimer_del(ip_->ev_command);
       event_free(ip_->ev_command);
@@ -118,6 +118,28 @@ class LibeventTransportBase : public Transport {
 
  protected:
   interactive_t* ip_;
+
+ private:
+  static void on_user_logon_timer(evutil_socket_t /*fd*/, short /*what*/, void* arg) {
+    auto* self = reinterpret_cast<LibeventTransportBase*>(arg);
+    if (self == nullptr) {
+      return;
+    }
+    interactive_t* user = self->ip_;
+    self->cancel_logon();
+    on_user_logon(user);
+    // `on_user_logon` may close and delete the transport, so do not touch `self` afterward.
+  }
+
+  void cancel_logon() {
+    if (ev_logon_ != nullptr) {
+      evtimer_del(ev_logon_);
+      event_free(ev_logon_);
+      ev_logon_ = nullptr;
+    }
+  }
+
+  struct event* ev_logon_ = nullptr;
 };
 
 // Plain or TLS socket, through a libevent bufferevent.
@@ -456,22 +478,10 @@ void new_conn_handler(evconnlistener* listener, evutil_socket_t fd, struct socka
 }  // namespace
 
 void schedule_user_logon(struct event_base* base, struct interactive_t* user) {
-  if (!base || !user || conn_closing(user)) {
+  if (!base || !user || conn_closing(user) || !user->transport) {
     return;
   }
-  if (user->ev_logon != nullptr) {
-    evtimer_del(user->ev_logon);
-    event_free(user->ev_logon);
-    user->ev_logon = nullptr;
-  }
-  user->ev_logon = evtimer_new(base, on_user_logon_timer, user);
-  if (!user->ev_logon) {
-    fatal("schedule_user_logon: unable to create logon timer");
-  }
-  struct timeval zero_sec = {0, 0};
-  if (evtimer_add(user->ev_logon, &zero_sec) != 0) {
-    debug_message("schedule_user_logon: evtimer_add failed.\n");
-  }
+  static_cast<LibeventTransportBase*>(user->transport)->schedule_logon(base);
 }
 
 // Initialize an new user

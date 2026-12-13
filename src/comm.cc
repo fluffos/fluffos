@@ -958,7 +958,7 @@ void conn_close(interactive_t* ip) {
     case ConnPhase::Closing:
       return;
     case ConnPhase::PreLogon:
-      /* Close the transport now (cancelling ev_logon and ev_command), detach
+      /* Close the transport now (cancelling any pending logon/command timers), detach
        * from users(), and free via InteractiveScope or immediately; PreLogon
        * held no ref on master_ob. */
       ip->phase = ConnPhase::Closing;

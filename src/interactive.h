@@ -64,7 +64,6 @@ enum class LinemodeState : unsigned char { Unsupported = 0, Active, SuspendedFor
 enum class TelnetCompressState : unsigned char { Off = 0, Starting, Active, PeerOnly, Failed };
 
 struct UConverter;
-struct event;
 
 // net/transport.h
 class Transport;
@@ -138,7 +137,6 @@ struct interactive_t {
   // libevent event handle.
   struct bufferevent* ev_buffer;
   struct event* ev_command;
-  struct event* ev_logon;
 
   // libwebsocket handle
   struct lws* lws;

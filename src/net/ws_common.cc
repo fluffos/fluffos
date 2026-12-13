@@ -140,7 +140,7 @@ void ws_handle_closed(ws_session* pss) {
     evbuffer_free(pss->buffer);
     pss->buffer = nullptr;
   }
-  if (pss->prelogon_rx) {
+  if (ws_has_prelogon_rx(*pss)) {
     evbuffer_free(pss->prelogon_rx);
     pss->prelogon_rx = nullptr;
   }
@@ -249,7 +249,7 @@ void ws_flush_prelogon_rx(struct lws* wsi) {
     return;
   }
   auto* pss = reinterpret_cast<ws_session*>(lws_wsi_user(wsi));
-  if (!pss || !pss->prelogon_rx || pss->state != WsSessionState::Open || !pss->user ||
+  if (!pss || !ws_has_prelogon_rx(*pss) || pss->state != WsSessionState::Open || !pss->user ||
       pss->user->phase != ConnPhase::Attached) {
     return;
   }
