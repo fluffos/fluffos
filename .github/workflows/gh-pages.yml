@@ -88,10 +88,12 @@ jobs:
           host = "www.fluffos.info"
           key = "9b2e6f4a8c1d3e7b5a0f2c4d8e6b1a3f"
           key_url = f"https://{host}/{key}.txt"
+          ua = {"User-Agent": "fluffos-indexnow-ping/1.0 (+https://www.fluffos.info/)"}
           key_ok = False
           for attempt in range(3):
               try:
-                  with urllib.request.urlopen(key_url, timeout=15) as r:
+                  req = urllib.request.Request(key_url, headers=ua)
+                  with urllib.request.urlopen(req, timeout=15) as r:
                       if r.status == 200 and r.read().decode("utf-8", "replace").strip() == key:
                           key_ok = True
                           break
@@ -105,7 +107,7 @@ jobs:
           seen = set()
           urls = []
           for sm in (f"https://{host}/sitemap.xml", f"https://{host}/zh-CN/sitemap.xml"):
-              with urllib.request.urlopen(sm, timeout=20) as r:
+              with urllib.request.urlopen(urllib.request.Request(sm, headers=ua), timeout=20) as r:
                   root = ET.fromstring(r.read())
               for el in root.iter():
                   if el.tag.endswith("loc") and el.text:
@@ -126,7 +128,7 @@ jobs:
               req = urllib.request.Request(
                   "https://api.indexnow.org/IndexNow",
                   data=payload,
-                  headers={"Content-Type": "application/json; charset=utf-8"},
+                  headers={"Content-Type": "application/json; charset=utf-8", **ua},
                   method="POST",
               )
               try:
