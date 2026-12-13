@@ -425,6 +425,22 @@ struct AroundFrame {
 };
 AroundFrame* g_around_top = nullptr;
 
+struct AroundFrameScope {
+  AroundFrame* frame;
+  explicit AroundFrameScope(AroundFrame* f) : frame(f) {
+    f->prev = g_around_top;
+    g_around_top = f;
+  }
+  ~AroundFrameScope() {
+    g_around_top = frame->prev;
+    for (auto& sv : frame->saved_args) {
+      free_svalue(&sv, "hook around saved");
+    }
+  }
+  AroundFrameScope(const AroundFrameScope&) = delete;
+  AroundFrameScope& operator=(const AroundFrameScope&) = delete;
+};
+
 /* Entry timestamps for FRAME_HOOKED frames ("time" action on AFTER). */
 std::chrono::steady_clock::time_point g_hook_frame_t0[CFG_MAX_CALL_DEPTH + 8];
 std::chrono::steady_clock::time_point g_hook_alt_frame_t0[kHookDepth + 8];
@@ -2080,14 +2096,7 @@ bool hook_dispatch_function_around(object_t* target, const char* fn, const char*
       }
       sp -= num_arg;
     }
-    frame.prev = g_around_top;
-    g_around_top = &frame;
-    DEFER {
-      g_around_top = frame.prev;
-      for (auto& sv : frame.saved_args) {
-        free_svalue(&sv, "hook around saved");
-      }
-    };
+    AroundFrameScope const around_scope(&frame);
 
     int n = push_call_args(around, target, fn,
                            frame.saved_args.empty() ? nullptr : frame.saved_args.data(), num_arg);
