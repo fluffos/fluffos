@@ -525,33 +525,45 @@ class basic_json // NOLINT(cppcoreguidelines-special-member-functions,hicpp-spec
         }
 
         /// constructor for strings
+        // FluffOS-local: json_value is a union with no destructor; ~basic_json() frees these
+        // through destroy(). Suppresses Coverity CTOR_DTOR_LEAK (CID 1695651).
+        // coverity[ctor_dtor_leak]
         json_value(const string_t& value) : string(create<string_t>(value)) {}
 
         /// constructor for rvalue strings
+        // coverity[ctor_dtor_leak]
         json_value(string_t&& value) : string(create<string_t>(std::move(value))) {}
 
         /// constructor for objects
+        // coverity[ctor_dtor_leak]
         json_value(const object_t& value) : object(create<object_t>(value)) {}
 
         /// constructor for rvalue objects
+        // coverity[ctor_dtor_leak]
         json_value(object_t&& value) : object(create<object_t>(std::move(value))) {}
 
         /// constructor for arrays
+        // coverity[ctor_dtor_leak]
         json_value(const array_t& value) : array(create<array_t>(value)) {}
 
         /// constructor for rvalue arrays
+        // coverity[ctor_dtor_leak]
         json_value(array_t&& value) : array(create<array_t>(std::move(value))) {}
 
         /// constructor for binary arrays
+        // coverity[ctor_dtor_leak]
         json_value(const typename binary_t::container_type& value) : binary(create<binary_t>(value)) {}
 
         /// constructor for rvalue binary arrays
+        // coverity[ctor_dtor_leak]
         json_value(typename binary_t::container_type&& value) : binary(create<binary_t>(std::move(value))) {}
 
         /// constructor for binary arrays (internal type)
+        // coverity[ctor_dtor_leak]
         json_value(const binary_t& value) : binary(create<binary_t>(value)) {}
 
         /// constructor for rvalue binary arrays (internal type)
+        // coverity[ctor_dtor_leak]
         json_value(binary_t&& value) : binary(create<binary_t>(std::move(value))) {}
 
         void destroy(value_t t)
