@@ -705,15 +705,23 @@ ScratchString ifexpr_token_name(int tok, const union YYSTYPE* lv) {
   return ScratchString();
 }
 
+struct SuppressExpansionGuard {
+  compiler_context_t* ctx;
+  bool saved;
+  explicit SuppressExpansionGuard(compiler_context_t* c) : ctx(c), saved(c->suppress_expansion) {
+    ctx->suppress_expansion = true;
+  }
+  ~SuppressExpansionGuard() { ctx->suppress_expansion = saved; }
+  SuppressExpansionGuard(const SuppressExpansionGuard&) = delete;
+  SuppressExpansionGuard& operator=(const SuppressExpansionGuard&) = delete;
+};
+
 // Pull the defined(X)/efun_defined(X) operand with macro expansion
 // suppressed and evaluate it. Consumes through the closing ')' (or the
 // bare name). Returns the 0/1 result; sets *ended when the expression
 // ran out mid-operand.
 int64_t ifexpr_pull_defined(bool efun_form, void* yyscanner, bool* ended) {
-  compiler_context_t* ctx = yyget_extra(yyscanner);
-  bool const saved_suppress = ctx->suppress_expansion;
-  ctx->suppress_expansion = true;
-  DEFER { ctx->suppress_expansion = saved_suppress; };
+  SuppressExpansionGuard const suppress_guard(yyget_extra(yyscanner));
   union YYSTYPE lv;
   int tok = lpc_lex_ifexpr_next(&lv, yyscanner);
   bool paren = false;

@@ -23,10 +23,12 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <sys/stat.h>
@@ -1511,7 +1513,8 @@ std::string dump_stage_str(const char* src, const char* name, bool pp_form) {
     ADD_FAILURE() << "tmpfile() failed";
     return {};
   }
-  EXPECT_EQ(fwrite(src, 1, strlen(src), in), strlen(src));
+  std::string_view const sv(src);
+  EXPECT_EQ(fwrite(sv.data(), 1, sv.size(), in), sv.size());
   rewind(in);
   // coverity[secure_temp] - tmpfile() is auto-unlinked for test capture.
   FILE* out = tmpfile();
@@ -1937,7 +1940,9 @@ TEST_F(LexerStateMachineFixes, Bug15_IncludePathMergeCollapsesDoubleSlashes) {
     unlink_if_exists(file_path);
     rmdir_if_exists(dir_path);
   };
-  ASSERT_TRUE(mkdir(dir_path, 0755) == 0 || errno == EEXIST);
+  std::error_code dir_ec;
+  std::filesystem::create_directory(dir_path, dir_ec);
+  ASSERT_FALSE(dir_ec) << dir_ec.message();
   {
     std::ofstream out(file_path);
     ASSERT_TRUE(out.good());
@@ -1991,6 +1996,7 @@ TEST_F(LexerStateMachineFixes, Bug17_MacroArityCheckedAndUnclosedFragmentSafe) {
 
   auto t_ok = Tokenize(std::string(defs) + "int x = TWO(1, 2) + ZERO();\n");
   EXPECT_EQ(num_parse_error, 0);
+  EXPECT_FALSE(t_ok.empty());
 
   // Unclosed '(' in nested expansion (partial macro application completed by
   // outer invocation) must keep TWO literal until rescanned at the outer level.
