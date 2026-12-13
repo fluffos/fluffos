@@ -11,20 +11,23 @@ struct interactive_t;
 const int PROTOCOL_WS_ASCII = 1;
 const int PROTOCOL_WS_TELNET = 2;
 
+enum class WsSessionState : unsigned char {
+  Establishing = 0,
+  Open,
+  Draining,
+  CloseSent,
+  Closed,
+};
+
 // Per-connection session state. The ascii and telnet protocol handlers share
 // an identical layout, so they share one session struct.
 struct ws_session {
-  struct lws* wsi;
   struct interactive_t* user;
 
   struct evbuffer* buffer;
+  struct evbuffer* prelogon_rx;
 
-  // Set by close_user_websocket() for a driver-initiated close: the session
-  // is done reading (RECEIVE discards input instead of hard-closing, which
-  // would truncate the flush this exists to protect) and ws_handle_writeable()
-  // closes with status 1000 once `buffer` is fully drained -- see
-  // src/www/AGENTS.md's "Driver-initiated close is close-AFTER-FLUSH" note.
-  bool close_after_flush;
+  WsSessionState state;
 };
 
 // Decides how many leading bytes of an outgoing window may be sent without
@@ -60,5 +63,12 @@ int ws_handle_writeable(struct lws* wsi, ws_session* pss, ws_truncate_fn truncat
 // Queue bytes and request a writeable callback; the actual send happens in
 // LWS_CALLBACK_SERVER_WRITEABLE.
 void ws_queue_send(struct lws* wsi, int expected_protocol, const char* data, size_t len);
+
+// Dispatch any input received while the websocket was in ConnPhase::PreLogon
+// once the connection attaches to its user object.
+void ws_flush_prelogon_rx(struct lws* wsi);
+
+// Track a live wsi on its vhost so retired TLS vhosts can be reaped cleanly.
+void ws_register_vhost_wsi(struct lws* wsi);
 
 #endif /* NET_WS_COMMON_H */

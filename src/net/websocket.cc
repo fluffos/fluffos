@@ -6,13 +6,140 @@
 #include <event2/listener.h>
 #include <libwebsockets.h>
 
+#include "net/websocket.h"
 #include "net/ws_ascii.h"
+#include "net/ws_common.h"
 #include "net/ws_telnet.h"
 #include "net/tls.h"
 
 #include <openssl/ssl.h>
 
 #include <cstdio>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+struct WsContextLifecycle {
+  event_base* base = nullptr;
+  port_def_t* port = nullptr;
+  struct event* reap_ev = nullptr;
+};
+
+struct WsVhostLifecycle {
+  struct lws_context* context = nullptr;
+  bool retired = false;
+  std::unordered_set<struct lws*> live_wsis;
+};
+
+std::unordered_map<struct lws_context*, WsContextLifecycle> g_ws_contexts;
+std::unordered_map<struct lws_vhost*, WsVhostLifecycle> g_ws_vhosts;
+
+void reap_retired_vhosts(evutil_socket_t /*fd*/, short /*what*/, void* arg) {
+  auto* ctx = reinterpret_cast<struct lws_context*>(arg);
+  std::vector<struct lws_vhost*> ready;
+  for (const auto& [vh, info] : g_ws_vhosts) {
+    if (info.context == ctx && info.retired && info.live_wsis.empty()) {
+      ready.push_back(vh);
+    }
+  }
+  for (struct lws_vhost* vh : ready) {
+    g_ws_vhosts.erase(vh);
+    lws_vhost_destroy(vh);
+  }
+}
+
+void schedule_vhost_reap(struct lws_context* ctx) {
+  auto ctx_it = g_ws_contexts.find(ctx);
+  if (ctx_it == g_ws_contexts.end() || !ctx_it->second.base) {
+    return;
+  }
+  if (!ctx_it->second.reap_ev) {
+    ctx_it->second.reap_ev = evtimer_new(ctx_it->second.base, reap_retired_vhosts, ctx);
+    if (ctx_it->second.port) {
+      ctx_it->second.port->ev_lws_reap = ctx_it->second.reap_ev;
+    }
+  }
+  if (ctx_it->second.reap_ev) {
+    struct timeval zero_sec = {0, 0};
+    evtimer_del(ctx_it->second.reap_ev);
+    evtimer_add(ctx_it->second.reap_ev, &zero_sec);
+  }
+}
+
+void track_vhost_wsi(struct lws* wsi) {
+  if (!wsi) {
+    return;
+  }
+  struct lws_context* ctx = lws_get_context(wsi);
+  if (!ctx || g_ws_contexts.find(ctx) == g_ws_contexts.end()) {
+    return;
+  }
+  struct lws_vhost* vh = lws_get_vhost(wsi);
+  if (!vh) {
+    return;
+  }
+  auto& entry = g_ws_vhosts[vh];
+  entry.context = ctx;
+  entry.live_wsis.insert(wsi);
+}
+
+void untrack_vhost_wsi(struct lws* wsi) {
+  if (!wsi) {
+    return;
+  }
+  struct lws_context* ctx = lws_get_context(wsi);
+  if (!ctx || g_ws_contexts.find(ctx) == g_ws_contexts.end()) {
+    return;
+  }
+  auto check_retired = [ctx](std::unordered_map<struct lws_vhost*, WsVhostLifecycle>::iterator it) {
+    if (it->second.retired && it->second.live_wsis.empty()) {
+      schedule_vhost_reap(ctx);
+    }
+  };
+  if (struct lws_vhost* vh = lws_get_vhost(wsi)) {
+    auto it = g_ws_vhosts.find(vh);
+    if (it != g_ws_vhosts.end() && it->second.live_wsis.erase(wsi) > 0) {
+      check_retired(it);
+      return;
+    }
+  }
+  for (auto it = g_ws_vhosts.begin(); it != g_ws_vhosts.end(); ++it) {
+    if (it->second.context == ctx && it->second.live_wsis.erase(wsi) > 0) {
+      check_retired(it);
+      return;
+    }
+  }
+}
+
+int ws_http_callback(struct lws* wsi, enum lws_callback_reasons reason, void* user, void* in,
+                     size_t len) {
+  switch (reason) {
+    case LWS_CALLBACK_WSI_CREATE:
+      if (wsi) {
+        track_vhost_wsi(wsi);
+      }
+      break;
+    case LWS_CALLBACK_WSI_DESTROY:
+      if (wsi) {
+        untrack_vhost_wsi(wsi);
+      }
+      break;
+    case LWS_CALLBACK_PROTOCOL_DESTROY:
+      if (wsi) {
+        if (struct lws_vhost* vh = lws_get_vhost(wsi)) {
+          g_ws_vhosts.erase(vh);
+        }
+      }
+      break;
+    default:
+      break;
+  }
+  return lws_callback_http_dummy(wsi, reason, user, in, len);
+}
+
+}  // namespace
 
 enum PROTOCOL_ID {
   WS_HTTP = 0,
@@ -21,7 +148,7 @@ enum PROTOCOL_ID {
 };
 
 static struct lws_protocols protocols[] = {
-    {"http", lws_callback_http_dummy, 0, 0, WS_HTTP},
+    {"http", ws_http_callback, 0, 0, WS_HTTP},
     {"ascii", ws_ascii_callback, sizeof(struct ws_session), 4096, WS_ASCII},
     {"telnet", ws_telnet_callback, sizeof(struct ws_session), 4096, WS_TELNET},
     // for backward compatiblity with fluffos 2.x
@@ -127,6 +254,11 @@ struct lws_context* init_websocket_context(event_base* base, port_def_t* port) {
 
   port->lws_vhost_name = "default";
   port->lws_tls_generation = 0;
+  port->ev_lws_reap = nullptr;
+  g_ws_contexts[context] = WsContextLifecycle{base, port, nullptr};
+  if (struct lws_vhost* def_vh = lws_get_vhost_by_name(context, "default")) {
+    g_ws_vhosts[def_vh].context = context;
+  }
 
   std::string res;
   for (auto& p : protocols) {
@@ -144,12 +276,26 @@ struct lws* init_user_websocket(struct lws_context* context, evutil_socket_t fd)
   // Since lws v4.3 the context's vhost list is headed by an internal "system"
   // vhost, which carries none of our ws protocols; lws_adopt_socket() adopts
   // onto the list head, so adopt explicitly onto our own vhost instead.
+  // Ownership of `fd` always transfers here: lws_adopt_socket_vhost() closes
+  // `fd` on every failure path, so we also close it when `!vhost`.
+  if (!context) {
+    evutil_closesocket(fd);
+    return nullptr;
+  }
   auto* port = static_cast<port_def_t*>(lws_context_user(context));
   auto* vhost = lws_get_vhost_by_name(context, current_ws_vhost_name(port));
   if (!vhost) {
+    evutil_closesocket(fd);
     return nullptr;
   }
   return lws_adopt_socket_vhost(vhost, fd);
+}
+
+void ws_register_vhost_wsi(struct lws* wsi) {
+  track_vhost_wsi(wsi);
+  if (struct lws* nwsi = lws_get_network_wsi(wsi); nwsi && nwsi != wsi) {
+    track_vhost_wsi(nwsi);
+  }
 }
 
 void websocket_send_text(struct lws* wsi, const char* data, size_t len) {
@@ -168,9 +314,31 @@ void websocket_send_text(struct lws* wsi, const char* data, size_t len) {
 }
 
 void close_websocket_context(struct lws_context* context) {
+  if (!context) {
+    return;
+  }
+  for (auto it = g_ws_vhosts.begin(); it != g_ws_vhosts.end();) {
+    if (it->second.context == context) {
+      it = g_ws_vhosts.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (auto ctx_it = g_ws_contexts.find(context); ctx_it != g_ws_contexts.end()) {
+    if (ctx_it->second.reap_ev) {
+      evtimer_del(ctx_it->second.reap_ev);
+      event_free(ctx_it->second.reap_ev);
+      ctx_it->second.reap_ev = nullptr;
+    }
+    if (ctx_it->second.port) {
+      ctx_it->second.port->ev_lws_reap = nullptr;
+    }
+    g_ws_contexts.erase(ctx_it);
+  }
   if (auto* port = static_cast<port_def_t*>(lws_context_user(context))) {
     port->lws_vhost_name.clear();
     port->lws_tls_generation = 0;
+    port->ev_lws_reap = nullptr;
   }
   lws_context_destroy(context);
 }
@@ -187,6 +355,9 @@ int reload_websocket_tls(port_def_t* port) {
     return 2;
   }
   tls_server_close(probe);
+
+  struct lws_vhost* old_vh =
+      lws_get_vhost_by_name(port->lws_context, current_ws_vhost_name(port));
 
   char name[32];
   snprintf(name, sizeof(name), "tls-%d", port->lws_tls_generation + 1);
@@ -205,8 +376,21 @@ int reload_websocket_tls(port_def_t* port) {
     return 2;
   }
 
+  g_ws_vhosts[vh].context = port->lws_context;
   port->lws_tls_generation++;
   port->lws_vhost_name = name;
+
+  // Retire the replaced vhost so its SSL_CTX is reclaimed as soon as its last
+  // bound wsi closes (or immediately when none remain).
+  if (old_vh && old_vh != vh) {
+    auto it = g_ws_vhosts.find(old_vh);
+    if (it == g_ws_vhosts.end() || it->second.live_wsis.empty()) {
+      g_ws_vhosts.erase(old_vh);
+      lws_vhost_destroy(old_vh);
+    } else {
+      it->second.retired = true;
+    }
+  }
   return 0;
 }
 
@@ -226,11 +410,18 @@ void close_user_websocket(struct lws* wsi) {
   switch (lws_get_protocol(wsi)->id) {
     case WS_TELNET:
     case WS_ASCII: {
-      auto pss = reinterpret_cast<ws_session*>(lws_wsi_user(wsi));
+      auto* pss = reinterpret_cast<ws_session*>(lws_wsi_user(wsi));
       if (pss) {
-        pss->close_after_flush = true;
-        close_from_writable = true;
+        if (pss->state != WsSessionState::Open) {
+          return;
+        }
+        pss->state = WsSessionState::Draining;
         pss->user = nullptr;
+        if (pss->prelogon_rx) {
+          evbuffer_free(pss->prelogon_rx);
+          pss->prelogon_rx = nullptr;
+        }
+        close_from_writable = true;
       }
       break;
     }

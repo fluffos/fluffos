@@ -1,5 +1,6 @@
 #include "base/std.h"
 
+#include <algorithm>
 #include <event2/buffer.h>
 
 #include <libwebsockets.h>
@@ -55,19 +56,32 @@ int ws_ascii_callback(struct lws* wsi, enum lws_callback_reasons reason, void* u
       if (len <= 0) {
         break;
       }
+      // Driver-initiated close pending or already closing: discard input
+      // (including binary frames!) instead of hard-closing, or one frame from
+      // the peer during Draining/CloseSent would return -1 and truncate the
+      // close-after-flush drain -- see ws_telnet.cc and src/www/AGENTS.md.
+      if (!pss || pss->state != WsSessionState::Open || !pss->user) {
+        break;
+      }
       // don't accept binary frame, we want client to always send valid utf8.
       // lws handles the utf8 check for us.
       if (lws_frame_is_binary(wsi)) {
         return -1;
       }
-      auto ip = pss->user;
-      if (!ip) {
-        // Driver-initiated close pending: discard input instead of
-        // hard-closing, or one keystroke from the peer would truncate the
-        // close-after-flush drain -- see the twin handler in ws_telnet.cc.
+      auto* ip = pss->user;
+      if (ip->phase == ConnPhase::PreLogon) {
+        if (!pss->prelogon_rx) {
+          pss->prelogon_rx = evbuffer_new();
+        }
+        if (pss->prelogon_rx) {
+          size_t const cur = evbuffer_get_length(pss->prelogon_rx);
+          if (cur < MAX_TEXT) {
+            evbuffer_add(pss->prelogon_rx, in, std::min(len, static_cast<size_t>(MAX_TEXT) - cur));
+          }
+        }
         break;
       }
-      comm_text_received(ip, (const char*)in, len);
+      comm_text_received(ip, static_cast<const char*>(in), len);
       break;
     }
     default:

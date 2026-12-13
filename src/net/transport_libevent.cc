@@ -23,6 +23,8 @@
 #include <event2/event.h>     // for EV_TIMEOUT, etc
 #include <event2/listener.h>  // for evconnlistener_free, etc
 #include <event2/util.h>      // for evutil_closesocket, etc
+#include <openssl/err.h>      // for ERR_clear_error
+#include <openssl/ssl.h>      // for SSL_write, SSL_shutdown, SSL_get_error
 #include <cstring>            // for memcpy
 // Network stuff
 #ifndef _WIN32
@@ -41,6 +43,7 @@
 #include "net/transport.h"
 #include "vm/internal/hooks.h"
 #include "net/websocket.h"
+#include "net/ws_common.h"
 #include "user.h"
 #include "vm/vm.h"
 #include "vm/internal/base/vm_stack.h"
@@ -71,10 +74,22 @@ void on_user_command(evutil_socket_t fd, short what, void* arg) {
   comm_run_scheduled_command(user);
 }
 
+void on_user_logon_timer(evutil_socket_t /*fd*/, short /*what*/, void* arg) {
+  auto* user = reinterpret_cast<interactive_t*>(arg);
+  if (user == nullptr) {
+    return;
+  }
+  if (user->ev_logon != nullptr) {
+    event_free(user->ev_logon);
+    user->ev_logon = nullptr;
+  }
+  on_user_logon(user);
+}
+
 /*
  * Common base for the libevent-backed transports: both use the per-user
  * zero-delay command timer (ip->ev_command) to schedule command
- * execution on the main loop.
+ * execution on the main loop, and ip->ev_logon for deferred logon.
  */
 class LibeventTransportBase : public Transport {
  public:
@@ -89,6 +104,11 @@ class LibeventTransportBase : public Transport {
   }
 
   void close() override {
+    if (ip_->ev_logon != nullptr) {
+      evtimer_del(ip_->ev_logon);
+      event_free(ip_->ev_logon);
+      ip_->ev_logon = nullptr;
+    }
     if (ip_->ev_command != nullptr) {
       evtimer_del(ip_->ev_command);
       event_free(ip_->ev_command);
@@ -116,39 +136,50 @@ class SocketTransport final : public LibeventTransportBase {
     // Try to flush things normally
     if (bufferevent_flush(ip_->ev_buffer, EV_WRITE, BEV_FLUSH) == -1) return 0;
 
-    // For socket based bufferevent, bufferevent_flush is actually a no-op, thus we have to
-    // implement our own.
+    // For TLS sockets, bufferevent_openssl owns the SSL handshake and write
+    // retry state machine (last_write / WBOR); calling SSL_write() out of
+    // band during Accepting or WANT_WRITE triggers SSL_R_BAD_WRITE_RETRY or
+    // writes into an unfinished handshake.
     if (ip_->ssl) {
-      auto* ssl = bufferevent_openssl_get_ssl(ip_->ev_buffer);
-      auto* output = bufferevent_get_output(ip_->ev_buffer);
-      auto len = evbuffer_get_length(output);
-      if (len > 0) {
-        evbuffer_freeze(output, 1);
-        auto* data = evbuffer_pullup(output, len);
-        auto wrote = SSL_write(ssl, data, len);
-        // must left unfreezed
-        // https://github.com/libevent/libevent/issues/1469
-        evbuffer_unfreeze(output, 1);
-        if (wrote > 0) {
-          evbuffer_drain(output, wrote);
-        }
-        return wrote > 0;
-      }
-    } else {
-      auto fd = bufferevent_getfd(ip_->ev_buffer);
-      if (fd == -1) {
-        return 0;
-      }
-      auto* output = bufferevent_get_output(ip_->ev_buffer);
-      auto total = evbuffer_get_length(output);
-      if (total > 0) {
-        evbuffer_unfreeze(output, 1);
-        auto wrote = evbuffer_write(output, fd);
-        evbuffer_freeze(output, 1);
-        return wrote != -1;
-      }
+      return 0;
+    }
+
+    auto fd = bufferevent_getfd(ip_->ev_buffer);
+    if (fd == -1) {
+      return 0;
+    }
+    auto* output = bufferevent_get_output(ip_->ev_buffer);
+    auto total = evbuffer_get_length(output);
+    if (total > 0) {
+      evbuffer_unfreeze(output, 1);
+      auto wrote = evbuffer_write(output, fd);
+      evbuffer_freeze(output, 1);
+      return wrote != -1;
     }
     return 0;
+  }
+
+  void on_attached() override {
+    if (!ip_->ev_buffer || conn_closing(ip_)) {
+      return;
+    }
+    if (bufferevent_enable(ip_->ev_buffer, EV_READ) != 0) {
+      debug_message("SocketTransport::on_attached: bufferevent_enable failed.\n");
+    }
+    while (!conn_closing(ip_) && ip_->ev_buffer) {
+      auto* input = bufferevent_get_input(ip_->ev_buffer);
+      size_t const before = evbuffer_get_length(input);
+      if (before == 0) {
+        break;
+      }
+      get_user_data(ip_);
+      if (conn_closing(ip_) || !ip_->ev_buffer) {
+        break;
+      }
+      if (evbuffer_get_length(bufferevent_get_input(ip_->ev_buffer)) >= before) {
+        break;
+      }
+    }
   }
 
   void close() override {
@@ -156,8 +187,36 @@ class SocketTransport final : public LibeventTransportBase {
     if (ip_->ev_buffer != nullptr) {
       // see http://www.wangafu.net/~nickm/libevent-book/Ref6a_advanced_bufferevents.html
       if (ip_->ssl) {
-        SSL_set_shutdown(ip_->ssl, SSL_RECEIVED_SHUTDOWN);
-        SSL_shutdown(ip_->ssl);
+        // Best-effort final drain only when TLS completed handshake; skip
+        // SSL_write/SSL_shutdown during Accepting or after fatal SSL errors.
+        if (ip_->tls_state == TlsState::Open) {
+          auto* output = bufferevent_get_output(ip_->ev_buffer);
+          auto len = evbuffer_get_length(output);
+          bool ssl_fatal = false;
+          if (len > 0) {
+            evbuffer_freeze(output, 1);
+            auto* data = evbuffer_pullup(output, static_cast<ev_ssize_t>(len));
+            if (data) {
+              ERR_clear_error();
+              auto wrote = SSL_write(ip_->ssl, data, static_cast<int>(len));
+              evbuffer_unfreeze(output, 1);
+              if (wrote > 0) {
+                evbuffer_drain(output, static_cast<size_t>(wrote));
+              } else {
+                int const err = SSL_get_error(ip_->ssl, wrote);
+                if (err == SSL_ERROR_SSL || err == SSL_ERROR_SYSCALL) {
+                  ssl_fatal = true;
+                }
+              }
+            } else {
+              evbuffer_unfreeze(output, 1);
+            }
+          }
+          if (!ssl_fatal) {
+            SSL_set_shutdown(ip_->ssl, SSL_RECEIVED_SHUTDOWN);
+            SSL_shutdown(ip_->ssl);
+          }
+        }
         ip_->ssl = nullptr;
       }
       bufferevent_free(ip_->ev_buffer);
@@ -173,10 +232,6 @@ class WebsocketTransport final : public LibeventTransportBase {
   using LibeventTransportBase::LibeventTransportBase;
 
   void write(const char* data, size_t len) override {
-    if (!(ip_->iflags & HANDSHAKE_COMPLETE)) {
-      debug_message("User hasn't completed websocket upgrade! can't send message.\n");
-      return;
-    }
     if (ip_->lws == nullptr) {
       // lws initiated the close (LWS_CALLBACK_CLOSED drops the handle before
       // remove_interactive); output generated by the flush / net_dead apply
@@ -189,6 +244,12 @@ class WebsocketTransport final : public LibeventTransportBase {
   int flush() override {
     // libwebsockets writes are scheduled on its own service loop.
     return 0;
+  }
+
+  void on_attached() override {
+    if (!conn_closing(ip_) && ip_->lws != nullptr) {
+      ws_flush_prelogon_rx(ip_->lws);
+    }
   }
 
   bool compresses_stream() const override {
@@ -210,6 +271,9 @@ void on_user_read(bufferevent* /*bev*/, void* arg) {
 
   if (user == nullptr) {
     DEBUG_FATAL("on_user_read: user == NULL, Driver BUG.");
+    return;
+  }
+  if (conn_closing(user) || user->phase != ConnPhase::Attached) {
     return;
   }
 
@@ -271,20 +335,29 @@ void on_user_events(bufferevent* bev, short events, void* arg) {
   if (events & BEV_EVENT_CONNECTED) {
     /* TLS accept handshake completed (BUFFEREVENT_SSL_ACCEPTING). Plain
      * accepted sockets typically do not raise CONNECTED. */
-    if (user->ssl) {
+    if (user->ssl && user->tls_state == TlsState::Accepting) {
+      user->tls_state = TlsState::Open;
       fire_net_tls_hook(user, bev, "ok");
       if (conn_closing(user)) {
         return;
       }
+      if (user->connection_type == PORT_TYPE_TELNET && !user->telnet) {
+        user->telnet = net_telnet_init(user);
+        send_initial_telnet_negotiations(user);
+      }
+      schedule_user_logon(bufferevent_get_base(bev), user);
     }
   }
 
   if (events & (BEV_EVENT_ERROR | BEV_EVENT_EOF)) {
-    if ((events & BEV_EVENT_ERROR) && user->ssl) {
+    if (user->ssl && user->tls_state == TlsState::Accepting) {
+      user->tls_state = TlsState::Failed;
       fire_net_tls_hook(user, bev, "error");
       if (conn_closing(user)) {
         return;
       }
+    } else if ((events & BEV_EVENT_ERROR) && user->ssl) {
+      user->tls_state = TlsState::Failed;
     }
     conn_close(user);
   } else if (!(events & BEV_EVENT_CONNECTED)) {
@@ -302,7 +375,11 @@ void new_user_event_listener(event_base* base, interactive_t* user) {
     fatal("new_user_event_listener: unable to create bufferevent");
   }
   bufferevent_setcb(bev, on_user_read, on_user_write, on_user_events, user);
-  if (bufferevent_enable(bev, EV_READ | EV_WRITE) != 0) {
+  // Keep EV_READ disabled during PreLogon on plain sockets until on_attached();
+  // TLS sockets need EV_READ to drive the OpenSSL accept handshake, while
+  // on_user_read() still withholds dispatch until ConnPhase::Attached.
+  short const enable_events = user->ssl ? (EV_READ | EV_WRITE) : EV_WRITE;
+  if (bufferevent_enable(bev, enable_events) != 0) {
     debug_message("new_user_event_listener: bufferevent_enable failed.\n");
   }
   bufferevent_set_timeouts(bev, nullptr, nullptr);
@@ -349,36 +426,53 @@ void new_conn_handler(evconnlistener* listener, evutil_socket_t fd, struct socka
   }
 
   if (port->kind == PORT_TYPE_WEBSOCKET) {
-    // For websocket connections, wait until they are handshake finished.
+    // init_user_websocket() takes ownership of `fd` and closes it on failure.
     if (init_user_websocket(port->lws_context, fd) == nullptr) {
       debug_message("new_conn_handler: failed to adopt websocket fd %d.\n", (int)fd);
-      evutil_closesocket(fd);
     }
     return;
   } else {
-    // For other connections go straight to no handshake necessary, schedule to logon.
     auto* base = evconnlistener_get_base(listener);
-
     auto* user = new_user(port, fd, addr, addrlen);
+    if (!user) {
+      evutil_closesocket(fd);
+      return;
+    }
     new_user_event_listener(base, user);
 
-    if (user->connection_type == PORT_TYPE_TELNET) {
-      user->telnet = net_telnet_init(user);
-      send_initial_telnet_negotiations(user);
+    // TLS sockets wait for BEV_EVENT_CONNECTED before sending initial telnet
+    // negotiations or running on_user_logon().
+    if (user->tls_state == TlsState::Plain) {
+      if (user->connection_type == PORT_TYPE_TELNET) {
+        user->telnet = net_telnet_init(user);
+        send_initial_telnet_negotiations(user);
+      }
+      schedule_user_logon(base, user);
     }
-
-    event_base_once(
-        base, -1, EV_TIMEOUT,
-        [](evutil_socket_t /*fd*/, short /*what*/, void* arg) {
-          auto* user = reinterpret_cast<interactive_t*>(arg);
-          on_user_logon(user);
-        },
-        (void*)user, nullptr);
   }
   debug(connections, ("new_conn_handler: end\n"));
 } /* new_conn_handler() */
 
 }  // namespace
+
+void schedule_user_logon(struct event_base* base, struct interactive_t* user) {
+  if (!base || !user || conn_closing(user)) {
+    return;
+  }
+  if (user->ev_logon != nullptr) {
+    evtimer_del(user->ev_logon);
+    event_free(user->ev_logon);
+    user->ev_logon = nullptr;
+  }
+  user->ev_logon = evtimer_new(base, on_user_logon_timer, user);
+  if (!user->ev_logon) {
+    fatal("schedule_user_logon: unable to create logon timer");
+  }
+  struct timeval zero_sec = {0, 0};
+  if (evtimer_add(user->ev_logon, &zero_sec) != 0) {
+    debug_message("schedule_user_logon: evtimer_add failed.\n");
+  }
+}
 
 // Initialize an new user
 interactive_t* new_user(port_def_t* port, evutil_socket_t fd, sockaddr* addr,
@@ -399,6 +493,16 @@ interactive_t* new_user(port_def_t* port, evutil_socket_t fd, sockaddr* addr,
   user->addrlen = addrlen;
   if (port->ssl) {
     user->ssl = tls_get_client_ctx(port->ssl);
+    if (!user->ssl) {
+      debug_message("new_user: tls_get_client_ctx failed; refusing TLS connection on port %d.\n",
+                    port->port);
+      user_del(user);
+      FREE(user);
+      return nullptr;
+    }
+    user->tls_state = TlsState::Accepting;
+  } else {
+    user->tls_state = TlsState::Plain;
   }
 
   user->transport = (port->kind == PORT_TYPE_WEBSOCKET)
@@ -769,10 +873,26 @@ void shutdown_external_ports() {
     if (!port.port) {
       continue;
     }
-    if (port.ssl) tls_server_close(port.ssl);
+    if (port.ssl) {
+      tls_server_close(port.ssl);
+      port.ssl = nullptr;
+    }
     // will also close the FD.
-    if (port.ev_conn) evconnlistener_free(port.ev_conn);
-    if (port.lws_context) close_websocket_context(port.lws_context);
+    if (port.ev_conn) {
+      evconnlistener_free(port.ev_conn);
+      port.ev_conn = nullptr;
+    }
+  }
+  // Destroy libwebsockets contexts last: destroying the final OpenSSL lws
+  // context can call OPENSSL_cleanup() in OpenSSL 3.
+  for (auto& port : external_port) {
+    if (!port.port) {
+      continue;
+    }
+    if (port.lws_context) {
+      close_websocket_context(port.lws_context);
+      port.lws_context = nullptr;
+    }
   }
 
   debug_message("closed external ports\n");

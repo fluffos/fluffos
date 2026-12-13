@@ -178,11 +178,18 @@ void on_user_logon(interactive_t* user) {
   ret = safe_apply(APPLY_LOGON, ob, 0, ORIGIN_DRIVER);
   if (ret == nullptr) {
     debug_message("new_conn_handler: logon() on object %s has failed, the user is disconnected.\n",
-                  ob->obname);
-    remove_interactive(ob, false);
-  } else if (ob->flags & O_DESTRUCTED) {
+                  (!conn_closing(user) && user->ob) ? user->ob->obname : ob->obname);
+    if (!conn_closing(user)) {
+      conn_close(user);
+    }
+  } else if (!conn_closing(user) && user->ob && (user->ob->flags & O_DESTRUCTED)) {
     // logon() may decide not to allow user connect by destroying objects.
-    remove_interactive(ob, true);
+    remove_interactive(user->ob, true);
+  }
+  // Must run even when `ob` itself self-destructed after `exec()`ing the
+  // interactive onto a new user body (as login.lpc does).
+  if (!conn_closing(user) && user->ob && !(user->ob->flags & O_DESTRUCTED) && user->transport) {
+    user->transport->on_attached();
   }
   set_command_giver(nullptr);
 }
@@ -951,13 +958,21 @@ void conn_close(interactive_t* ip) {
     case ConnPhase::Closing:
       return;
     case ConnPhase::PreLogon:
-      /* Close the transport now; the pending logon event, which still holds
-       * ip, frees the rest (on_user_logon()). */
+      /* Close the transport now (cancelling ev_logon and ev_command), detach
+       * from users(), and free via InteractiveScope or immediately; PreLogon
+       * held no ref on master_ob. */
       ip->phase = ConnPhase::Closing;
       if (ip->transport != nullptr) {
         ip->transport->close();
         delete ip->transport;
         ip->transport = nullptr;
+      }
+      user_del(ip);
+      ip->ob = nullptr;
+      if (g_interactive_scopes > 0) {
+        g_closed_interactives.push_back(ip);
+      } else {
+        free_interactive(ip);
       }
       return;
     case ConnPhase::Attached:
@@ -978,7 +993,9 @@ static void free_interactive(interactive_t* ip) {
   }
   object_t* ob = ip->ob;
   FREE(ip);
-  free_object(&ob, "remove_interactive");
+  if (ob != nullptr) {
+    free_object(&ob, "remove_interactive");
+  }
 }
 
 InteractiveScope::InteractiveScope() { g_interactive_scopes++; }
