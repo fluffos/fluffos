@@ -5869,6 +5869,11 @@ TEST_F(DebuggerTest, Round2EvalEdgeCasesAndPrecisionAndMemory) {
             std::string("e\u0301b|b"));
   EXPECT_EQ(eval_ok("implode(explode(\"beb\u0301\", \"b\"), \"|\")").sv().u.string,
             std::string("eb\u0301"));
+  EXPECT_EQ(eval_ok("implode(explode(\"ebe\u0301\", \"\u0301\"), \"|\")").sv().u.string,
+            std::string("ebe\u0301"));
+  EXPECT_EQ(eval_ok("implode(explode(\"é:é::\", \":\"), \"|\")").sv().u.string,
+            std::string("é|é|"));
+  EXPECT_EQ(eval_ok("strsrch(\"\u0301xe\u0301\", \"\u0301\", 1)").sv().u.number, 0);
 
   EXPECT_EQ(eval_ok("strsrch(g_kmp_hay, g_kmp_ndl)").sv().u.number, -1);
   EXPECT_EQ(eval_ok("strsrch(g_kmp_hay, g_kmp_rndl, 1)").sv().u.number, -1);
