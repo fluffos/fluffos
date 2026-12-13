@@ -1,7 +1,13 @@
 #ifndef _LEX_H_
 #define _LEX_H_
 
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "base/internal/scratchpad.h"
 
@@ -83,18 +89,24 @@ typedef struct {
 /*
  * lex.c
  */
-#include <string>
-
-#include <unordered_map>
-#include <utility>
-#include <vector>
 
 #define MAX_TEMPLATE_NESTING 16
 
+enum class LpcScanMode : uint8_t {
+  kNormalParse = 0,  // Bison drives yylex(): push_function_context() active
+  kIfExpr = 1,       // #if/#elif expression tokenization: no parser side effects
+  kTokensOnly = 2,   // lpcc -E / --tokens without Bison: no push_function_context()
+};
+
+struct TemplateFrame {
+  int brace_depth = 0;        // '{' depth inside the current ${...} interpolation
+  int file_depth = 0;         // lpc_lex_include_depth() where this template opened
+  bool interpolated = false;  // true once "${" has been seen (MIDDLE/TAIL vs plain L_STRING)
+  bool in_interp = false;     // true while scanning ${...} in INITIAL
+};
+
 struct compiler_context_t {
-  int template_nesting = 0;
-  int template_brace_depth[MAX_TEMPLATE_NESTING] = {0};
-  bool template_is_continuation = false;
+  std::vector<TemplateFrame> template_stack;
   // Arena-backed accumulators (compile-lifetime buffers). Their buffers
   // die at scratch_destroy while this context object survives (scanner
   // reuse), so lpc_lex_reset_context() re-initializes them per compile.
@@ -108,6 +120,7 @@ struct compiler_context_t {
   // that kept going wrong.
   ScratchString directive_accum;
   int directive_line = 0;
+  std::vector<int> directive_template_braces;
   ScratchString heredoc_terminator;
   bool heredoc_is_array = false;
   // Column (0-based) at which the most recently matched token STARTED --
@@ -125,9 +138,10 @@ struct compiler_context_t {
   // -- the #if evaluator sets it around pulling a defined()/
   // efun_defined() operand, which C requires to be the unexpanded name.
   bool suppress_expansion = false;
+  LpcScanMode scan_mode = LpcScanMode::kNormalParse;
   // (Macro self-reference guarding lives on the expansion-buffer frames
   // now -- a name is plain while a live expansion buffer carries it as
-  // its guard; see lpc_lex_name_guarded in lexer_utils.cc. The old
+  // its guard; see lpc_lex_name_is_live_guarded in lexer_utils.cc. The old
   // per-occurrence "blue paint" map this context used to hold retired
   // with 7.4's raw-body rescan design.)
 };
@@ -272,6 +286,24 @@ enum LpcPushedBufferKind {
   LPC_BUF_IF_EXPR = 3,
 };
 
+struct LpcBufferTraits {
+  bool starts_at_bol;        // true only for LPC_BUF_INCLUDE
+  bool transparent_to_read;  // true only for LPC_BUF_PLAIN and LPC_BUF_EXPANSION
+};
+
+inline constexpr LpcBufferTraits lpc_lex_buffer_traits(int kind) {
+  switch (kind) {
+    case LPC_BUF_INCLUDE:
+      return {true, false};
+    case LPC_BUF_IF_EXPR:
+      return {false, false};
+    case LPC_BUF_PLAIN:
+    case LPC_BUF_EXPANSION:
+    default:
+      return {false, true};
+  }
+}
+
 // Pseudo-token yylex() returns when a LPC_BUF_IF_EXPR buffer runs dry
 // (never reaches the parser: only the #if evaluator's pulls see it).
 #define LPC_IFEXPR_END (-2)
@@ -313,15 +345,29 @@ void lpc_lex_scanner_destroyed(void* yyscanner);
 // Pop one pushed buffer (kind-dispatched bookkeeping + yypop_buffer_state).
 // Callers must check lpc_lex_pushed_depth() > 0 first.
 void lpc_lex_pop_pushed_buffer(void* yyscanner);
-// The shared <<EOF>> decision for lexer.l's EOF rules: pops a drained
-// splice/include buffer (returns 1); 0 = genuine end-of-input (or a #if
-// expression buffer's hard edge), which the rule handles itself.
+// The shared <<EOF>> decision for lexer.l's construct EOF rules (comment,
+// string, char literal, heredoc): pops a drained transparent buffer
+// (returns 1); 0 = genuine end-of-input or file/#if boundary, which the
+// rule handles itself.
 int lpc_lex_pop_splice_if_any(void* yyscanner);
+// True when the current top buffer is a transparent splice (LPC_BUF_PLAIN
+// or LPC_BUF_EXPANSION), false on base buffer, LPC_BUF_INCLUDE, or
+// LPC_BUF_IF_EXPR.
+bool lpc_lex_top_is_transparent(void);
+// True when `name` is currently active in the live expansion hide-set.
+bool lpc_lex_name_is_live_guarded(std::string_view name);
 // Arena window for flex buffer-struct allocation: lexer.l's
 // yy_scan_buffer call sites set this around the call so yyalloc (in
 // lexer_utils.cc) serves the per-compile yy_buffer_state from the
 // arena; everything else (guts, buffer stack) stays malloc.
 extern bool lpc_flex_alloc_arena;
+struct FlexArenaAllocScope {
+  bool const outer = lpc_flex_alloc_arena;
+  FlexArenaAllocScope() { lpc_flex_alloc_arena = true; }
+  ~FlexArenaAllocScope() { lpc_flex_alloc_arena = outer; }
+  FlexArenaAllocScope(const FlexArenaAllocScope&) = delete;
+  FlexArenaAllocScope& operator=(const FlexArenaAllocScope&) = delete;
+};
 
 // How many pushed buffers are currently stacked on top of the base
 // buffer. 0 = scanning the main file's own bytes. Defined in

@@ -19,6 +19,7 @@
 #include "compiler/internal/lexer_utils.h"
 #include "compiler/internal/lexer.h"
 #include "compiler/internal/lexer_scan.h"
+#include "compiler/internal/lexer_rules.h"
 #include "compiler/internal/lexer_rules_pp.h"
 
 #include <cstdio>    // for EOF
@@ -93,20 +94,12 @@ static void push_arena_string(ScratchString& s, int kind, void* yyscanner);
 
 int lex_fatal;
 
-// One level of the #include stack -- pure metadata now. The included
-// file's CONTENT is a pushed Flex buffer (lpc_lex_push_string_buffer with
-// LPC_BUF_INCLUDE), so the parent's resume position is kept by Flex's own
-// buffer stack; what remains here is what the pop must restore for
-// diagnostics and the per-file line accounting (save_file_info /
-// current_line_base arithmetic). `file` is a shared string owned by the
-// entry until its pop.
+// #include stack metadata lives in InputStack below.
 struct IncState {
   int line;
   const char* file;
   int file_id;
 };
-
-static std::vector<IncState> inc_stack;
 
 /* prevent unbridled recursion */
 #define MAX_INCLUDE_DEPTH 32
@@ -153,7 +146,6 @@ static keyword_t reswords[] = {
 #ifdef ARRAY_RESERVED_WORD
     {"array", L_ARRAY, 0},
 #endif
-    {"asm", 0, 0},
     {"async", L_TYPE_MODIFIER, FUNC_ASYNC},
     {"await", L_AWAIT, 0},
     {"break", L_BREAK, 0},
@@ -344,11 +336,108 @@ void lpc_lex_scanner_destroyed(void* yyscanner) {
 // ---------------------------------------------------------------------------
 
 namespace {
-// Buffer-stack indices of the LIVE include-content buffers, innermost
-// last -- maintained by lpc_lex_note_buffer_push/pop and cleared with
-// pushed_kind_stack. A buffer's index here is its position on Flex's
-// buffer stack (base buffer = 0, so these are all >= 1).
-std::vector<int> include_buffer_indices;
+struct ExpansionFrame {
+  // Arena strings: frames are per-compile transients (cleared in
+  // start_new_file before the next compile touches the arena; their text
+  // is COPIED into Diagnostic std::strings at capture time).
+  ScratchString name;
+  ScratchString def_file;
+  int def_line;
+  int invocation_line;    // real-file line of the macro USE
+  int invocation_column;  // 1-based start column of the name token
+  bool live;              // false once its buffer popped; lingers until a line boundary
+};
+
+// Explicit unified input stack state across Flex buffers, #includes, and live
+// macro expansions. Buffer-crossing boundaries are queried uniformly from
+// lpc_lex_buffer_traits().
+struct InputStack {
+  std::vector<char> pushed_kinds;
+  std::vector<int> include_buffer_indices;
+  std::vector<IncState> inc_stack;
+  std::vector<ExpansionFrame> expansion_frames;
+  std::vector<size_t> live_expansion_stack;
+  std::unordered_map<std::string, int> live_guard_counts;
+
+  int pushed_depth() const { return static_cast<int>(pushed_kinds.size()); }
+
+  int buffer_kind_at(int i) const {
+    if (i < 0 || i >= static_cast<int>(pushed_kinds.size())) return -1;
+    return pushed_kinds[static_cast<size_t>(i)];
+  }
+
+  int top_kind() const { return pushed_kinds.empty() ? -1 : pushed_kinds.back(); }
+
+  bool top_is_transparent() const {
+    if (pushed_kinds.empty()) return false;
+    return lpc_lex_buffer_traits(pushed_kinds.back()).transparent_to_read;
+  }
+
+  bool buffer_is_transparent(int flex_buf_idx) const {
+    if (flex_buf_idx <= 0) return false;
+    return lpc_lex_buffer_traits(buffer_kind_at(flex_buf_idx - 1)).transparent_to_read;
+  }
+
+  void note_push(int kind) {
+    pushed_kinds.push_back(static_cast<char>(kind));
+    if (kind == LPC_BUF_INCLUDE) {
+      include_buffer_indices.push_back(static_cast<int>(pushed_kinds.size()));
+    }
+  }
+
+  bool is_guarded(std::string_view name) const {
+    if (live_guard_counts.empty()) return false;
+    static std::string key;
+    key.assign(name.data(), name.size());
+    return live_guard_counts.find(key) != live_guard_counts.end();
+  }
+
+  void push_expansion(std::string_view name, const PpMacro& m, int invocation_col) {
+    live_expansion_stack.push_back(expansion_frames.size());
+    ++live_guard_counts[std::string(name)];
+    expansion_frames.push_back(ExpansionFrame{ScratchString(name),
+                                              ScratchString(std::string_view(m.def_file)),
+                                              m.def_line, current_line, invocation_col, true});
+  }
+
+  void mark_innermost_expansion_dead() {
+    if (live_expansion_stack.empty()) return;
+    ExpansionFrame& f = expansion_frames[live_expansion_stack.back()];
+    live_expansion_stack.pop_back();
+    f.live = false;
+    auto it = live_guard_counts.find(std::string(f.name.data(), f.name.size()));
+    if (it != live_guard_counts.end() && --it->second == 0) {
+      live_guard_counts.erase(it);
+    }
+  }
+
+  void purge_exhausted_expansions() {
+    while (!expansion_frames.empty() && !expansion_frames.back().live) {
+      expansion_frames.pop_back();
+    }
+  }
+
+  void clear_buffers_only() {
+    pushed_kinds.clear();
+    include_buffer_indices.clear();
+  }
+
+  void clear_for_new_file() {
+    expansion_frames.clear();
+    live_expansion_stack.clear();
+    live_guard_counts.clear();
+  }
+
+  void clear_post_reset() {
+    clear_buffers_only();
+    for (auto& is : inc_stack) {
+      free_string(const_cast<char*>(is.file));
+    }
+    inc_stack.clear();
+  }
+};
+
+InputStack g_input_stack;
 }  // namespace
 
 // Index of the innermost REAL frame on the buffer stack: the top-most
@@ -356,19 +445,13 @@ std::vector<int> include_buffer_indices;
 // synthetic; an out-of-range index (the transient window while a
 // push/pop is half-done) is skipped the same way the old full-stack walk
 // skipped it. -1 = no buffers.
-//
-// O(1) via include_buffer_indices (maintained by the buffer push/pop
-// notes below) instead of walking the whole buffer stack: this sits
-// behind every `current_line` read -- YY_USER_ACTION touches it per
-// matched token -- and a deep macro chain stacks one splice buffer per
-// nesting level, so the walk made every token O(live depth) and a
-// 60000-deep chain effectively hung the compile.
 static int innermost_real_buffer_index(void* yyscanner) {
   int count = lpc_lex_buffer_count(yyscanner);
   if (count <= 0) {
     return -1;
   }
-  for (auto it = include_buffer_indices.rbegin(); it != include_buffer_indices.rend(); ++it) {
+  for (auto it = g_input_stack.include_buffer_indices.rbegin();
+       it != g_input_stack.include_buffer_indices.rend(); ++it) {
     const int i = *it;
     if (i < count && lpc_lex_buffer_lineno(yyscanner, i) != nullptr) {
       return i;
@@ -377,27 +460,9 @@ static int innermost_real_buffer_index(void* yyscanner) {
   return 0;
 }
 
-// The storage behind the `current_line` macro (lexer.h): a reference to the
-// innermost real frame's native line counter, falling back to
-// lpc_lex_line_fallback when no scanner or buffer is live.
 // Look ahead k bytes (0 = the next one) WITHOUT consuming anything, walking
-// down the buffer stack exactly as lpc_lex_getc() walks it when a splice
-// drains -- but without popping, since a peek must leave the input alone.
-//
-// This exists so the raw readers can classify a construct before consuming
-// it. Deciding whether a "'" opens a character literal takes several bytes
-// of lookahead ('\101', '\x41'), and an earlier version of this did it by
-// reading those bytes and pushing them back into a private buffer. That
-// buffer could still hold bytes when the reader stopped -- at the ')' that
-// ends an argument list, at the newline that ends a directive -- and those
-// bytes were then gone from the input for good ("int x" scanned as "nt x").
-// Nothing here is ever removed from the stream before it is classified, so
-// there is nothing that can be left behind.
-//
-// The top buffer's next byte lives in `held`: Flex writes a NUL over it at
-// the current position and keeps the original there. Lower buffers had
-// theirs written back when they were switched away from, so they read
-// straight out of the buffer.
+// down transparent splice buffers only -- stopping at #include, #if-expr, and
+// base-file boundaries.
 int lpc_lex_peek(void* yyscanner, int k) {
   int count = lpc_lex_buffer_count(yyscanner);
   for (int i = count - 1; i >= 0 && k >= 0; --i) {
@@ -405,19 +470,20 @@ int lpc_lex_peek(void* yyscanner, int k) {
     const char* limit = nullptr;
     const char* pos = nullptr;
     char held = 0;
-    if (!lpc_lex_buffer_extents(yyscanner, i, &base, &limit, &pos, &held)) {
-      continue;
+    if (lpc_lex_buffer_extents(yyscanner, i, &base, &limit, &pos, &held)) {
+      ptrdiff_t avail = limit - pos;
+      if (avail > 0) {
+        if (k < avail) {
+          bool const is_top = (i == count - 1);
+          char c = (is_top && k == 0) ? (held != 0 ? held : *pos) : pos[k];
+          return static_cast<unsigned char>(c);
+        }
+        k -= static_cast<int>(avail);
+      }
     }
-    ptrdiff_t avail = limit - pos;
-    if (avail <= 0) {
-      continue;  // drained: lpc_lex_getc() would pop it and read the parent
+    if (!g_input_stack.buffer_is_transparent(i)) {
+      break;
     }
-    if (k < avail) {
-      bool const is_top = (i == count - 1);
-      char c = (is_top && k == 0) ? (held != 0 ? held : *pos) : pos[k];
-      return static_cast<unsigned char>(c);
-    }
-    k -= static_cast<int>(avail);
   }
   return 0;
 }
@@ -613,39 +679,6 @@ void pop_function_context() {
 // ---------------------------------------------------------------------------
 
 namespace {
-struct ExpansionFrame {
-  // Arena strings: frames are per-compile transients (cleared in
-  // start_new_file before the next compile touches the arena; their text
-  // is COPIED into Diagnostic std::strings at capture time).
-  ScratchString name;
-  ScratchString def_file;
-  int def_line;
-  int invocation_line;    // real-file line of the macro USE
-  int invocation_column;  // 1-based start column of the name token
-  bool live;              // false once its buffer popped; lingers until a line boundary
-};
-std::vector<ExpansionFrame> expansion_frames;
-
-// Indices (into expansion_frames) of the LIVE frames, innermost last.
-// Lets a buffer pop mark its frame dead in O(1) instead of scanning past
-// however many dead frames linger on the current line, and makes the
-// depth cap count actual nesting depth rather than frames-per-line
-// (sequential macro uses on one line used to trip "nested too deep").
-// Frame indices stay valid for a live frame's whole life: frames are only
-// removed by the dead-tail purge (which never reaches past a live frame)
-// or cleared wholesale between compiles.
-std::vector<size_t> live_expansion_stack;
-
-// Names of the live frames with multiplicity: the self-reference guard
-// lookup, O(1) per identifier instead of a scan over every live frame
-// (quadratic over a deep chain). Keyed by std::string, not views into
-// the frames -- ScratchString's SSO means frame reallocation moves short
-// names. Entries are erased at count 0, so presence == guarded.
-std::unordered_map<std::string, int> live_guard_counts;
-
-// Parallel to the stack of pushed buffers: LpcPushedBufferKind values.
-std::vector<char> pushed_kind_stack;
-
 // True while an aborted or reset compile force-pops its leftover buffers:
 // those pops are cleanup, not a file reaching its end, so they must not
 // report the file's unclosed conditionals.
@@ -660,97 +693,51 @@ struct UnwindingBuffersScope {
 
 static void pop_include_state(int ending_line);
 
-int lpc_lex_pushed_depth(void) { return static_cast<int>(pushed_kind_stack.size()); }
+int lpc_lex_pushed_depth(void) { return g_input_stack.pushed_depth(); }
 
-int lpc_lex_buffer_kind_at(int i) {
-  if (i < 0 || i >= static_cast<int>(pushed_kind_stack.size())) return -1;
-  return pushed_kind_stack[static_cast<size_t>(i)];
+int lpc_lex_buffer_kind_at(int i) { return g_input_stack.buffer_kind_at(i); }
+
+int lpc_lex_top_buffer_kind(void) { return g_input_stack.top_kind(); }
+
+bool lpc_lex_top_is_transparent(void) { return g_input_stack.top_is_transparent(); }
+
+bool lpc_lex_name_is_live_guarded(std::string_view name) {
+  return g_input_stack.is_guarded(name);
 }
 
-int lpc_lex_top_buffer_kind(void) {
-  return pushed_kind_stack.empty() ? -1 : pushed_kind_stack.back();
-}
-
-void lpc_lex_note_buffer_push(int kind) {
-  pushed_kind_stack.push_back(static_cast<char>(kind));
-  if (kind == LPC_BUF_INCLUDE) {
-    // The note runs after the flex push, so the new buffer's stack index
-    // is exactly the pushed count (base buffer = 0).
-    include_buffer_indices.push_back(static_cast<int>(pushed_kind_stack.size()));
-  }
-}
+void lpc_lex_note_buffer_push(int kind) { g_input_stack.note_push(kind); }
 
 void lpc_lex_note_buffer_pop(int ending_lineno) {
-  if (pushed_kind_stack.empty()) return;
-  char kind = pushed_kind_stack.back();
-  pushed_kind_stack.pop_back();
+  if (g_input_stack.pushed_kinds.empty()) return;
+  char kind = g_input_stack.pushed_kinds.back();
+  g_input_stack.pushed_kinds.pop_back();
   if (kind == LPC_BUF_EXPANSION) {
-    // Mark the innermost live frame dead -- frames and expansion buffers
-    // nest LIFO, so it is this buffer's frame. (Empty-guarded for the
-    // leftover-buffer unwind in start_new_file, which clears the frame
-    // bookkeeping before lpc_lex_reset pops an aborted compile's stack.)
-    if (!live_expansion_stack.empty()) {
-      ExpansionFrame& f = expansion_frames[live_expansion_stack.back()];
-      live_expansion_stack.pop_back();
-      f.live = false;
-      auto it = live_guard_counts.find(std::string(f.name.data(), f.name.size()));
-      if (it != live_guard_counts.end() && --it->second == 0) {
-        live_guard_counts.erase(it);
-      }
-    }
+    g_input_stack.mark_innermost_expansion_dead();
   } else if (kind == LPC_BUF_INCLUDE) {
     if (!unwinding_buffers) {
       // The included file genuinely ran dry. Checked before
-      // pop_include_state so the diagnostic still names that file.
+      // pop_include_state so diagnostics still name that file.
       lpc_lex_close_file_conditionals();
+      if (active_scanner != nullptr) {
+        lpc_lex_close_file_templates(active_scanner, lpc_lex_include_depth());
+      }
     }
-    if (!include_buffer_indices.empty()) {
-      include_buffer_indices.pop_back();
+    if (!g_input_stack.include_buffer_indices.empty()) {
+      g_input_stack.include_buffer_indices.pop_back();
     }
     pop_include_state(ending_lineno);
   }
 }
 
-// True when `name` is the guard of a LIVE expansion buffer: rescanning a
-// macro's own name anywhere within its expansion (including nested
-// expansions pushed on top) resolves it as a plain identifier -- the
-// buffer-lifetime self-reference guard that supersedes the old
-// per-occurrence blue paint. Dead (lingering, diagnostics-only) frames
-// deliberately do NOT guard.
 static bool lpc_lex_name_guarded(std::string_view name) {
-  if (live_guard_counts.empty()) return false;
-  return live_guard_counts.find(std::string(name)) != live_guard_counts.end();
+  return g_input_stack.is_guarded(name);
 }
 
-// Pushes a frame for an expansion buffer about to be pushed. Zero-length
-// expansions push nothing (no buffer, no frame). The invocation position
-// (the macro USE, clang's "expansion location") is the live real-frame
-// line plus the name token's start column, snapshotted by YY_USER_ACTION
-// when the identifier matched (argument collection in between doesn't
-// disturb it -- raw reads run no user action).
 static void push_expansion_frame(std::string_view name, const PpMacro& m, int invocation_column) {
-  live_expansion_stack.push_back(expansion_frames.size());
-  ++live_guard_counts[std::string(name)];
-  expansion_frames.push_back(ExpansionFrame{ScratchString(name),
-                                            ScratchString(std::string_view(m.def_file)), m.def_line,
-                                            current_line, invocation_column, true});
+  g_input_stack.push_expansion(name, m, invocation_column);
 }
 
-// Dead frames deliberately LINGER instead of vanishing at their buffer's
-// pop: a token's bytes are all consumed before its rule action (or the
-// parser's action on its lookahead) runs, so an error on a splice's final
-// token would otherwise fire with its frame already gone (found by
-// Diagnostics.ExpansionChainNote: a one-token expansion body lost its
-// note every time). Splices never contain newlines (folded at #define,
-// argument newlines collapsed), so the newline ending the line is the
-// natural hard boundary where dead frames are purged (see
-// lpc_lex_yy_input) -- provenance granularity within the line, exactly
-// like current_line itself.
-static void purge_exhausted_expansions() {
-  while (!expansion_frames.empty() && !expansion_frames.back().live) {
-    expansion_frames.pop_back();
-  }
-}
+static void purge_exhausted_expansions() { g_input_stack.purge_exhausted_expansions(); }
 
 std::vector<LpcExpansionSite> lpc_lex_expansion_chain(void) {
   // Deep chains (the nesting cap is 65535) must not turn one diagnostic
@@ -760,10 +747,11 @@ std::vector<LpcExpansionSite> lpc_lex_expansion_chain(void) {
   // OUTERMOST site must stay the vector's LAST element -- column
   // attribution reads chain.back().
   constexpr size_t kChainKeepEachEnd = 16;
-  const size_t total = expansion_frames.size();
+  const auto& frames = g_input_stack.expansion_frames;
+  const size_t total = frames.size();
   std::vector<LpcExpansionSite> out;
   size_t emitted = 0;
-  for (auto it = expansion_frames.rbegin(); it != expansion_frames.rend(); ++it, ++emitted) {
+  for (auto it = frames.rbegin(); it != frames.rend(); ++it, ++emitted) {
     if (total > (2 * kChainKeepEachEnd) && emitted == kChainKeepEachEnd) {
       const size_t elided = total - (2 * kChainKeepEachEnd);
       out.push_back(LpcExpansionSite{
@@ -782,11 +770,11 @@ std::vector<LpcExpansionSite> lpc_lex_expansion_chain(void) {
   return out;
 }
 
-int lpc_lex_include_depth(void) { return static_cast<int>(inc_stack.size()); }
+int lpc_lex_include_depth(void) { return static_cast<int>(g_input_stack.inc_stack.size()); }
 
 std::vector<std::pair<std::string, int>> lpc_lex_include_stack(void) {
   std::vector<std::pair<std::string, int>> out;
-  for (auto it = inc_stack.rbegin(); it != inc_stack.rend(); ++it) {
+  for (auto it = g_input_stack.inc_stack.rbegin(); it != g_input_stack.inc_stack.rend(); ++it) {
     // The entry's line was saved AFTER the #include line's terminating
     // newline was consumed (see lpc_lex_handle_include's preconditions),
     // so the directive itself sits one line earlier.
@@ -801,9 +789,9 @@ std::vector<std::pair<std::string, int>> lpc_lex_include_stack(void) {
 // verbatim the arithmetic of the legacy ring-based include pop, minus the
 // ring/stream restoration that Flex's buffer stack now does for free.
 static void pop_include_state(int ending_line) {
-  if (inc_stack.empty()) return;
-  IncState p = inc_stack.back();
-  inc_stack.pop_back();
+  if (g_input_stack.inc_stack.empty()) return;
+  IncState p = g_input_stack.inc_stack.back();
+  g_input_stack.inc_stack.pop_back();
 
   save_file_info(current_file_id, ending_line - current_line_saved);
   current_line_saved = p.line - 1;
@@ -830,131 +818,120 @@ int lpc_lex_resolve_identifier(union YYSTYPE* yylval_param, struct YYLTYPE* /*yy
   // splice buffer that yytext points into (freeing it), so every later
   // use of the identifier's spelling must go through this copy.
   const ScratchString text(yyget_text(yyscanner));
-  if (g_compile.pp_active && !yyextra->suppress_expansion && !lpc_lex_name_guarded(text)) {
+  if (yyextra->suppress_expansion) {
+    // defined()/efun_defined() operand: C requires the raw identifier spelling,
+    // never macro-expanded and never turned into a keyword/defined-name token.
+    yylval_param->string = scratch_new_string(std::string_view(text));
+    return L_IDENTIFIER;
+  }
+  if (g_compile.pp_active && !lpc_lex_name_guarded(text)) {
     // (A name guarded by a live expansion buffer resolves as a plain
     // identifier -- self-reference termination, C-preprocessor style.)
     const PpMacro* found = pp_find_macro(std::string_view(text.data(), text.size()));
     if (found != nullptr) {
       const PpMacro& m = *found;
-      if (live_expansion_stack.size() >= kLpcMaxExpansionNesting) {
+      if (g_input_stack.live_expansion_stack.size() >= kLpcMaxExpansionNesting) {
         lexerror("Macro expansion nested too deep");
       } else if (!m.is_function_like) {
-        // __LINE__ expands from the live scan position; __FILE__/__DIR__
-        // from the object being compiled (see lpc_lex_builtin_macro).
-        // Any other object-like macro pushes its RAW body as a fresh Flex
-        // buffer -- nested macro references are resolved when the rescan
-        // reaches them, right here, one buffer per level (no textual
-        // pre-expansion pass). The frame pushed alongside doubles as the
-        // self-reference guard for the buffer's lifetime.
-        //
-        // A buffer push is safe here (an earlier attempt was reverted,
-        // see this file's git history): a bare reference to a
-        // function-like macro can end a body with its "(args)" following
-        // in the PARENT input (`#define APPLY F` + `APPLY(3)`), and the
-        // argument collector reads through lpc_lex_getc(), which drains
-        // the expansion buffer and pops through to the parent.
         ScratchString expanded;
         bool is_builtin = lpc_lex_builtin_macro(text, &expanded);
         if (!is_builtin) {
-          expanded.assign(m.body.data(), m.body.size());
+          if (m.body.find("##") != std::string::npos) {
+            expanded = paste_tokens(m.body);
+          } else {
+            expanded.assign(m.body.data(), m.body.size());
+          }
         }
 
         if (!expanded.empty()) {
           if (!is_builtin) {
             push_expansion_frame(text, m, yyextra->token_start_column + 1);
           }
-          push_arena_string(expanded, /*is_expansion=*/!is_builtin, yyscanner);
+          push_arena_string(expanded, is_builtin ? LPC_BUF_PLAIN : LPC_BUF_EXPANSION, yyscanner);
         }
-        // No token produced: the identifier rule falls through and this
-        // yylex() frame keeps scanning the pushed body (or the parent
-        // input, for an empty expansion). Iterative on purpose -- a
-        // recursive yylex() here would burn one C-stack frame per nesting
-        // level and cap chains at a few thousand.
         return LPC_TOKEN_RESCAN;
       } else {
-        int saved_total = total_lines;
-        // Characters are read THROUGH Flex (lpc_lex_getc: its buffer,
-        // in-memory buffers) rather than from raw `outp` -- no rewind/flush
-        // choreography, no desync with the DFA's prefetch, and a splice
-        // buffer ending mid-collection is popped through transparently.
-        // Every probed byte is recorded for the no-parenthesis restore
-        // below, which pushes the text back as a fresh splice buffer
-        // rather than rewinding a pointer (a saved outp would dangle
-        // across a refill_buffer() memmove -- a latent corruption in the
-        // old raw-read version).
-        ScratchString consumed_text;
-
-        // Everything pulled from the stream is recorded for the
-        // no-parenthesis restore below, which pushes the text back as a
-        // fresh splice buffer rather than rewinding a pointer (a saved outp
-        // would dangle across a refill_buffer() memmove -- a latent
-        // corruption in the old raw-read version). `unit` collects one
-        // lexical unit's raw spelling for the classifier.
-        struct ArgSrc {
+        // Pure lookahead for '(' across whitespace, continuations, and comments:
+        // consumes ZERO bytes unless '(' actually follows, so multi-byte tokens
+        // (++, ==, ->, in) and BOL #directives after uncalled macro names stay intact.
+        struct PeekSrc {
           void* yyscanner;
-          ScratchString* consumed;
-          ScratchString unit;
+          size_t offset = 0;
 
-          int peek(int k) const { return lpc_lex_peek(yyscanner, k); }
-          void advance() {
-            int gc = lpc_lex_getc(yyscanner);
-            if (gc > 0) keep(gc);
-          }
-          void keep(int c) {
-            unit += static_cast<char>(c);
-            *consumed += static_cast<char>(c);
-          }
+          int peek(int k) const { return lpc_lex_peek(yyscanner, static_cast<int>(offset) + k); }
+          void advance() { offset++; }
+          void keep(int /*c*/) {}
         };
-        ArgSrc src{yyscanner, &consumed_text, ScratchString()};
-
-        // Strings, character literals and comments are recognised by the
-        // shared classifier (lexer_scan.h) rather than by a private copy of
-        // those rules: this reader used to have its own, and it disagreed
-        // with the DFA about an apostrophe -- one in a comment inside an
-        // argument list opened a character literal that ran to end of file
-        // (#1362). Line counting stays here, because only this caller knows
-        // which of the bytes it consumes will be handed back to be counted
-        // again (current_line is native; see the restore below).
-        auto next_unit = [&]() -> lpc_lex::UnitInfo {
-          src.unit.clear();
-          return lpc_lex::scan_one_unit(src);
-        };
-
-        char c = '\0';
+        PeekSrc psrc{yyscanner, 0};
+        bool found_paren = false;
         for (;;) {
-          lpc_lex::UnitInfo u = next_unit();
-          total_lines += u.newlines;  // line counting itself is native (yyinput)
-          if (u.unit == lpc_lex::Unit::kEof) {
-            c = '\0';
+          int c0 = psrc.peek(0);
+          if (c0 <= 0) {
             break;
           }
-          if (u.unit == lpc_lex::Unit::kBlockComment || u.unit == lpc_lex::Unit::kLineComment) {
-            // A comment sits where whitespace may: MES /* why */ (x) is an
-            // invocation. On end of file inside one, fall through to the
-            // no-parenthesis path, which restores the text and lets the
-            // ordinary scan report the unterminated comment.
+          if (c0 == ' ' || c0 == '\t' || c0 == '\n' || c0 == '\r' || c0 == '\v' || c0 == '\f') {
+            psrc.advance();
+            continue;
+          }
+          if (c0 == '\\') {
+            if (psrc.peek(1) == '\n') {
+              psrc.advance();
+              psrc.advance();
+              continue;
+            }
+            if (psrc.peek(1) == '\r' && psrc.peek(2) == '\n') {
+              psrc.advance();
+              psrc.advance();
+              psrc.advance();
+              continue;
+            }
+            break;
+          }
+          if (c0 == '/' && (psrc.peek(1) == '*' || psrc.peek(1) == '/')) {
+            lpc_lex::UnitInfo u = lpc_lex::scan_one_unit(psrc);
             if (u.unterminated) {
-              c = '\0';
               break;
             }
             continue;
           }
-          char first = src.unit.empty() ? '\0' : src.unit[0];
-          if (u.unit == lpc_lex::Unit::kOrdinary &&
-              (first == ' ' || first == '\t' || first == '\n' || first == '\r')) {
-            continue;
+          if (c0 == '(') {
+            found_paren = true;
+            psrc.advance();
           }
-          c = first;
           break;
         }
 
-        if (c == '(') {
+        if (found_paren) {
+          for (size_t k = 0; k < psrc.offset; k++) {
+            if (lpc_lex_getc(yyscanner) == '\n') {
+              total_lines++;
+            }
+          }
+
+          struct ArgSrc {
+            void* yyscanner;
+            ScratchString unit;
+
+            int peek(int k) const { return lpc_lex_peek(yyscanner, k); }
+            void advance() {
+              int gc = lpc_lex_getc(yyscanner);
+              if (gc > 0) keep(gc);
+            }
+            void keep(int ch) { unit += static_cast<char>(ch); }
+          };
+          ArgSrc src{yyscanner, ScratchString()};
+          auto next_unit = [&]() -> lpc_lex::UnitInfo {
+            src.unit.clear();
+            return lpc_lex::scan_one_unit(src);
+          };
+
           ScratchVector<ScratchString> args;
           ScratchString arg;
           int depth = 0;
+          bool closed = false;
           for (;;) {
             lpc_lex::UnitInfo u = next_unit();
-            total_lines += u.newlines;  // line counting itself is native
+            total_lines += u.newlines;
             if (u.unit == lpc_lex::Unit::kEof) {
               lexerror("End of file in macro arguments");
               break;
@@ -964,14 +941,10 @@ int lpc_lex_resolve_identifier(union YYSTYPE* yylval_param, struct YYLTYPE* /*yy
                 lexerror("End of file in a comment");
                 break;
               }
-              // A comment is whitespace, and one space of it (C, and what
-              // the driver already does for a comment inside a macro BODY).
               arg += ' ';
               continue;
             }
             if (u.unit != lpc_lex::Unit::kOrdinary) {
-              // A string, template or character literal: raw spelling, which
-              // cannot be altered and inside which nothing is punctuation.
               if (u.unterminated) {
                 lexerror("End of file in macro arguments");
                 break;
@@ -986,6 +959,7 @@ int lpc_lex_resolve_identifier(union YYSTYPE* yylval_param, struct YYLTYPE* /*yy
             } else if (ch == ')') {
               if (depth == 0) {
                 args.emplace_back(trim(arg));
+                closed = true;
                 break;
               }
               depth--;
@@ -993,29 +967,22 @@ int lpc_lex_resolve_identifier(union YYSTYPE* yylval_param, struct YYLTYPE* /*yy
             } else if (ch == ',' && depth == 0) {
               args.emplace_back(trim(arg));
               arg.clear();
+            } else if (ch == '\r') {
+              if (src.peek(0) != '\n') {
+                arg += ' ';
+              }
             } else {
-              // A raw newline in an argument was already counted above --
-              // but a copy of this text may be spliced back and rescanned,
-              // where lexer.l's \n rule would count it AGAIN (found as a
-              // real __LINE__ drift by MultiLineMacroArgKeepsLineCount).
-              // Collapse it to a space here: the count stays with the
-              // consumption (right, because an UNUSED parameter's text
-              // never reappears at all), and splices carry no newlines.
-              // Text inside a literal is kept verbatim by the branch above
-              // -- a string's bytes can't be altered; a raw newline inside
-              // a quoted macro argument still double-counts, an accepted
-              // pathological corner.
               arg += (ch == '\n') ? ' ' : ch;
             }
           }
 
-          // C argument semantics: # and ## operands receive the RAW
-          // argument spelling; every other parameter reference receives
-          // the argument's complete macro expansion (pre-expanded here
-          // textually -- the one sanctioned textual-expansion use left,
-          // exactly C's "arguments are fully expanded first" step; it is
-          // what lets SECOND(1, SECOND(2, 3))'s inner SECOND expand even
-          // while the outer SECOND's buffer guards the name).
+          if (!closed) {
+            return LPC_TOKEN_RESCAN;
+          }
+          if (!pp_check_macro_arity(text, m, args)) {
+            return LPC_TOKEN_RESCAN;
+          }
+
           ScratchVector<ScratchString> expanded_args;
           expanded_args.reserve(args.size());
           for (const auto& a : args) {
@@ -1025,28 +992,9 @@ int lpc_lex_resolve_identifier(union YYSTYPE* yylval_param, struct YYLTYPE* /*yy
 
           if (!expanded.empty()) {
             push_expansion_frame(text, m, yyextra->token_start_column + 1);
-            push_arena_string(expanded, /*is_expansion=*/1, yyscanner);
+            push_arena_string(expanded, LPC_BUF_EXPANSION, yyscanner);
           }
-          // See the object-like branch: no token, scanning continues in
-          // the caller's own yylex() frame.
           return LPC_TOKEN_RESCAN;
-        } else {
-          // No '(' follows: not an invocation. Put every probed byte back
-          // (see consumed_text's comment) and let the identifier resolve
-          // as a plain symbol; the pushed-back bytes are scanned next.
-          //
-          // Only total_lines is rewound. current_line is the CURRENT
-          // BUFFER's yylineno (lexer.h), which yyinput() already advanced
-          // for every newline probed above -- and the pushed-back copy is
-          // scanned as its own buffer, whose count is discarded when it
-          // pops, so a rewind here loses those lines outright and every
-          // __LINE__, diagnostic and traceback below this point is short by
-          // that many. total_lines is a plain global with no such per-buffer
-          // reset, so the rescan really does re-add its share.
-          total_lines = saved_total;
-          if (!consumed_text.empty()) {
-            push_arena_string(consumed_text, /*is_expansion=*/0, yyscanner);
-          }
         }
       }
     }
@@ -1107,10 +1055,12 @@ int parseHeredoc(const char* terminator, int is_array, union YYSTYPE* yylval_par
   size_t total = 0;
 
   for (;;) {
-    // One physical line; trailing CR stripped (CRLF input).
+    // One physical line without consuming the trailing '\n' up front so that
+    // trailing content after the terminator scans on the terminator line.
     ScratchString line;
     int c;
-    while ((c = lpc_lex_getc(yyscanner)) > 0 && c != '\n') {
+    while ((c = lpc_lex_peek(yyscanner, 0)) > 0 && c != '\n') {
+      lpc_lex_getc(yyscanner);
       line += static_cast<char>(c);
     }
     bool saw_newline = (c == '\n');
@@ -1125,24 +1075,31 @@ int parseHeredoc(const char* terminator, int is_array, union YYSTYPE* yylval_par
         (line.size() == termlen ||
          (!uisalnum(static_cast<unsigned char>(line[termlen])) && line[termlen] != '_'))) {
       if (line.size() == termlen) {
-        // Lone terminator: its line is fully consumed here (and its
-        // newline already counted natively at the lpc_lex_getc read).
-      } else {
-        // Trailing content after the terminator: push it (and the line's
-        // newline, which is then counted at rescan) back for normal
-        // scanning.
-        ScratchString rest = line.substr(termlen);
+        // Lone terminator: consume its trailing newline cleanly.
         if (saw_newline) {
-          rest += '\n';
+          lpc_lex_getc(yyscanner);
         }
-        push_arena_string(rest, 0, yyscanner);
+      } else {
+        // Trailing content after the terminator: push it WITHOUT the newline
+        // so it scans at the terminator's line number, leaving '\n' in the
+        // parent buffer to advance current_line and reset yy_at_bol afterward.
+        ScratchString rest = line.substr(termlen);
+        push_arena_string(rest, LPC_BUF_PLAIN, yyscanner);
       }
       break;
     }
 
     if (c <= 0) {
       lexerror(is_array ? "End of file in array block" : "End of file in text block");
+      if (lpc_lex_top_buffer_kind() == LPC_BUF_INCLUDE ||
+          lpc_lex_top_buffer_kind() == LPC_BUF_IF_EXPR) {
+        return LPC_TOKEN_RESCAN;
+      }
       return YYEOF;
+    }
+
+    if (saw_newline) {
+      lpc_lex_getc(yyscanner);
     }
 
     // Body-line newlines are counted natively at the lpc_lex_getc reads.
@@ -1247,11 +1204,11 @@ void end_new_file() {
   // An aborted compile can leave include metadata stacked (the matching
   // Flex buffers are torn down by lpc_lex_reset / yylex_destroy); unwind
   // it so current_file ends up back at the main file's identity.
-  while (!inc_stack.empty()) {
+  while (!g_input_stack.inc_stack.empty()) {
     free_string(current_file);
-    current_file = inc_stack.back().file;
-    current_file_id = inc_stack.back().file_id;
-    inc_stack.pop_back();
+    current_file = g_input_stack.inc_stack.back().file;
+    current_file_id = g_input_stack.inc_stack.back().file_id;
+    g_input_stack.inc_stack.pop_back();
   }
   if (main_filename) {
     free_string(const_cast<char*>(main_filename));
@@ -1403,8 +1360,7 @@ void lpc_lex_pop_pushed_buffer(void* yyscanner) {
 // letting it continue into the includer carried a header's dead-branch
 // directive, and its open comment, into live code.
 int lpc_lex_pop_splice_if_any(void* yyscanner) {
-  if (lpc_lex_pushed_depth() > 0 && lpc_lex_top_buffer_kind() != LPC_BUF_IF_EXPR &&
-      lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE) {
+  if (lpc_lex_top_is_transparent()) {
     lpc_lex_pop_pushed_buffer(yyscanner);
     return 1;
   }
@@ -1416,8 +1372,7 @@ void lpc_lex_teardown_active(void) {
     UnwindingBuffersScope unwinding;
     lpc_lex_teardown(active_scanner);
   }
-  pushed_kind_stack.clear();
-  include_buffer_indices.clear();
+  g_input_stack.clear_buffers_only();
 }
 
 static void start_new_file_prepared(char* prepared_base, size_t prepared_body, void* yyscanner,
@@ -1449,7 +1404,11 @@ bool start_new_file_fd(int fd, void* yyscanner, bool keep_macros) {
 
 static void start_new_file_prepared(char* prepared_base, size_t prepared_body, void* yyscanner,
                                     bool keep_macros) {
-  if (!main_filename && current_file) {
+  if (main_filename) {
+    free_string(const_cast<char*>(main_filename));
+    main_filename = nullptr;
+  }
+  if (current_file) {
     main_filename = make_shared_string(current_file);
   }
 
@@ -1468,12 +1427,10 @@ static void start_new_file_prepared(char* prepared_base, size_t prepared_body, v
   // which num_parse_error is effectively reset by the callers. Stale
   // expansion frames from an aborted compile must not haunt the next.
   compiler_diags.clear();
-  expansion_frames.clear();
   // Cleared BEFORE lpc_lex_reset below unwinds any leftover buffers: its
   // LPC_BUF_EXPANSION pops must find nothing live to mark (the frames
   // they'd refer to are gone).
-  live_expansion_stack.clear();
-  live_guard_counts.clear();
+  g_input_stack.clear_for_new_file();
   compiler_current_load_reason = std::move(compiler_next_load_reason);
   compiler_next_load_reason.clear();
   // One-shot context a previous ABORTED compile may have left queued
@@ -1495,12 +1452,7 @@ static void start_new_file_prepared(char* prepared_base, size_t prepared_body, v
     UnwindingBuffersScope unwinding;
     lpc_lex_reset(yyscanner);
   }
-  pushed_kind_stack.clear();
-  include_buffer_indices.clear();
-  for (auto& is : inc_stack) {
-    free_string(const_cast<char*>(is.file));
-  }
-  inc_stack.clear();
+  g_input_stack.clear_post_reset();
   last_function_context = -1;
   current_function_context = nullptr;
   failed_function_context_pushes = 0;
@@ -1911,9 +1863,12 @@ std::string merge(std::string_view name) {
   if (name.empty()) return "";
 
   std::string dest;
+  size_t pos = 0;
   if (name[0] == '/') {
     // Absolute path from mudlib root
-    dest = "";
+    while (pos < name.size() && name[pos] == '/') {
+      pos++;
+    }
   } else {
     // Start with current_file's directory
     dest = current_file ? current_file : "";
@@ -1926,12 +1881,10 @@ std::string merge(std::string_view name) {
   }
 
   // Now process components of name
-  size_t pos = 0;
   while (pos < name.size()) {
-    // Skip any leading slashes in the remaining part of name
+    // Collapse redundant slashes between components without discarding dest.
     while (pos < name.size() && name[pos] == '/') {
       pos++;
-      dest.clear();  // An absolute component clears the destination
     }
     if (pos >= name.size()) break;
 
@@ -2335,7 +2288,7 @@ bool lpc_lex_handle_include(std::string_view rest, void* yyscanner) {
     }
     std::string filename(name_expr.substr(1, close_pos - 1));
 
-    if (inc_stack.size() >= MAX_INCLUDE_DEPTH) {
+    if (g_input_stack.inc_stack.size() >= MAX_INCLUDE_DEPTH) {
       lexerror("#include nested too deeply");
       return false;
     }
@@ -2400,7 +2353,7 @@ bool lpc_lex_handle_include(std::string_view rest, void* yyscanner) {
       base[body + 1] = 0;
 
       int resume_line = current_line;
-      inc_stack.push_back(IncState{resume_line, current_file, current_file_id});
+      g_input_stack.inc_stack.push_back(IncState{resume_line, current_file, current_file_id});
 
       int directive_line = resume_line - 1;
       save_file_info(current_file_id, directive_line - current_line_saved);
@@ -2438,7 +2391,7 @@ bool lpc_lex_handle_include(std::string_view rest, void* yyscanner) {
       // (the line AFTER the directive) for the whole include and resumes
       // by itself at the pop -- only the per-file accounting is manual.
       int resume_line = current_line;
-      inc_stack.push_back(IncState{resume_line, current_file, current_file_id});
+      g_input_stack.inc_stack.push_back(IncState{resume_line, current_file, current_file_id});
 
       int directive_line = resume_line - 1;
       save_file_info(current_file_id, directive_line - current_line_saved);

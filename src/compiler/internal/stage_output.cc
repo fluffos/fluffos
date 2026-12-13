@@ -196,6 +196,7 @@ static bool dump_stage_tokens_impl(int fd, const char* name, StageDumpMode mode,
   void* scanner = nullptr;
   yylex_init_extra(&lex_ctx, &scanner);
   bool ok = start_new_file_fd(fd, scanner);
+  lex_ctx.scan_mode = LpcScanMode::kTokensOnly;
   if (!ok) {
     fprintf(stderr, "lpcc: cannot read %s\n", name);
   }
@@ -248,10 +249,13 @@ static bool dump_stage_tokens_impl(int fd, const char* name, StageDumpMode mode,
   // Unified cleanup for success AND load failure: buffers down first,
   // then the scanner, then the compile-shaped environment.
   lpc_lex_teardown_active();
+  end_new_file();
   lpc_lex_scanner_destroyed(scanner);
   yylex_destroy(scanner);
-  free_string(const_cast<char*>(current_file));
-  current_file = nullptr;
+  if (current_file) {
+    free_string(const_cast<char*>(current_file));
+    current_file = nullptr;
+  }
   for (int i = 0; i < NUMAREAS; i++) {
     FREE(mem_block[i].block);
   }

@@ -42,36 +42,45 @@ ScratchString lpc_strip_underscores(const char* text, int len) {
 }
 
 void lpc_lex_brace_open(void* yyscanner) {
-  compiler_context_t* ctx = yyget_extra(yyscanner);
-  if (ctx->template_nesting > 0) {
-    ctx->template_brace_depth[ctx->template_nesting]++;
+  compiler_context_t* ctx = ctx_of(yyscanner);
+  if (!ctx->template_stack.empty() && ctx->template_stack.back().in_interp) {
+    ctx->template_stack.back().brace_depth++;
   }
 }
 
 void lpc_lex_reset_context(struct compiler_context_t* ctx) {
   // Fresh compile: the previous compile's scratch_destroy freed these
-  // accumulators' arena buffers, so drop the dangling capacity before
+  // accumulators' arena buffers, so drop every dangling ScratchString before
   // any use (deallocating into the reset arena is a harmless no-op).
   ctx->str_accum = ScratchString();
+  ctx->directive_accum = ScratchString();
+  ctx->directive_line = 0;
+  ctx->directive_template_braces.clear();
   ctx->heredoc_terminator = ScratchString();
-  ctx->template_is_continuation = false;
-  ctx->template_nesting = 0;
-  // An aborted compile can strand the #if evaluator's suppression flag;
-  // it must not disable macro expansion for the next compile.
+  ctx->heredoc_is_array = false;
+  ctx->template_stack.clear();
+  ctx->token_start_column = 0;
+  ctx->is_char_literal = false;
+  ctx->is_template = false;
+  // An aborted compile can strand the #if evaluator's suppression flag
+  // or kIfExpr scan mode; never leak them into the next compile.
   ctx->suppress_expansion = false;
+  if (ctx->scan_mode == LpcScanMode::kIfExpr) {
+    ctx->scan_mode = LpcScanMode::kNormalParse;
+  }
 }
 
 bool lpc_lex_brace_close(void* yyscanner) {
-  compiler_context_t* ctx = yyget_extra(yyscanner);
-  if (ctx->template_nesting > 0 && ctx->template_brace_depth[ctx->template_nesting] == 0) {
-    // This '}' ends the ${...} interpolation: resume the template body
-    // with a fresh fragment accumulator.
-    ctx->str_accum.clear();
-    ctx->template_is_continuation = true;
-    return true;
-  }
-  if (ctx->template_nesting > 0) {
-    ctx->template_brace_depth[ctx->template_nesting]--;
+  compiler_context_t* ctx = ctx_of(yyscanner);
+  if (!ctx->template_stack.empty() && ctx->template_stack.back().in_interp) {
+    if (ctx->template_stack.back().brace_depth == 0) {
+      // This '}' ends the ${...} interpolation: resume the template body
+      // with a fresh fragment accumulator.
+      ctx->template_stack.back().in_interp = false;
+      ctx->str_accum.clear();
+      return true;
+    }
+    ctx->template_stack.back().brace_depth--;
   }
   return false;
 }
@@ -160,11 +169,10 @@ int lpc_lex_accum_overflow(void* yyscanner, union YYSTYPE* yylval_param, bool in
     yylval_param->string = scratch_new_string(std::string_view(ctx->str_accum));
     tok = L_STRING;
   }
-  // See the header comment: an abandoned MIDDLE/TAIL fragment must undo
-  // its template_nesting increment or it leaks for the rest of this
-  // (already-failing) compile; a HEAD fragment never incremented yet.
-  if (in_template && ctx->template_is_continuation) {
-    ctx->template_nesting--;
+  // Pop the abandoned template frame (HEAD or MIDDLE/TAIL) on overflow so
+  // brace-depth tracking never stays armed after leaving SC_TEMPLATE_BODY.
+  if (in_template && !ctx->template_stack.empty()) {
+    ctx->template_stack.pop_back();
   }
   return tok;
 }
@@ -280,6 +288,7 @@ void lpc_lex_append_unknown_escape(void* yyscanner, const char* text, bool is_te
 
 int lpc_lex_string_close(void* yyscanner, union YYSTYPE* yylval_param) {
   compiler_context_t* ctx = ctx_of(yyscanner);
+  ctx->is_template = false;
   if (!u8_validate(ctx->str_accum.c_str())) {
     lexerror("Invalid UTF8 codepoint in string literal");
     return YYerror;
@@ -292,43 +301,55 @@ int lpc_lex_template_head_or_middle(void* yyscanner, union YYSTYPE* yylval_param
   compiler_context_t* ctx = ctx_of(yyscanner);
   ctx->is_template = true;
   if (!u8_validate(ctx->str_accum.c_str())) {
+    if (!ctx->template_stack.empty()) {
+      ctx->template_stack.pop_back();
+    }
     lexerror("Invalid UTF8 codepoint in template literal");
     return YYerror;
   }
-  // Place the fragment on the arena; the ScratchString* stays valid on
-  // the value stack until scratch_destroy while the ${...} expression
-  // scans (each fragment gets its own stable arena object, so tokens
-  // scanned inside the interpolation can't overwrite it).
-  yylval_param->string = scratch_new_string(std::string_view(ctx->str_accum));
-  if (!ctx->template_is_continuation) {
-    ctx->template_nesting++;
-    if (ctx->template_nesting >= MAX_TEMPLATE_NESTING) {
-      // Undo the increment before bailing -- see lexer.l's rule comment
-      // (confirmed via UBSan: leaving it at MAX_TEMPLATE_NESTING here was a
-      // real out-of-bounds write on the next '{'/'}').
-      ctx->template_nesting--;
+  if (!ctx->template_stack.empty()) {
+    TemplateFrame& frame = ctx->template_stack.back();
+    if (!frame.interpolated && static_cast<int>(ctx->template_stack.size()) >= MAX_TEMPLATE_NESTING) {
+      ctx->template_stack.pop_back();
       lexerror("Template literal nesting too deep");
       return YYerror;
     }
+    bool is_cont = frame.interpolated;
+    frame.interpolated = true;
+    frame.in_interp = true;
+    frame.brace_depth = 0;
+    yylval_param->string = scratch_new_string(std::string_view(ctx->str_accum));
+    return is_cont ? L_TEMPLATE_MIDDLE : L_TEMPLATE_HEAD;
   }
-  ctx->template_brace_depth[ctx->template_nesting] = 0;
-  return ctx->template_is_continuation ? L_TEMPLATE_MIDDLE : L_TEMPLATE_HEAD;
+  yylval_param->string = scratch_new_string(std::string_view(ctx->str_accum));
+  return L_TEMPLATE_HEAD;
 }
 
 int lpc_lex_template_tail_or_string(void* yyscanner, union YYSTYPE* yylval_param) {
   compiler_context_t* ctx = ctx_of(yyscanner);
   ctx->is_template = true;
+  bool is_cont = !ctx->template_stack.empty() && ctx->template_stack.back().interpolated;
+  if (!ctx->template_stack.empty()) {
+    ctx->template_stack.pop_back();
+  }
   if (!u8_validate(ctx->str_accum.c_str())) {
     lexerror("Invalid UTF8 codepoint in template literal");
     return YYerror;
   }
-  if (ctx->template_is_continuation) {
-    yylval_param->string = scratch_new_string(std::string_view(ctx->str_accum));
-    ctx->template_nesting--;
-    return L_TEMPLATE_TAIL;
-  }
   yylval_param->string = scratch_new_string(std::string_view(ctx->str_accum));
-  return L_STRING;
+  return is_cont ? L_TEMPLATE_TAIL : L_STRING;
+}
+
+void lpc_lex_close_file_templates(void* yyscanner, int file_depth) {
+  compiler_context_t* ctx = ctx_of(yyscanner);
+  bool unterminated = false;
+  while (!ctx->template_stack.empty() && ctx->template_stack.back().file_depth >= file_depth) {
+    ctx->template_stack.pop_back();
+    unterminated = true;
+  }
+  if (unterminated) {
+    lexerror("End of file in template literal");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -374,14 +395,21 @@ int lpc_lex_char_error(union YYSTYPE* yylval_param) {
 // $N / $ function-pointer parameter tokens
 // ---------------------------------------------------------------------------
 
-int lpc_lex_function_param(union YYSTYPE* yylval_param, const char* text, int len) {
-  if (!current_function_context) {
-    lexerror("$var illegal outside of function pointer.");
-    return YYerror;
+int lpc_lex_function_param(union YYSTYPE* yylval_param, const char* text, int len,
+                           void* yyscanner) {
+  LpcScanMode const mode = ctx_of(yyscanner)->scan_mode;
+  if (mode == LpcScanMode::kIfExpr) {
+    return len == 1 ? '$' : static_cast<int>(YYerror);
   }
-  if (current_function_context->num_parameters < 0) {
-    lexerror("$var illegal inside anonymous function pointer.");
-    return YYerror;
+  if (mode == LpcScanMode::kNormalParse) {
+    if (!current_function_context) {
+      lexerror("$var illegal outside of function pointer.");
+      return YYerror;
+    }
+    if (current_function_context->num_parameters < 0) {
+      lexerror("$var illegal inside anonymous function pointer.");
+      return YYerror;
+    }
   }
   if (len == 1) {
     // Bare "$".
@@ -396,7 +424,8 @@ int lpc_lex_function_param(union YYSTYPE* yylval_param, const char* text, int le
     lexerror("In function parameter $num, num must be >= 1.");
   } else if (yylval_param->number > 254) {
     lexerror("only 255 parameters allowed.");
-  } else if (yylval_param->number >= current_function_context->num_parameters) {
+  } else if (mode == LpcScanMode::kNormalParse &&
+             yylval_param->number >= current_function_context->num_parameters) {
     current_function_context->num_parameters = yylval_param->number + 1;
   }
   return L_PARAMETER;
