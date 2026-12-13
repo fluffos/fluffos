@@ -71,10 +71,6 @@ if(${GTEST_FOUND})
   target_link_libraries(lpc_tests PRIVATE ${FLUFFOS_LINK} ${FLUFFOS_GTEST_LIBS})
   target_compile_definitions(lpc_tests PRIVATE -DTESTSUITE_DIR="${CMAKE_SOURCE_DIR}/testsuite")
 
-  add_executable(comm_tests test_comm.cc)
-  target_link_libraries(comm_tests PRIVATE ${FLUFFOS_LINK} ${FLUFFOS_GTEST_LIBS})
-  target_compile_definitions(comm_tests PRIVATE -DTESTSUITE_DIR="${CMAKE_SOURCE_DIR}/testsuite")
-
   add_executable(ofile_tests test_ofile.cc)
   target_link_libraries(ofile_tests PRIVATE ${FLUFFOS_LINK} ${FLUFFOS_GTEST_LIBS})
   target_compile_definitions(ofile_tests PRIVATE -DTESTSUITE_DIR="${CMAKE_SOURCE_DIR}/testsuite")
@@ -124,7 +120,6 @@ if(${GTEST_FOUND})
   target_compile_definitions(bench_compile PRIVATE -DTESTSUITE_DIR="${CMAKE_SOURCE_DIR}/testsuite")
 
   gtest_discover_tests(lpc_tests DISCOVERY_TIMEOUT 60)
-  gtest_discover_tests(comm_tests DISCOVERY_TIMEOUT 60)
   gtest_discover_tests(ofile_tests DISCOVERY_TIMEOUT 60)
   gtest_discover_tests(compiler_tests DISCOVERY_TIMEOUT 60)
   gtest_discover_tests(lexer_tests DISCOVERY_TIMEOUT 60)

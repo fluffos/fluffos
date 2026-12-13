@@ -27,6 +27,7 @@
 const net = require('net');
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 
@@ -116,6 +117,83 @@ function freePort() {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const tempPaths = new Set();
+const extraDrivers = new Set();
+
+function writeTempMudlibFile(relPath, content) {
+  const full = path.join(suiteDir, relPath);
+  fs.writeFileSync(full, content, 'utf8');
+  tempPaths.add(full);
+  return full;
+}
+
+function removeTempFile(full) {
+  tempPaths.delete(full);
+  try { fs.rmSync(full, { force: true }); } catch (_) {}
+}
+
+async function waitFor(pred, timeoutMs, label) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pred()) return;
+    await sleep(20);
+  }
+  throw new Error('timed out waiting for ' + (label || 'condition'));
+}
+
+function connectTcp(port) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1');
+    sock.setNoDelay(true);
+    const st = {
+      sock,
+      buf: Buffer.alloc(0),
+      clear() { this.buf = Buffer.alloc(0); },
+      write(d) { sock.write(d); },
+      destroy() { sock.destroy(); },
+    };
+    const to = setTimeout(() => { sock.destroy(); reject(new Error(`TCP connect timeout ${port}`)); }, 15000);
+    sock.on('error', (e) => { clearTimeout(to); reject(e); });
+    sock.on('data', (d) => { st.buf = Buffer.concat([st.buf, d]); });
+    sock.on('connect', () => { clearTimeout(to); resolve(st); });
+  });
+}
+
+async function spawnDriverWithOverrides(overrides) {
+  const baseConf = fs.readFileSync(path.join(suiteDir, configRel), 'utf8');
+  const lines = baseConf.split(/\r?\n/).filter((l) => {
+    if (/^\s*(port number|external_port_\d+|external_port_\d+_tls)\s*:/.test(l)) return false;
+    for (const k of Object.keys(overrides)) {
+      if (new RegExp('^\\s*' + k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*:').test(l)) {
+        return false;
+      }
+    }
+    return true;
+  });
+  for (const [k, v] of Object.entries(overrides)) {
+    lines.push(`${k} : ${v}`);
+  }
+  const cfgPath = path.join(
+    os.tmpdir(), `fluffos_e2e_${process.pid}_${Date.now()}_${Math.random().toString(16).slice(2)}.cfg`);
+  fs.writeFileSync(cfgPath, lines.join('\n') + '\n', 'utf8');
+  tempPaths.add(cfgPath);
+  const proc = spawn(driverPath, [cfgPath], {
+    cwd: suiteDir, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  extraDrivers.add(proc);
+  let dlog = '';
+  proc.stdout.on('data', (d) => { dlog += d; });
+  proc.stderr.on('data', (d) => { dlog += d; });
+  await waitFor(() => dlog.includes('Initializations complete'), 60000, 'secondary driver boot');
+  return {
+    stop() {
+      extraDrivers.delete(proc);
+      try { proc.kill('SIGKILL'); } catch (_) {}
+      removeTempFile(cfgPath);
+    },
+  };
+}
 
 // Send `chunks` one TCP segment at a time and collect the echo until it is
 // as long as what was sent (or the wait expires).
@@ -300,12 +378,413 @@ async function testRemoveCharmodeLinemode() {
   record(name, true);
 }
 
+async function testCommInputCharmodeNoEcho(wsPort, tPort) {
+  const name = 'comm_input';
+  console.log(`[ RUN      ] e2e-live.${name}`);
+  const IAC = 0xff, WILL = 0xfb, WONT = 0xfc, DO = 0xfd, DONT = 0xfe;
+  const ECHO = 1, SGA = 3;
+  const B = (...a) => Buffer.from(a);
+
+  const probeRel = 'data/e2e_comm_input.lpc';
+  const probeFile = writeTempMudlibFile(probeRel, [
+    'string *got = ({});',
+    'void cb(string s, string tag) { got += ({ tag + ":" + s }); }',
+    'void arm_daemon(string tag) { get_char("cb", 0, tag); }',
+    'void arm_noecho(int flag, string tag) { input_to("cb", flag, tag); }',
+    'void arm_get_char_noecho(string tag) { get_char("cb", 1, tag); }',
+    'void self_get_char() { get_char("cb", 0, "exec"); }',
+    'string query_got() { return implode(got, ","); }',
+    '',
+  ].join('\n'));
+
+  const clones = [];
+  const t1 = await connectTcp(tPort);
+  const t2 = await connectTcp(tPort);
+  try {
+    await waitFor(() => t1.buf.includes('> '), 15000, 't1 banner');
+    await waitFor(() => t2.buf.includes('> '), 15000, 't2 banner');
+    await sleep(50);
+
+    // 1. Non-interactive daemon get_char() must leave charmode on keystroke delivery.
+    t1.clear();
+    t1.write('eval load_object("/data/e2e_comm_input")->arm_daemon("d1"); write("|D1|"); return 0\r\n');
+    await waitFor(() => t1.buf.includes('|D1|') && t1.buf.includes(B(IAC, WILL, SGA)), 10000, 'D1 WILL SGA');
+    t1.write(B(IAC, DO, SGA));
+    await sleep(50);
+    t1.clear();
+    t1.write('x');
+    await waitFor(() => t1.buf.includes(B(IAC, WONT, SGA)), 5000, 'daemon get_char WONT SGA');
+    t1.write(B(IAC, DONT, SGA));
+    await sleep(30);
+
+    // 2. Destructed get_char() owner must still leave charmode on keystroke delivery.
+    t1.clear();
+    t1.write(
+      'eval object c = new("/data/e2e_comm_input"); c->arm_daemon("destr"); destruct(c); write("|CD|"); return 0\r\n');
+    await waitFor(() => t1.buf.includes('|CD|') && t1.buf.includes(B(IAC, WILL, SGA)), 10000, 'CD WILL SGA');
+    t1.write(B(IAC, DO, SGA));
+    await sleep(50);
+    t1.clear();
+    t1.write('y');
+    await waitFor(() => t1.buf.includes(B(IAC, WONT, SGA)), 5000, 'destructed owner WONT SGA');
+    t1.write(B(IAC, DONT, SGA));
+    await sleep(30);
+
+    // 3. NOECHO persists across '!' escape until consumed; flag 3 (NOECHO|NOESC) passes '!who'.
+    t1.clear();
+    t1.write('eval load_object("/data/e2e_comm_input")->arm_noecho(1, "ne1"); write("|NE1|"); return 0\r\n');
+    await waitFor(() => t1.buf.includes('|NE1|') && t1.buf.includes(B(IAC, WILL, ECHO)), 10000, 'NE1 WILL ECHO');
+    t1.write(B(IAC, DO, ECHO));
+    await sleep(50);
+    t1.clear();
+    t1.write('!who\r\n');
+    await sleep(100);
+    if (t1.buf.includes(B(IAC, WONT, ECHO))) {
+      return record(name, false, 'NOECHO restored early on ! escape');
+    }
+    t1.clear();
+    t1.write('secret\r\n');
+    await waitFor(() => t1.buf.includes(B(IAC, WONT, ECHO)), 5000, 'NE1 WONT ECHO');
+    t1.write(B(IAC, DONT, ECHO));
+    await sleep(30);
+
+    t1.clear();
+    t1.write('eval load_object("/data/e2e_comm_input")->arm_noecho(3, "ne3"); write("|NE3|"); return 0\r\n');
+    await waitFor(() => t1.buf.includes('|NE3|') && t1.buf.includes(B(IAC, WILL, ECHO)), 10000, 'NE3 WILL ECHO');
+    t1.write(B(IAC, DO, ECHO));
+    await sleep(50);
+    t1.clear();
+    t1.write('!who\r\n');
+    await waitFor(() => t1.buf.includes(B(IAC, WONT, ECHO)), 5000, 'NE3 WONT ECHO');
+    t1.write(B(IAC, DONT, ECHO));
+    await sleep(30);
+
+    const got1 = await evalWs(
+      wsPort,
+      'eval write("|GOT=" + load_object("/data/e2e_comm_input")->query_got() + "|"); return 0',
+      '|GOT=', 15000);
+    if (!got1.includes('ne1:secret,ne3:!who|')) {
+      return record(name, false, 'NOECHO/NOESC mismatch: ' + got1.slice(-200));
+    }
+
+    // 4. get_char(1) + remove_get_char() frees input_to and sends WONT ECHO + WONT SGA.
+    t1.clear();
+    t1.write('eval load_object("/data/e2e_comm_input")->arm_get_char_noecho("rgc"); write("|RGC|"); return 0\r\n');
+    await waitFor(
+      () => t1.buf.includes('|RGC|') && t1.buf.includes(B(IAC, WILL, ECHO)) && t1.buf.includes(B(IAC, WILL, SGA)),
+      10000, 'RGC WILL ECHO + WILL SGA');
+    t1.write(B(IAC, DO, ECHO, IAC, DO, SGA));
+    await sleep(50);
+    t1.clear();
+    const rgcOut = await evalWs(
+      wsPort,
+      'eval int hit = 0; foreach (object u in users()) if (in_input(u)) { hit = remove_get_char(u); hit += 10 * in_input(u); } write(sprintf("|RGC_RES=%d|", hit)); return 0',
+      '|RGC_RES=', 15000);
+    if (!rgcOut.includes('|RGC_RES=1|')) {
+      return record(name, false, 'remove_get_char failed: ' + rgcOut.slice(-200));
+    }
+    await waitFor(
+      () => t1.buf.includes(B(IAC, WONT, ECHO)) && t1.buf.includes(B(IAC, WONT, SGA)),
+      5000, 'remove_get_char WONT ECHO + WONT SGA');
+
+    // 5. get_char() armed by interactive t2 whose object is then exec()'d onto another body.
+    t2.clear();
+    t2.write(
+      'eval get_char("catch_tell"); object n = new("/data/e2e_comm_input"); exec(n, this_player()); write("|EX|"); return 0\r\n');
+    await waitFor(() => t2.buf.includes('|EX|') && t2.buf.includes(B(IAC, WILL, SGA)), 10000, 'EX WILL SGA');
+    t2.write(B(IAC, DO, SGA));
+    await sleep(50);
+    t2.clear();
+    t2.write('z');
+    await waitFor(() => t2.buf.includes(B(IAC, WONT, SGA)), 5000, 'exec()d target WONT SGA');
+
+    record(name, true);
+  } finally {
+    t1.destroy();
+    t2.destroy();
+    await evalWs(
+      wsPort,
+      'eval object p = find_object("/data/e2e_comm_input"); if (p) destruct(p); ' +
+      'foreach (object u in objects((: inherits("/data/e2e_comm_input", $1) || base_name($1) == "/data/e2e_comm_input" :))) destruct(u); ' +
+      'write("|DEL|"); return 0',
+      '|DEL|', 15000).catch(() => {});
+    removeTempFile(probeFile);
+    void clones;
+  }
+}
+
+async function testCommSnoopAndBufferFraming(wsPort, tPort) {
+  const name = 'comm_snoop_buf';
+  console.log(`[ RUN      ] e2e-live.${name}`);
+  const snoopRel = 'data/e2e_comm_snoop.lpc';
+  const snoopFile = writeTempMudlibFile(snoopRel, [
+    'nosave object u1, u2, u3;',
+    'void reg(int idx, object u) {',
+    '  if (idx == 1) u1 = u; else if (idx == 2) u2 = u; else if (idx == 3) u3 = u;',
+    '}',
+    'string test_cycles() {',
+    '  object b1 = new("/data/e2e_comm_snoop");',
+    '  snoop(u1, u2);',
+    '  exec(b1, u1);',
+    '  exec(u1, u2);',
+    '  object self_s = query_snoop(u1);',
+    '  if (!self_s) tell_object(u1, "|NO_SELF_CYCLE|");',
+    '  object b2 = new("/data/e2e_comm_snoop");',
+    '  snoop(b1, u1);',
+    '  snoop(u1, u3);',
+    '  exec(b2, b1);',
+    '  exec(b1, u3);',
+    '  object two_s = query_snoop(b1);',
+    '  if (!two_s) tell_object(b1, "|NO_TWO_CYCLE|");',
+    '  if (u2 && !interactive(u2)) destruct(u2);',
+    '  if (u3 && !interactive(u3)) destruct(u3);',
+    '  return sprintf("self=%O,two=%O", self_s, two_s);',
+    '}',
+    '',
+  ].join('\n'));
+  const t1 = await connectTcp(tPort);
+  const t2 = await connectTcp(tPort);
+  const t3 = await connectTcp(tPort);
+  const t4 = await connectTcp(tPort);
+  try {
+    await waitFor(() => t1.buf.includes('> '), 15000, 'snoop t1 banner');
+    await waitFor(() => t2.buf.includes('> '), 15000, 'snoop t2 banner');
+    await waitFor(() => t3.buf.includes('> '), 15000, 'snoop t3 banner');
+    await waitFor(() => t4.buf.includes('> '), 15000, 'snoop t4 banner');
+
+    t1.write('eval load_object("/data/e2e_comm_snoop")->reg(1, this_player()); write("|U1|"); return 0\r\n');
+    await waitFor(() => t1.buf.includes('|U1|'), 10000, 'reg u1');
+    t2.write('eval load_object("/data/e2e_comm_snoop")->reg(2, this_player()); write("|U2|"); return 0\r\n');
+    await waitFor(() => t2.buf.includes('|U2|'), 10000, 'reg u2');
+    t3.write('eval load_object("/data/e2e_comm_snoop")->reg(3, this_player()); write("|U3|"); return 0\r\n');
+    await waitFor(() => t3.buf.includes('|U3|'), 10000, 'reg u3');
+
+    const cyc = await evalWs(
+      wsPort,
+      'eval write("|CYC=" + load_object("/data/e2e_comm_snoop")->test_cycles() + "|"); return 0',
+      '|CYC=', 15000);
+    if (!cyc.includes('|CYC=self=0,two=0|')) {
+      return record(name, false, 'exec left snoop cycle behind: ' + cyc.slice(-200));
+    }
+    await waitFor(() => t2.buf.includes('|NO_SELF_CYCLE|'), 5000, 'NO_SELF_CYCLE');
+    await waitFor(() => t3.buf.includes('|NO_TWO_CYCLE|'), 5000, 'NO_TWO_CYCLE');
+
+    // Backspace floor must not erase across prior newline in a multi-line burst.
+    t4.clear();
+    t4.write('eval write("|L1|"); return 0\r\n\x7f\x7f\x7f\x7feval write("|L2|"); return 0\r\n');
+    await waitFor(() => t4.buf.includes('|L1|') && t4.buf.includes('|L2|'), 10000, 'backspace floor L1+L2');
+
+    // Overlong telnet line with split \r / \n discards cleanly without corrupting next line.
+    t4.clear();
+    t4.write('a'.repeat(2500) + '\r');
+    await sleep(60);
+    t4.write('\neval write("|AFTER_LONG|"); return 0\r\n');
+    await waitFor(() => t4.buf.includes('|AFTER_LONG|'), 10000, 'AFTER_LONG');
+
+    // Overlong chunk while SINGLE_CHAR (get_char) active delivers single char cleanly.
+    t4.clear();
+    t4.write('eval get_char("cb"); write("|GC_LONG|"); return 0\r\n');
+    await waitFor(() => t4.buf.includes('|GC_LONG|'), 10000, 'GC_LONG');
+    t4.clear();
+    t4.write('q' + 'z'.repeat(2500));
+    await sleep(80);
+    t4.write('\r\neval write("|AFTER_GC_LONG|"); return 0\r\n');
+    await waitFor(() => t4.buf.includes('|AFTER_GC_LONG|'), 10000, 'AFTER_GC_LONG');
+
+    record(name, true);
+  } finally {
+    t1.destroy();
+    t2.destroy();
+    t3.destroy();
+    t4.destroy();
+    await evalWs(
+      wsPort,
+      'eval foreach (object u in objects((: inherits("/data/e2e_comm_snoop", $1) || base_name($1) == "/data/e2e_comm_snoop" :))) destruct(u); ' +
+      'write("|DEL|"); return 0',
+      '|DEL|', 15000).catch(() => {});
+    removeTempFile(snoopFile);
+  }
+}
+
+async function testCommApplyCacheAndAsciiPort(wsPort) {
+  const name = 'comm_cache_ascii';
+  console.log(`[ RUN      ] e2e-live.${name}`);
+  const tPort = telnetPort();
+  const cacheRel = 'data/e2e_comm_cache.lpc';
+  const recompRel = 'data/e2e_comm_recomp.lpc';
+  const baseRel = 'data/e2e_comm_base.lpc';
+  const shRel = 'data/e2e_comm_shadow.lpc';
+
+  const cacheFile = writeTempMudlibFile(cacheRel, [
+    'int pi_calls = 0, wp_calls = 0;',
+    'string *seen = ({});',
+    'void arm_exec(object u) { exec(this_object(), u); }',
+    'int process_input(string s) {',
+    '  pi_calls++;',
+    '  if (pi_calls == 1) error("pi_boom");',
+    '  seen += ({ s });',
+    '  return 1;',
+    '}',
+    'void write_prompt() {',
+    '  wp_calls++;',
+    '  if (wp_calls == 1) error("wp_boom");',
+    '  receive("|WP=" + wp_calls + "|");',
+    '}',
+    'string query_state() { return sprintf("%d:%d:%s", pi_calls, wp_calls, implode(seen, ",")); }',
+    '',
+  ].join('\n'));
+
+  const recompFile = writeTempMudlibFile(recompRel, [
+    'void arm_exec(object u) { exec(this_object(), u); }',
+    '',
+  ].join('\n'));
+
+  const baseFile = writeTempMudlibFile(baseRel, [
+    'void arm_exec(object u) { exec(this_object(), u); }',
+    '',
+  ].join('\n'));
+
+  const asciiRel = 'data/e2e_comm_ascii_probe.lpc';
+  const asciiFile = writeTempMudlibFile(asciiRel, [
+    'void arm_exec(object u) { exec(this_object(), u); }',
+    'void process_input(string s) { receive("|PI=" + s + "|"); }',
+    '',
+  ].join('\n'));
+
+  const shFile = writeTempMudlibFile(shRel, [
+    'string *sh = ({});',
+    'void go(object b) { shadow(b, 1); }',
+    'int process_input(string s) { sh += ({ s }); return 1; }',
+    'string query_sh() { return implode(sh, ","); }',
+    '',
+  ].join('\n'));
+
+  const t1 = await connectTcp(tPort);
+  const t2 = await connectTcp(tPort);
+  const t3 = await connectTcp(tPort);
+  let asciiSec = null;
+  let asciiSock = null;
+  try {
+    await waitFor(() => t1.buf.includes('> '), 15000, 'cache t1 banner');
+    await waitFor(() => t2.buf.includes('> '), 15000, 'recomp t2 banner');
+    await waitFor(() => t3.buf.includes('> '), 15000, 'shadow t3 banner');
+
+    // 1. process_input()/write_prompt() throwing an error keeps flags armed.
+    t1.clear();
+    t1.write('eval load_object("/data/e2e_comm_cache")->arm_exec(this_player()); write("|CE|"); return 0\r\n');
+    await waitFor(() => t1.buf.includes('|CE|'), 10000, 'CE exec');
+    await sleep(50);
+    t1.write('cmd1\r\n');
+    await sleep(80);
+    t1.write('cmd2\r\n');
+    await waitFor(() => t1.buf.includes('|WP=2|'), 5000, 'WP=2 after cmd2');
+    const cstate = await evalWs(
+      wsPort,
+      'eval write("|CS=" + load_object("/data/e2e_comm_cache")->query_state() + "|"); return 0',
+      '|CS=', 15000);
+    if (!cstate.includes('|CS=2:2:cmd2|')) {
+      return record(name, false, 'apply error dropped HAS_* flags: ' + cstate.slice(-200));
+    }
+
+    // 2. recompile_object() re-arms cleared apply cache.
+    t2.write('eval load_object("/data/e2e_comm_recomp")->arm_exec(this_player()); write("|RE|"); return 0\r\n');
+    await waitFor(() => t2.buf.includes('|RE|'), 10000, 'RE exec');
+    t2.write('clear_cache_cmd\r\n');
+    await sleep(60);
+    writeTempMudlibFile(recompRel, [
+      'string *seen = ({});',
+      'void arm_exec(object u) { exec(this_object(), u); }',
+      'int process_input(string s) { seen += ({ s }); return 1; }',
+      'string query_seen() { return implode(seen, ","); }',
+      '',
+    ].join('\n'));
+    const rc = await evalWs(
+      wsPort,
+      'eval write(sprintf("|RC=%d|", recompile_object(find_object("/data/e2e_comm_recomp")))); return 0',
+      '|RC=', 15000);
+    if (!rc.includes('|RC=1|')) {
+      return record(name, false, 'recompile_object failed: ' + rc.slice(-200));
+    }
+    t2.write('after_recomp\r\n');
+    await sleep(60);
+    const seenOut = await evalWs(
+      wsPort,
+      'eval write("|RS=" + load_object("/data/e2e_comm_recomp")->query_seen() + "|"); return 0',
+      '|RS=', 15000);
+    if (!seenOut.includes('|RS=after_recomp|')) {
+      return record(name, false, 'recompile_object did not re-arm apply cache: ' + seenOut.slice(-200));
+    }
+
+    // 3. shadow() re-arms cleared apply cache.
+    t3.write('eval load_object("/data/e2e_comm_base")->arm_exec(this_player()); write("|SE|"); return 0\r\n');
+    await waitFor(() => t3.buf.includes('|SE|'), 10000, 'SE exec');
+    t3.write('clear_cache_cmd\r\n');
+    await sleep(60);
+    await evalWs(
+      wsPort,
+      'eval load_object("/data/e2e_comm_shadow")->go(find_object("/data/e2e_comm_base")); write("|SH_ON|"); return 0',
+      '|SH_ON|', 15000);
+    t3.write('after_shadow\r\n');
+    await sleep(60);
+    const shOut = await evalWs(
+      wsPort,
+      'eval write("|SS=" + load_object("/data/e2e_comm_base")->query_sh() + "|"); return 0',
+      '|SS=', 15000);
+    if (!shOut.includes('|SS=after_shadow|')) {
+      return record(name, false, 'shadow() did not re-arm apply cache: ' + shOut.slice(-200));
+    }
+
+    // 4. PORT_TYPE_ASCII multi-line CRLF + overlong (> 3000 B) skip on secondary driver.
+    const ctrlPort = await freePort();
+    const secWsPort = await freePort();
+    const asciiPort = await freePort();
+    asciiSec = await spawnDriverWithOverrides({
+      'port number': ctrlPort,
+      'external_port_2': `websocket ${secWsPort}`,
+      'external_port_3': `ascii ${asciiPort}`,
+    });
+    asciiSock = await connectTcp(asciiPort);
+    await waitFor(() => asciiSock.buf.includes('> '), 15000, 'ascii banner');
+    await evalWs(
+      secWsPort,
+      'eval foreach (object u in users()) if (u != this_player()) load_object("/data/e2e_comm_ascii_probe")->arm_exec(u); write("|AE|"); return 0',
+      '|AE|', 15000);
+    asciiSock.clear();
+    asciiSock.write('line1\r\nline2\r\n');
+    await waitFor(
+      () => asciiSock.buf.includes('|PI=line1|') && asciiSock.buf.includes('|PI=line2|'),
+      10000, 'ASCII multi-line PI line1+line2');
+    asciiSock.clear();
+    asciiSock.write('x'.repeat(3000) + '\r\nline3\r\n');
+    await waitFor(() => asciiSock.buf.includes('|PI=line3|'), 10000, 'ASCII overlong skip PI line3');
+
+    record(name, true);
+  } finally {
+    if (asciiSock) asciiSock.destroy();
+    if (asciiSec) asciiSec.stop();
+    t1.destroy();
+    t2.destroy();
+    t3.destroy();
+    await evalWs(
+      wsPort,
+      'eval foreach (string p in ({ "/data/e2e_comm_cache", "/data/e2e_comm_recomp", "/data/e2e_comm_base", "/data/e2e_comm_shadow", "/data/e2e_comm_ascii_probe" })) { ' +
+      'object o = find_object(p); if (o) destruct(o); } write("|DEL|"); return 0',
+      '|DEL|', 15000).catch(() => {});
+    removeTempFile(cacheFile);
+    removeTempFile(recompFile);
+    removeTempFile(baseFile);
+    removeTempFile(shFile);
+    removeTempFile(asciiFile);
+  }
+}
+
 async function main() {
   if (!fs.existsSync(driverPath)) {
     console.error('driver not found: ' + driverPath);
     process.exit(2);
   }
   const wsPort = plainWsPort();
+  const tPort = telnetPort();
   const driver = spawn(driverPath, [configRel], {
     cwd: suiteDir, stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -314,6 +793,12 @@ async function main() {
   driver.stderr.on('data', (d) => { log += d; });
   const cleanup = () => {
     try { driver.kill('SIGKILL'); } catch (_) {}
+    for (const p of extraDrivers) {
+      try { p.kill('SIGKILL'); } catch (_) {}
+    }
+    for (const f of tempPaths) {
+      try { fs.rmSync(f, { force: true }); } catch (_) {}
+    }
     // `eval` writes this scratch file into the mudlib; leaving it makes
     // testsuite/format.sh --check flag it.
     try { fs.rmSync(path.join(suiteDir, 'tmp_eval_file.c'), { force: true }); } catch (_) {}
@@ -334,6 +819,9 @@ async function main() {
     if (!only || only === 'utf8') await testUtf8SplitReads(wsPort);
     if (!only || only === 'async') await testAsyncNestedCallbacks(wsPort);
     if (!only || only === 'charmode') await testRemoveCharmodeLinemode();
+    if (!only || only === 'comm_input') await testCommInputCharmodeNoEcho(wsPort, tPort);
+    if (!only || only === 'comm_snoop_buf') await testCommSnoopAndBufferFraming(wsPort, tPort);
+    if (!only || only === 'comm_cache_ascii') await testCommApplyCacheAndAsciiPort(wsPort);
   } catch (e) {
     record('harness', false, e.message);
   }
