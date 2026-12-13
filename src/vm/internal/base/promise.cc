@@ -1141,11 +1141,9 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
 
   /* Three ways the owner can invalidate the parked frame: destruction,
    * recompile_object() (bumps prog_generation), and replace_program()
-   * (swaps ob->prog to an inherited program and rewrites the variable
-   * block WITHOUT bumping the generation -- the pointer comparison against
-   * the OWNER's parked-time program is what catches it; note replace_program
-   * can make ob->prog equal coro->prog, the defining program, which is why
-   * that must not be the thing compared). Resuming past any of these would
+   * (bumps prog_generation and swaps ob->prog to an inherited program; the
+   * pointer comparison against the OWNER's parked-time program catches
+   * any stale frame as well). Resuming past any of these would
    * run old bytecode with a stale variable_index_offset against the new
    * block: a Debug "Illegal variable access" abort, or silent wrong-global
    * reads in release. */

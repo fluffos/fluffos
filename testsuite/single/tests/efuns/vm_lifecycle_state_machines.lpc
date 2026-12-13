@@ -598,13 +598,12 @@ void do_tests() {
     test_hooks_state_machines();
     test_recompile_and_reset_state_machine();
     test_async_cancel_hides_internal_awaiting();
+    start_replace_program_state_machine();
   };
   if (err) {
     cleanup_sync_resources();
     error(err);
   }
-
-  start_replace_program_state_machine();
 
   EXPECT_LATCH("vm_sm call_out string");
   call_out("co_string_cb", 0.1, ({ "alpha", ([ "k": 42 ]) }), "beta");

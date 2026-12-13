@@ -1144,18 +1144,21 @@ int recompile_object(object_t* target) {
     // replacing right now, so void it.
     cancel_pending_replace_program(ob);
 
-    g_recompile_state.active_old_vars = ob->variables;
-    g_recompile_state.active_old_n = old_n;
-    g_recompile_state.active_prev_prog = ob->prog;
+    svalue_t* old_vars = ob->variables;
+    program_t* prev_prog = ob->prog;
+    svalue_t* new_vars = allocate_object_variables(new_n);
 
     reference_prog(new_prog, "recompile_object");
     ob->prog = new_prog;
+    g_recompile_state.active_prev_prog = prev_prog;
     ob->prog_generation++;
+    ob->variables = new_vars;
+    g_recompile_state.active_old_vars = old_vars;
+    g_recompile_state.active_old_n = old_n;
     // Re-resolve this object's named local-function pointers against the new
     // program now, before its __INIT (or anything else) can evaluate a
     // reference and mint a second pointer for the same function.
     refresh_named_funps(ob);
-    ob->variables = allocate_object_variables(new_n);
     tot_alloc_object_size +=
         ((new_n ? new_n : 1) - (old_n ? old_n : 1)) * static_cast<int>(sizeof(svalue_t));
 

@@ -371,8 +371,10 @@ void call_out(pending_call_t* cop) {
       DBG_CALLOUT("  func: <timer>\n");
       break;
     case CallOutKind::StringApply:
-      DBG_CALLOUT("  func: %s\n", cop->function.s);
-      ret = call.safe_apply(cop->function.s, cop->ob, ORIGIN_INTERNAL);
+      if (cop->function.s) {
+        DBG_CALLOUT("  func: %s\n", cop->function.s);
+        ret = call.safe_apply(cop->function.s, cop->ob, ORIGIN_INTERNAL);
+      }
       break;
     case CallOutKind::Funptr:
       DBG_CALLOUT("  func: <function>\n");

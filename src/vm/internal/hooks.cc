@@ -373,8 +373,11 @@ class ParkedArgs {
     if (next) {
       next->prev = prev;
     }
-    for (svalue_t& sv : items_) {
-      free_svalue(&sv, "ParkedArgs");
+    try {
+      for (svalue_t& sv : items_) {
+        free_svalue(&sv, "ParkedArgs");
+      }
+    } catch (...) {
     }
   }
 
@@ -385,14 +388,21 @@ class ParkedArgs {
 
   svalue_t* restore(const char* tag) {
     int const n = static_cast<int>(items_.size());
+    if (n == 0) {
+      return nullptr;
+    }
+    CHECK_STACK_OVERFLOW(n);
     for (int i = 0; i < n; i++) {
       svalue_t sv = items_[i];
       items_[i] = const0;
-      DEFER { free_svalue(&sv, tag); };
-      push_svalue(&sv);
+      if (sv.type == T_OBJECT && sv.u.ob && (sv.u.ob->flags & O_DESTRUCTED)) {
+        free_object(&sv.u.ob, tag);
+        sv = const0;
+      }
+      *++sp = sv;
     }
     items_.clear();
-    return n > 0 ? sp - n + 1 : nullptr;
+    return sp - n + 1;
   }
 };
 
@@ -404,7 +414,6 @@ struct AroundFrame {
   AroundFrame* prev = nullptr;
   AroundPhase phase = AroundPhase::BeforeProceed;
   object_t* target = nullptr;
-  vm::Value target_guard;
   const char* fn = nullptr;
   const char* origin = nullptr;
   int num_arg = 0;
@@ -433,8 +442,11 @@ struct AroundFrameScope {
   }
   ~AroundFrameScope() {
     g_around_top = frame->prev;
-    for (auto& sv : frame->saved_args) {
-      free_svalue(&sv, "hook around saved");
+    try {
+      for (auto& sv : frame->saved_args) {
+        free_svalue(&sv, "hook around saved");
+      }
+    } catch (...) {
     }
   }
   AroundFrameScope(const AroundFrameScope&) = delete;
@@ -2077,7 +2089,6 @@ bool hook_dispatch_function_around(object_t* target, const char* fn, const char*
     AroundFrame frame;
     frame.phase = AroundPhase::BeforeProceed;
     frame.target = target;
-    frame.target_guard = vm::Value::addref(target);
     frame.fn = fn;
     frame.origin = origin;
     frame.num_arg = num_arg;
@@ -2114,7 +2125,7 @@ bool hook_dispatch_function_around(object_t* target, const char* fn, const char*
          * repeat its side effects. End the call as it ended unhooked: with the
          * body's error if it raised one, otherwise with its result. */
         if (frame.phase == AroundPhase::Raised) {
-          std::string const msg = frame.body_error;
+          std::string const msg = std::move(frame.body_error);
           error("%s", msg.empty() ? "hook_proceed: the hooked function raised an error.\n"
                                   : msg.c_str() + (msg[0] == '*' ? 1 : 0));
         }
@@ -2653,8 +2664,9 @@ vm::Value f_hook_proceed(vm::EfunArgs& f, std::optional<array_t*> replacement_ar
    * original caller, which is where an unhooked call would have raised it. */
   error_context_t econ;
   save_context(&econ);
-  push_control_stack(FRAME_CATCH);
+  assign_svalue(&catch_value, &const1);
   try {
+    push_control_stack(FRAME_CATCH);
     for (auto& v : use_args) {
       push_svalue(v.get());
       v = vm::Value();
