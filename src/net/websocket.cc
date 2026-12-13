@@ -57,14 +57,13 @@ void schedule_vhost_reap(struct lws_context* ctx) {
   }
   if (!ctx_it->second.reap_ev) {
     ctx_it->second.reap_ev = evtimer_new(ctx_it->second.base, reap_retired_vhosts, ctx);
-    if (ctx_it->second.port) {
-      ctx_it->second.port->ev_lws_reap = ctx_it->second.reap_ev;
-    }
   }
   if (ctx_it->second.reap_ev) {
     struct timeval zero_sec = {0, 0};
     evtimer_del(ctx_it->second.reap_ev);
-    evtimer_add(ctx_it->second.reap_ev, &zero_sec);
+    if (evtimer_add(ctx_it->second.reap_ev, &zero_sec) != 0) {
+      lwsl_err("schedule_vhost_reap: evtimer_add failed\n");
+    }
   }
 }
 
@@ -254,7 +253,6 @@ struct lws_context* init_websocket_context(event_base* base, port_def_t* port) {
 
   port->lws_vhost_name = "default";
   port->lws_tls_generation = 0;
-  port->ev_lws_reap = nullptr;
   g_ws_contexts[context] = WsContextLifecycle{base, port, nullptr};
   if (struct lws_vhost* def_vh = lws_get_vhost_by_name(context, "default")) {
     g_ws_vhosts[def_vh].context = context;
@@ -330,15 +328,11 @@ void close_websocket_context(struct lws_context* context) {
       event_free(ctx_it->second.reap_ev);
       ctx_it->second.reap_ev = nullptr;
     }
-    if (ctx_it->second.port) {
-      ctx_it->second.port->ev_lws_reap = nullptr;
-    }
     g_ws_contexts.erase(ctx_it);
   }
   if (auto* port = static_cast<port_def_t*>(lws_context_user(context))) {
     port->lws_vhost_name.clear();
     port->lws_tls_generation = 0;
-    port->ev_lws_reap = nullptr;
   }
   lws_context_destroy(context);
 }

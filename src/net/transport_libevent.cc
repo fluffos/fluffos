@@ -25,7 +25,9 @@
 #include <event2/util.h>      // for evutil_closesocket, etc
 #include <openssl/err.h>      // for ERR_clear_error
 #include <openssl/ssl.h>      // for SSL_write, SSL_shutdown, SSL_get_error
+#include <algorithm>          // for std::min
 #include <cstring>            // for memcpy
+#include <limits>             // for std::numeric_limits
 // Network stuff
 #ifndef _WIN32
 #include <netdb.h>        // for addrinfo, freeaddrinfo, etc
@@ -182,23 +184,27 @@ class SocketTransport final : public LibeventTransportBase {
   }
 
   void on_attached() override {
-    if (!ip_->ev_buffer || conn_closing(ip_)) {
+    // Keep ip valid across LPC in get_user_data() and never read ip_/this
+    // afterward because closing the connection destructs this Transport.
+    InteractiveScope const scope;
+    interactive_t* const ip = ip_;
+    if (!ip || !ip->ev_buffer || conn_closing(ip)) {
       return;
     }
-    if (bufferevent_enable(ip_->ev_buffer, EV_READ) != 0) {
+    if (bufferevent_enable(ip->ev_buffer, EV_READ) != 0) {
       debug_message("SocketTransport::on_attached: bufferevent_enable failed.\n");
     }
-    while (!conn_closing(ip_) && ip_->ev_buffer) {
-      auto* input = bufferevent_get_input(ip_->ev_buffer);
+    while (!conn_closing(ip) && ip->ev_buffer) {
+      auto* input = bufferevent_get_input(ip->ev_buffer);
       size_t const before = evbuffer_get_length(input);
       if (before == 0) {
         break;
       }
-      get_user_data(ip_);
-      if (conn_closing(ip_) || !ip_->ev_buffer) {
+      get_user_data(ip);
+      if (conn_closing(ip) || !ip->ev_buffer) {
         break;
       }
-      if (evbuffer_get_length(bufferevent_get_input(ip_->ev_buffer)) >= before) {
+      if (evbuffer_get_length(bufferevent_get_input(ip->ev_buffer)) >= before) {
         break;
       }
     }
@@ -213,17 +219,21 @@ class SocketTransport final : public LibeventTransportBase {
         // SSL_write/SSL_shutdown during Accepting or after fatal SSL errors.
         if (ip_->tls_state == TlsState::Open) {
           auto* output = bufferevent_get_output(ip_->ev_buffer);
-          auto len = evbuffer_get_length(output);
+          size_t const len = evbuffer_get_length(output);
+          size_t const chunk =
+              std::min(len, static_cast<size_t>(std::numeric_limits<int>::max()));
           bool ssl_fatal = false;
-          if (len > 0) {
+          if (chunk > 0) {
             evbuffer_freeze(output, 1);
-            auto* data = evbuffer_pullup(output, static_cast<ev_ssize_t>(len));
+            auto* data = evbuffer_pullup(output, static_cast<ev_ssize_t>(chunk));
             if (data) {
               ERR_clear_error();
-              auto wrote = SSL_write(ip_->ssl, data, static_cast<int>(len));
+              auto wrote = SSL_write(ip_->ssl, data, static_cast<int>(chunk));
               evbuffer_unfreeze(output, 1);
               if (wrote > 0) {
-                evbuffer_drain(output, static_cast<size_t>(wrote));
+                if (evbuffer_drain(output, static_cast<size_t>(wrote)) != 0) {
+                  ssl_fatal = true;
+                }
               } else {
                 int const err = SSL_get_error(ip_->ssl, wrote);
                 if (err == SSL_ERROR_SSL || err == SSL_ERROR_SYSCALL) {

@@ -515,7 +515,7 @@ async function testRemoveCharmodeLinemode() {
   record(name, true);
 }
 
-async function testWsStateMachines(wsPort, wssInfo) {
+async function testWsStateMachines(wsPort, wssInfo, driverPid) {
   const name = 'ws_state';
   console.log(`[ RUN      ] e2e-live.${name}`);
   const probeRel = 'data/e2e_ws_probe.lpc';
@@ -551,7 +551,9 @@ async function testWsStateMachines(wsPort, wssInfo) {
       wsA.sendText('look\n');
       await sleep(100);
       wsA.sock.resume();
-      await waitFor(() => wsA.closed && wsA.text.includes('|DRAIN_END|'), 20000, 'wsA draining flush');
+      await waitFor(
+        () => wsA.closed && wsA.raw.includes(Buffer.from('|DRAIN_END|')),
+        20000, 'wsA draining flush');
       if (wsA.closeCode !== 1000 || wsA.raw.length <= 3900000) {
         return record(name, false, `drain closeCode=${wsA.closeCode} len=${wsA.raw.length}`);
       }
@@ -572,6 +574,13 @@ async function testWsStateMachines(wsPort, wssInfo) {
       wsB.resetText();
 
       const readCpuMs = async () => {
+        if (process.platform === 'linux') {
+          const stat = fs.readFileSync(`/proc/${driverPid}/stat`, 'utf8');
+          const rparen = stat.lastIndexOf(') ');
+          const fields = stat.slice(rparen + 2).trim().split(/\s+/);
+          const ticks = parseInt(fields[11], 10) + parseInt(fields[12], 10);
+          return ticks * 10;
+        }
         const out = await evalWs(
           wsPort,
           'eval mapping r = rusage(); write(sprintf("|RU=%d|", r["utime"] + r["stime"])); return 0',
@@ -675,6 +684,20 @@ async function testTlsLifecycleAndPreLogon(wsPort, tlsPort) {
       return record(name, false, 'failed to attach net:tls hook');
     }
 
+    // Ensure any closing connection from earlier tests has drained before PreLogon probe.
+    const ucDeadline = Date.now() + 10000;
+    for (;;) {
+      const waitUc = await evalWs(
+        wsPort,
+        'eval write(sprintf("|UC=%d|", load_object("/data/e2e_tls_probe")->user_count())); return 0',
+        '|UC=', 15000);
+      if (waitUc.includes('|UC=1|')) break;
+      if (Date.now() > ucDeadline) {
+        return record(name, false, 'stale sessions did not drain before PreLogon probe: ' + waitUc.slice(-200));
+      }
+      await sleep(25);
+    }
+
     // 1. Stalled PreLogon TLS connection must stay invisible to users().
     rawPre = await connectTcp(tlsPort);
     await sleep(200);
@@ -725,8 +748,18 @@ async function testTlsLifecycleAndPreLogon(wsPort, tlsPort) {
     });
 
     tlsSock = await new Promise((resolve, reject) => {
-      const s = tls.connect({ host: '127.0.0.1', port: relayPort, rejectUnauthorized: false }, () => resolve(s));
-      s.on('error', reject);
+      const s = tls.connect({ host: '127.0.0.1', port: relayPort, rejectUnauthorized: false }, () => {
+        clearTimeout(to);
+        resolve(s);
+      });
+      const to = setTimeout(() => {
+        s.destroy();
+        reject(new Error('tls.connect timeout'));
+      }, 15000);
+      s.on('error', (err) => {
+        clearTimeout(to);
+        reject(err);
+      });
     });
     tlsSock.on('error', () => {});
     let tlsBanner = '';
@@ -969,14 +1002,16 @@ async function testTelnetStateMachinesAndConfigGates(wsPort, tPort, mainDriverLo
 
     // 4. Config gates enable msp : 0, enable mxp : 0, enable mssp : 0 on secondary driver.
     const gatePort = await freePort();
-    const sec = await spawnDriverWithOverrides({
-      'port number': gatePort,
-      'enable msp': 0,
-      'enable mxp': 0,
-      'enable mssp': 0,
-    });
-    const t4 = await connectTcp(gatePort);
+    let sec = null;
+    let t4 = null;
     try {
+      sec = await spawnDriverWithOverrides({
+        'port number': gatePort,
+        'enable msp': 0,
+        'enable mxp': 0,
+        'enable mssp': 0,
+      });
+      t4 = await connectTcp(gatePort);
       await waitFor(() => t4.buf.includes('> '), 15000, 't4 banner');
       await sleep(50);
       t4.clear();
@@ -994,8 +1029,8 @@ async function testTelnetStateMachinesAndConfigGates(wsPort, tPort, mainDriverLo
         return record(name, false, 'disabled MSP/MXP/MSSP leaked enabled response');
       }
     } finally {
-      t4.destroy();
-      sec.stop();
+      if (t4) t4.destroy();
+      if (sec) sec.stop();
     }
 
     record(name, true);
@@ -1019,7 +1054,10 @@ async function main() {
   let log = '';
   driver.stdout.on('data', (d) => { log += d; });
   driver.stderr.on('data', (d) => { log += d; });
+  let cleaned = false;
   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     try { driver.kill('SIGKILL'); } catch (_) {}
     for (const p of extraDrivers) {
       try { p.kill('SIGKILL'); } catch (_) {}
@@ -1032,6 +1070,8 @@ async function main() {
     try { fs.rmSync(path.join(suiteDir, 'tmp_eval_file.c'), { force: true }); } catch (_) {}
   };
   process.on('exit', cleanup);
+  process.on('SIGINT', () => { cleanup(); process.exit(1); });
+  process.on('SIGTERM', () => { cleanup(); process.exit(1); });
 
   const t0 = Date.now();
   while (!log.includes('Initializations complete')) {
@@ -1047,7 +1087,7 @@ async function main() {
     if (!only || only === 'utf8') await testUtf8SplitReads(wsPort);
     if (!only || only === 'async') await testAsyncNestedCallbacks(wsPort);
     if (!only || only === 'charmode') await testRemoveCharmodeLinemode();
-    if (!only || only === 'ws_state') await testWsStateMachines(wsPort, wssInfo);
+    if (!only || only === 'ws_state') await testWsStateMachines(wsPort, wssInfo, driver.pid);
     if (!only || only === 'tls_lifecycle') await testTlsLifecycleAndPreLogon(wsPort, tlsPortNum);
     if (!only || only === 'telnet_state') {
       await testTelnetStateMachinesAndConfigGates(wsPort, tPort, () => log);

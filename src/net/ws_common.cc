@@ -120,6 +120,9 @@ int ws_handle_established(struct lws* wsi, ws_session* pss,
 }
 
 void ws_handle_closed(ws_session* pss) {
+  if (!pss) {
+    return;
+  }
   pss->state = WsSessionState::Closed;
   auto* ip = pss->user;
   if (ip) {
@@ -257,7 +260,12 @@ void ws_flush_prelogon_rx(struct lws* wsi) {
   std::string pending;
   if (len > 0) {
     pending.resize(len);
-    evbuffer_remove(pss->prelogon_rx, pending.data(), len);
+    ev_ssize_t const got = evbuffer_remove(pss->prelogon_rx, pending.data(), len);
+    if (got <= 0) {
+      pending.clear();
+    } else if (static_cast<size_t>(got) < len) {
+      pending.resize(static_cast<size_t>(got));
+    }
   }
   evbuffer_free(pss->prelogon_rx);
   pss->prelogon_rx = nullptr;

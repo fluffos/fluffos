@@ -542,7 +542,9 @@ static inline void on_telnet_subnegotiation(unsigned char cmd, const char* buf, 
       }
       // We need to make sure the string will be NULL-termed.
       char* str = new_string(size, "telnet gmcp");
-      memcpy(str, buf, size);
+      if (size > 0 && buf) {
+        memcpy(str, buf, size);
+      }
       str[size] = '\0';
 
       push_malloced_string(str);
@@ -556,7 +558,9 @@ static inline void on_telnet_subnegotiation(unsigned char cmd, const char* buf, 
       }
       // We need to make sure the string will be NULL-termed.
       char* str = new_string(size, "telnet msdp");
-      memcpy(str, buf, size);
+      if (size > 0 && buf) {
+        memcpy(str, buf, size);
+      }
       str[size] = '\0';
 
       push_malloced_string(str);

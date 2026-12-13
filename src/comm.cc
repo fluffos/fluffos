@@ -91,15 +91,6 @@ void comm_run_scheduled_command(interactive_t* ip) {
 // Called upon user, when he's finished negotiations , and ready to logon
 void on_user_logon(interactive_t* user) {
   if (conn_closing(user)) {
-    /* Closed before its logon ran (conn_close() on a PreLogon connection):
-     * the transport is gone, no object was ever attached, and ip holds no
-     * object reference. This event is the last holder of ip. */
-    if (user->telnet != nullptr) {
-      telnet_free(user->telnet);
-      user->telnet = nullptr;
-    }
-    user_del(user);
-    FREE(user);
     return;
   }
 

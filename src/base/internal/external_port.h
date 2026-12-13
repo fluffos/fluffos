@@ -12,8 +12,6 @@
 
 #include <string>
 
-struct event;
-
 enum PORT_TYPE {
   PORT_TYPE_UNDEFINED = 0,
   PORT_TYPE_TELNET = 1,
@@ -38,7 +36,6 @@ struct port_def_t {
   // Current adopt vhost ("default" at boot; "tls-N" after sys_reload_tls()).
   std::string lws_vhost_name;
   int lws_tls_generation;
-  struct event* ev_lws_reap;
   // ssl context
   SSL_CTX* ssl;
   std::string tls_cert;
