@@ -70,6 +70,11 @@ void do_tests() {
   ASSERT2(stringp(res) && strlen(res) > 0, "sqlite3_open failure returns error string");
   ASSERT_EQ(before_status, db_status());
 
+  // 2b. Unknown DB type returns an explicit error string rather than silent 0.
+  res = db_connect("", "", "", 99999);
+  ASSERT2(stringp(res) && strlen(res) > 0, "unknown DB type returns error string");
+  ASSERT_EQ(before_status, db_status());
+
   // 3. Re-entrant db_connect() burst inside valid_write forcing RESIZE(db_conn_list)
   // used to trigger ASan heap-use-after-free in f_db_connect() because it passed
   // &(db->c) into db->type->connect() before growing db_conn_list!

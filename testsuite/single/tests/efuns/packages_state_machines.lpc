@@ -367,6 +367,8 @@ void test_add_action_state_machines() {
     "  add_action(\"do_rem_bad\", \"smrembad\");\n"
     "  add_action(\"do_dest_bad\", \"smdestbad\");\n"
     "  add_action(\"do_outer_other\", \"smother\");\n"
+    "  add_action(\"do_nested_outer\", \"smnested\");\n"
+    "  add_action(\"do_kill_outer\", \"smkillouter\");\n"
     "  RESTORETP;\n"
     "}\n"
     "void set_victim(object v) { victim = v; }\n"
@@ -386,6 +388,14 @@ void test_add_action_state_machines() {
     "int do_dest_bad(string arg) { destruct(this_object()); return 0; }\n"
     "int do_outer_other(string arg) {\n"
     "  if (victim) victim->run_rem();\n"
+    "  return 0;\n"
+    "}\n"
+    "int do_kill_outer(string arg) {\n"
+    "  remove_action(\"do_nested_outer\", \"smnested\");\n"
+    "  return 1;\n"
+    "}\n"
+    "int do_nested_outer(string arg) {\n"
+    "  command(\"smkillouter\");\n"
     "  return 0;\n"
     "}\n"
     "int run(string c) { return command(c); }\n"
@@ -425,9 +435,13 @@ void test_add_action_state_machines() {
   ASSERT_EQ(0, a->run("smother"));
 
   // 2d. remove_action() returning 1 succeeds; returning 0 errors cleanly.
+  // Nested command() removing outer verb on the SAME command_giver must
+  // also flag outer frames so returning 0 throws cleanly instead of UAF.
   ASSERT(a->run("smremok") > 0);
   err = catch(a->run("smrembad"));
   ASSERT2(stringp(err) && strsrch(err, "remove_action()") != -1, "illegal remove_action caught");
+  err = catch(a->run("smnested"));
+  ASSERT2(stringp(err) && strsrch(err, "remove_action()") != -1, "nested remove_action caught");
 
   // 2e. Self-destruct returning 0 used to UAF s->ob->obname / illegal_sentence_ob->obname.
   // Test via a helper holding the action on victim:
@@ -558,8 +572,13 @@ async void run_external_state_tests() {
       return 1;
     });
     run_res = 0;
-    catch(run_res = probe_dead->go_run());
+    err = catch(run_res = probe_dead->go_run());
     master()->set_valid_socket_probe(0);
+    if (err) {
+      if (probe_dead) destruct(probe_dead);
+      destruct(runner);
+      error(err);
+    }
     if (arrayp(run_res) && sizeof(run_res) == 3) {
       if (typeof(run_res[2]) == "promise") {
         acatch { await run_res[2]; };
@@ -619,28 +638,37 @@ void test_ed_state_machines() {
     clone_ed->start_ed(doc);
     clone_ed->cmd("h");
     ASSERT_EQ(-2, clone_ed->mode());
-    master()->set_ed_save_probe(function(object who) {
-      if (who) {
-        ASSERT2(!in_edit(who), "O_IN_EDIT already cleared before get_save_file_name");
-      }
-    });
-    destruct(clone_ed);
+    mixed ed_err = catch {
+      master()->set_ed_save_probe(function(object who) {
+        if (who) {
+          ASSERT2(!in_edit(who), "O_IN_EDIT already cleared before get_save_file_name");
+        }
+      });
+      destruct(clone_ed);
+    };
     master()->set_ed_save_probe(0);
+    if (ed_err) {
+      if (clone_ed) destruct(clone_ed);
+      error(ed_err);
+    }
     assert_check_memory("ed destruct during HelpMore", "data/pkg_sm");
   }
 
   // 5c. Destructing object mid-valid_read in ed_start() must not leak buf or leave O_IN_EDIT.
   {
     object clone_ed = clone_object(SM_DIR + "/ed_worker.lpc");
-    master()->set_valid_read_probe(function(string file, object ob, string func) {
-      if (ob && base_name(ob) == SM_DIR + "/ed_worker" && func == "ed_start") {
-        destruct(ob);
-      }
-      return 1;
-    });
-    catch(clone_ed->start_ed(doc));
+    mixed ed_err = catch {
+      master()->set_valid_read_probe(function(string file, object ob, string func) {
+        if (ob && base_name(ob) == SM_DIR + "/ed_worker" && func == "ed_start") {
+          destruct(ob);
+        }
+        return 1;
+      });
+      catch(clone_ed->start_ed(doc));
+    };
     master()->set_valid_read_probe(0);
     if (clone_ed) destruct(clone_ed);
+    if (ed_err) error(ed_err);
     assert_check_memory("ed start destruct during valid_read", "data/pkg_sm");
   }
 
@@ -648,16 +676,19 @@ void test_ed_state_machines() {
   {
     object clone_ed = clone_object(SM_DIR + "/ed_worker.lpc");
     clone_ed->start_ed(doc);
-    master()->set_valid_write_probe(function(string file, mixed ob, string func) {
-      if (objectp(ob) && base_name(ob) == SM_DIR + "/ed_worker" && func == "ed_start") {
-        destruct(ob);
-      }
-      return 1;
-    });
-    catch(clone_ed->cmd("w " + SM_DIR + "/ed_out.txt"));
+    mixed ed_err = catch {
+      master()->set_valid_write_probe(function(string file, mixed ob, string func) {
+        if (objectp(ob) && base_name(ob) == SM_DIR + "/ed_worker" && func == "ed_start") {
+          destruct(ob);
+        }
+        return 1;
+      });
+      catch(clone_ed->cmd("w " + SM_DIR + "/ed_out.txt"));
+    };
     master()->set_valid_write_probe(0);
     if (clone_ed) destruct(clone_ed);
     rm(SM_DIR + "/ed_out.txt");
+    if (ed_err) error(ed_err);
     assert_check_memory("ed cmd w destruct during valid_write", "data/pkg_sm");
   }
 

@@ -832,6 +832,7 @@ static void free_parse_globals() {
   for (i = 0; i < num_objects; i++) {
     if (loaded_objects[i]) {
       free_object(&loaded_objects[i], "free_parse_globals");
+      loaded_objects[i] = nullptr;
     }
   }
   num_objects = 0;
@@ -1478,6 +1479,7 @@ static void load_objects() {
   }
   for (i = 0; i < num_objects; i++) {
     free_object(&loaded_objects[i], "load_objects");
+    loaded_objects[i] = nullptr;
   }
   /* Step 3: */
   num_objects = 0;
@@ -3739,7 +3741,6 @@ void f_parse_add_rule(vm::EfunArgs&, vm::StringArg verb_name, vm::StringArg rule
   int weight;
 
   rule = rule_arg.c_str();
-  verb = SHARED_STRING(verb_name.sv());
   verb_entry = nullptr;
   handler = current_object;
   if (!handler || (handler->flags & O_DESTRUCTED) || !(handler->pinfo)) {
@@ -3754,6 +3755,7 @@ void f_parse_add_rule(vm::EfunArgs&, vm::StringArg verb_name, vm::StringArg rule
   if ((handler->flags & O_DESTRUCTED) || !(handler->pinfo)) {
     return;
   }
+  verb = SHARED_STRING(verb_name.sv());
 
   /* Create the rule */
   make_rule(rule, tokens, &weight);

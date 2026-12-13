@@ -81,6 +81,7 @@
 #include <cstddef>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "packages/core/file.h"
 #include "packages/core/regexp.h"
@@ -237,14 +238,26 @@ struct EdEntryGuard {
   ed_buffer_t* prev_buf;
   object_t* prev_editor;
   unsigned char prev_regexp_user;
+#ifndef OLD_ED
+  outbuffer_t prev_results;
+#endif
   EdEntryGuard()
       : prev_buf(current_ed_buffer),
         prev_editor(current_editor),
-        prev_regexp_user(regexp_user) {}
+        prev_regexp_user(regexp_user)
+#ifndef OLD_ED
+        ,
+        prev_results(std::move(current_ed_results))
+#endif
+  {
+  }
   ~EdEntryGuard() noexcept {
     current_ed_buffer = prev_buf;
     current_editor = prev_editor;
     regexp_user = prev_regexp_user;
+#ifndef OLD_ED
+    current_ed_results = std::move(prev_results);
+#endif
   }
   EdEntryGuard(const EdEntryGuard&) = delete;
   EdEntryGuard& operator=(const EdEntryGuard&) = delete;
@@ -271,7 +284,7 @@ struct EdApplyGuard {
     current_editor = saved_editor;
     regexp_user = saved_regexp_user;
     std::memcpy(inlin, saved_inlin, sizeof(inlin));
-    inptr = (saved_inptr_off >= 0 && saved_inptr_off <= ED_MAXLINE)
+    inptr = (saved_inptr_off >= 0 && saved_inptr_off < ED_MAXLINE)
                 ? (inlin + saved_inptr_off)
                 : nullptr;
   }
@@ -2933,7 +2946,7 @@ void save_ed_buffer(object_t* who) {
       if (*fname == '/') {
         fname++;
       }
-      dowrite(1, P_LASTLN, fname, 0);
+      (void)dowrite(1, P_LASTLN, fname, 0);
     }
   }
   free_ed_buffer(who);
@@ -3596,7 +3609,7 @@ void object_save_ed_buffer(object_t* ob) {
     if (*fname == '/') {
       fname++;
     }
-    dowrite(1, P_LASTLN, fname, 0);
+    (void)dowrite(1, P_LASTLN, fname, 0);
   }
   current_ed_buffer = buf;
   current_editor = ob;

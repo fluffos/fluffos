@@ -171,8 +171,12 @@ static db_defn_t SQLite3 = {
     NULL,      SQLite3_cleanup, NULL,          SQLite3_errormsg};
 #endif
 
+static char* no_db_errormsg(dbconn_t* /*c*/) {
+  return string_copy("Unknown database type", "no_db_errormsg");
+}
+
 static db_defn_t no_db = {"None",  nullptr, nullptr, nullptr, nullptr,
-                          nullptr, nullptr, nullptr, nullptr, nullptr};
+                          nullptr, nullptr, nullptr, nullptr, no_db_errormsg};
 
 /* valid_database
  *
@@ -319,36 +323,28 @@ vm::Value f_db_connect(vm::EfunArgs&, vm::StringArg host_arg, vm::StringArg data
 
   db_defn_t* defn = &no_db;
   switch (type) {
-    default:
-      break;
-#ifdef USE_MSQL
-#if USE_MSQL - 0
+#if defined(USE_MSQL) && (USE_MSQL - 0)
     case USE_MSQL:
-#endif
       defn = &msql;
       break;
 #endif
-#ifdef USE_MYSQL
-#if USE_MYSQL - 0
+#if defined(USE_MYSQL) && (USE_MYSQL - 0)
     case USE_MYSQL:
-#endif
       defn = &mysql;
       break;
 #endif
-#ifdef USE_SQLITE3
-#if USE_SQLITE3 - 0
+#if defined(USE_SQLITE3) && (USE_SQLITE3 - 0)
     case USE_SQLITE3:
-#endif
       defn = &SQLite3;
       break;
 #endif
-#ifdef USE_POSTGRES
-#if USE_POSTGRES - 0
+#if defined(USE_POSTGRES) && (USE_POSTGRES - 0)
     case USE_POSTGRES:
-#endif
       defn = &postgres;
       break;
 #endif
+    default:
+      break;
   }
 
   // Connect into a stack-local dbconn_t BEFORE claiming a slot in
@@ -657,7 +653,9 @@ static char* MySQL_errormsg(dbconn_t* c) {
   if (*(c->mysql.errormsg)) {
     return string_copy(c->mysql.errormsg, "MySQL_errormsg:1");
   }
-
+  if (!c->mysql.handle) {
+    return string_copy("MySQL connection failed", "MySQL_errormsg:null");
+  }
   return string_copy(mysql_error(c->mysql.handle), "MySQL_errormsg:2");
 }
 
@@ -806,11 +804,16 @@ static array_t* MySQL_fetch(dbconn_t* c, int row) {
 static int MySQL_connect(dbconn_t* c, const char* host, const char* database, const char* username,
                          const char* password) {
   int ret;
-  MYSQL* tmp;
-
-  tmp = (MYSQL*)DMALLOC(sizeof(MYSQL), TAG_DB, "MySQL_connect");
-  tmp = mysql_init(tmp);
+  MYSQL* raw = (MYSQL*)DMALLOC(sizeof(MYSQL), TAG_DB, "MySQL_connect");
+  MYSQL* tmp = mysql_init(raw);
   *(c->mysql.errormsg) = 0;
+  if (!tmp) {
+    FREE(raw);
+    c->mysql.handle = nullptr;
+    strncpy(c->mysql.errormsg, "mysql_init failed", sizeof(c->mysql.errormsg) - 1);
+    c->mysql.errormsg[sizeof(c->mysql.errormsg) - 1] = 0;
+    return 0;
+  }
   c->mysql.handle = mysql_real_connect(tmp, host, username, password, database, 0, nullptr, 0);
   // c->mysql.handle = mysql_connect(tmp, host, username, password);
   if (!c->mysql.handle) {

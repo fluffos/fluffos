@@ -68,7 +68,8 @@ static void notify_no_command() {
     ip->default_err_message.s = nullptr;
 
     save_command_giver(command_giver);
-    vm::CallResult v = vm::Call().call(fn->u.fp);
+    vm::CallResult v = fn.is(T_FUNCTION) ? vm::Call().call(fn->u.fp)
+                                         : vm::CallResult(vm::CallResult::kNotFound);
     restore_command_giver();
 
     if (v.is(T_STRING) && command_giver && !(command_giver->flags & O_DESTRUCTED) &&
@@ -447,8 +448,7 @@ static int user_parser(char* buff) {
      * be freed/destructed before the callback returns.
      */
     object_t* const action_ob = s->ob;
-    vm::Value action_ob_guard = action_ob ? vm::Value::addref(action_ob) : vm::Value();
-    std::string const action_obname = action_ob ? action_ob->obname : "<none>";
+    vm::Value action_ob_guard = vm::Value::addref(action_ob);
 
     if (!(s->flags & V_FUNCTION) && s->function.s[0] == APPLY___INIT_SPECIAL_CHAR) {
       error("Illegal function name.\n");
@@ -470,7 +470,7 @@ static int user_parser(char* buff) {
     vm::CallResult ret(vm::CallResult::kNotFound);
     if (s->flags & V_FUNCTION) {
       ret = call.call(s->function.f);
-    } else {
+    } else if (action_ob) {
       ret = call.apply(s->function.s, action_ob, where);
     }
     /* s may be dangling at this point */
@@ -544,7 +544,8 @@ static int user_parser(char* buff) {
           error(
               "Illegal to move or destruct an object (/%s) defining actions "
               "from a verb function(%s) in object(/%s) which returns zero.\n",
-              cmd_scope.frame.illegal_obname.c_str(), user_verb, action_obname.c_str());
+              cmd_scope.frame.illegal_obname.c_str(), user_verb,
+              (action_ob && action_ob->obname) ? action_ob->obname : "<none>");
           break;
       }
     }
@@ -691,7 +692,6 @@ static int remove_action(svalue_t* act, const char* verb) {
           if (f->cmd_giver == ob && f->in_action) {
             f->illegal_action = 1;
             f->illegal_obname = current_object ? current_object->obname : "<none>";
-            break;
           }
         }
         return 1;
@@ -735,7 +735,6 @@ void remove_sent(object_t* ob, object_t* user) {
         if (f->cmd_giver == user && f->in_action) {
           f->illegal_action = 2;
           f->illegal_obname = ob ? ob->obname : "<none>";
-          break;
         }
       }
     } else {
