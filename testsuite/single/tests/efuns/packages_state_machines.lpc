@@ -1,0 +1,694 @@
+// Regression tests for explicit state machines and re-entrancy/lifetime
+// fixes across Stage 4 packages: parser, add_action, sprintf, external, ed.
+
+#define SM_DIR "/data/pkg_sm"
+
+void assert_check_memory(string label, string own_prefix) {
+#if efun_defined(check_memory)
+  string rep = check_memory();
+  ASSERT2(stringp(rep), label + ": check_memory returned string");
+  ASSERT2(strsrch(rep, "Bad ref") == -1, label + ": unexpected Bad ref: " + rep);
+  if (strlen(rep) > 0) {
+    foreach (string line in explode(rep, "\n")) {
+      if (!strlen(line)) {
+        continue;
+      }
+      if (strsrch(line, " is dangling.") != -1) {
+        if (strlen(own_prefix) > 0 && strsrch(line, own_prefix) != -1) {
+          ASSERT2(0, label + ": own object dangling: " + line);
+        }
+        continue;
+      }
+      if (strsrch(line, "Bad ref") != -1 || strsrch(line, "WARNING:") != -1 ||
+        strsrch(line, "unaccounted") != -1 || strsrch(line, "orphan") != -1 ||
+        strsrch(line, "Found allocated") != -1) {
+        ASSERT2(0, label + ": check_memory warning: " + line);
+      }
+    }
+  }
+#endif
+}
+
+object write_and_load(string path, string src) {
+  rm(path);
+  ASSERT2(write_file(path, src), "write_file " + path);
+  return load_object(path);
+}
+
+void cleanup_dir() {
+  mixed *entries;
+  entries = get_dir(SM_DIR + "/");
+  if (arrayp(entries)) {
+    foreach (string f in entries) {
+      object ob;
+      if (f == "." || f == "..") {
+        continue;
+      }
+      ob = find_object(SM_DIR + "/" + f);
+      if (ob) {
+        destruct(ob);
+      }
+      rm(SM_DIR + "/" + f);
+    }
+  }
+  rmdir(SM_DIR);
+}
+
+/* --- 1. packages/parser -------------------------------------------------- */
+
+#ifdef __PACKAGE_PARSER__
+void test_parser_state_machines() {
+  string item_p = SM_DIR + "/p_item.lpc";
+  string room_p = SM_DIR + "/p_room.lpc";
+  string handler_p = SM_DIR + "/p_handler.lpc";
+  string die_p = SM_DIR + "/p_die.lpc";
+  object room, actor, item, extra, die_ob, nick_ob;
+  mixed err, res;
+
+  // Room + actor + item fixtures.
+  room = write_and_load(room_p,
+    "void create() { parse_init(); }\n"
+    "int inventory_visible() { return 1; }\n"
+    "int inventory_accessible() { return 1; }\n"
+    "void init_extra() {\n"
+    "  object o = clone_object(\"" + SM_DIR + "/p_item.lpc\");\n"
+    "  o->set_mode(\"normal\");\n"
+    "  destruct(o);\n"
+    "}\n"
+  );
+
+  item = write_and_load(item_p,
+    "string mode = \"normal\";\n"
+    "string id_word = \"orb\";\n"
+    "void create() { parse_init(); }\n"
+    "void set_mode(string m) { mode = m; }\n"
+    "void set_id(string s) { id_word = s; }\n"
+    "string *parse_command_id_list() {\n"
+    "  if (mode == \"refresh_in_id\") {\n"
+    "    id_word = \"gem\";\n"
+    "    parse_refresh();\n"
+    "    mode = \"normal\";\n"
+    "  } else if (mode == \"recurse_in_id\") {\n"
+    "    parse_sentence(\"smprobe orb\");\n"
+    "  } else if (mode == \"dest_in_id\") {\n"
+    "    destruct(this_object());\n"
+    "  }\n"
+    "  return ({ id_word });\n"
+    "}\n"
+    "string *parse_command_plural_id_list() { return ({ id_word + \"s\" }); }\n"
+    "string *parse_command_adjectiv_id_list() { return ({ \"blue\" }); }\n"
+    "int direct_smprobe_obj() { return 1; }\n"
+    "int direct_smtail_obj() { return 1; }\n"
+    "int inventory_visible() {\n"
+    "  if (mode == \"dest_in_vis\") destruct(this_object());\n"
+    "  return 1;\n"
+    "}\n"
+    "int inventory_accessible() { return 1; }\n"
+    "void move_to(object dest) { move_object(dest); }\n"
+  );
+
+  handler_p = SM_DIR + "/p_handler.lpc";
+  actor = write_and_load(handler_p,
+    "int do_ran = 0;\n"
+    "int tail_ran = 0;\n"
+    "string last_cmd = \"\";\n"
+    "int check_mem_in_can = 0;\n"
+    "int can_fail = 0;\n"
+    "int init_in_can = 0;\n"
+    "int recurse_in_can = 0;\n"
+    "int tail_in_do = 0;\n"
+    "string last_rec_err = \"\";\n"
+    "object extra_ob;\n"
+    "void create() {\n"
+    "  parse_init();\n"
+    "  parse_add_rule(\"smprobe\", \"OBJ\");\n"
+    "  parse_add_rule(\"smtail\", \"OBJ\");\n"
+    "  parse_add_rule(\"smnope\", \"OBJ\");\n"
+    "}\n"
+    "void reset_flags() {\n"
+    "  do_ran = 0; tail_ran = 0; check_mem_in_can = 0; can_fail = 0;\n"
+    "  init_in_can = 0; recurse_in_can = 0; tail_in_do = 0;\n"
+    "  last_rec_err = \"\";\n"
+    "}\n"
+    "string query_rec_err() { return last_rec_err; }\n"
+    "void set_flags(int cm, int ic, int rc, int td, object eo) {\n"
+    "  check_mem_in_can = cm; init_in_can = ic; recurse_in_can = rc;\n"
+    "  tail_in_do = td; extra_ob = eo;\n"
+    "}\n"
+    "int can_smprobe_obj(object ob) {\n"
+    "  if (init_in_can && extra_ob) extra_ob->do_init();\n"
+    "  if (recurse_in_can) {\n"
+    "    mixed rerr = catch(parse_sentence(\"smtail \" + \"orb\", 0, ({ ob })));\n"
+    "    if (stringp(rerr)) last_rec_err = rerr;\n"
+    "  }\n"
+    "#if efun_defined(check_memory)\n"
+    "  if (check_mem_in_can) {\n"
+    "    string r = check_memory();\n"
+    "    ASSERT2(strsrch(r, \"Bad ref\") == -1, \"mid-parse can check_memory: \" + r);\n"
+    "  }\n"
+    "#endif\n"
+    "  return !can_fail;\n"
+    "}\n"
+    "int do_smprobe_obj(object ob) {\n"
+    "  do_ran++;\n"
+    "  last_cmd = ob ? ob->parse_command_id_list()[0] : \"\";\n"
+    "#if efun_defined(check_memory)\n"
+    "  if (check_mem_in_can) {\n"
+    "    string r = check_memory();\n"
+    "    ASSERT2(strsrch(r, \"Bad ref\") == -1, \"mid-parse do check_memory: \" + r);\n"
+    "  }\n"
+    "#endif\n"
+    "  if (tail_in_do && ob) {\n"
+    "    ASSERT_EQ(1, parse_sentence(\"smtail \" + last_cmd, 0, ({ ob })));\n"
+    "  }\n"
+    "  return 1;\n"
+    "}\n"
+    "int can_smtail_obj(object ob) { return 1; }\n"
+    "int do_smtail_obj(object ob) { tail_ran++; return 1; }\n"
+    "int can_smnope_obj(object ob) { error(\"boom inside can_smnope\"); }\n"
+    "int query_do_ran() { return do_ran; }\n"
+    "int query_tail_ran() { return tail_ran; }\n"
+    "string query_last_cmd() { return last_cmd; }\n"
+    "mixed run_sent(string s, mixed env, mapping nicks) {\n"
+    "  if (env || nicks) return parse_sentence(s, 0, env, nicks);\n"
+    "  return parse_sentence(s);\n"
+    "}\n"
+    "mixed run_my(string s, int flag) { return parse_my_rules(this_object(), s, flag); }\n"
+    "void move_to(object dest) { move_object(dest); }\n"
+  );
+
+  extra = write_and_load(SM_DIR + "/p_extra.lpc",
+    "void do_init() { parse_init(); }\n"
+  );
+
+  // Move actor and item into room cleanly before running parser tests from actor.
+  destruct(item);
+  item = write_and_load(item_p,
+    "string mode = \"normal\";\n"
+    "string id_word = \"orb\";\n"
+    "string rec_err = \"\";\n"
+    "void create() { parse_init(); }\n"
+    "void set_mode(string m) { mode = m; }\n"
+    "void set_id(string s) { id_word = s; }\n"
+    "void trigger_refresh() { parse_refresh(); }\n"
+    "string query_rec_err() { return rec_err; }\n"
+    "string *parse_command_id_list() {\n"
+    "  if (mode == \"refresh_in_id\") {\n"
+    "    id_word = \"ruby\";\n"
+    "    parse_refresh();\n"
+    "    mode = \"normal\";\n"
+    "  } else if (mode == \"recurse_in_id\") {\n"
+    "    mode = \"normal\";\n"
+    "    mixed e = catch(parse_sentence(\"smprobe orb\"));\n"
+    "    if (stringp(e)) rec_err = e;\n"
+    "  } else if (mode == \"dest_in_id\") {\n"
+    "    destruct(this_object());\n"
+    "  }\n"
+    "  return ({ id_word });\n"
+    "}\n"
+    "string *parse_command_plural_id_list() { return ({ id_word + \"s\" }); }\n"
+    "string *parse_command_adjectiv_id_list() { return ({ \"blue\" }); }\n"
+    "int direct_smprobe_obj() { return 1; }\n"
+    "int direct_smtail_obj() { return 1; }\n"
+    "int direct_smnope_obj() { return 1; }\n"
+    "int inventory_visible() {\n"
+    "  if (mode == \"dest_in_vis\") destruct(this_object());\n"
+    "  return 1;\n"
+    "}\n"
+    "int inventory_accessible() { return 1; }\n"
+    "void move_to(object dest) { move_object(dest); }\n"
+  );
+  item->move_to(room);
+  actor->move_to(room);
+
+  actor->reset_flags();
+  ASSERT_EQ(1, actor->run_sent("smprobe blue orb", 0, 0));
+  ASSERT_EQ(1, actor->query_do_ran());
+  // Transition Cached -> Stale via parse_refresh(). Previously parser_mark()
+  // skipped Stale objects (PI_SETUP cleared) causing check_memory() Bad ref.
+  item->set_id("gem");
+  item->trigger_refresh();
+  assert_check_memory("parser Stale check_memory", "data/pkg_sm");
+
+  // Stale item must re-interrogate to "gem" and stop matching "orb".
+  res = actor->run_sent("smprobe orb", 0, 0);
+  ASSERT_EQ(0, intp(res) && res == 1);
+  ASSERT_EQ(1, actor->run_sent("smprobe gem", 0, 0));
+  ASSERT_EQ(2, actor->query_do_ran());
+  assert_check_memory("parser after re-interrogation", "data/pkg_sm");
+
+  // 1b. parse_refresh() triggered MID-INTERROGATION (Interrogating -> Stale)
+  // must NOT be overwritten to Cached at end of interrogate_object().
+  destruct(item);
+  item = clone_object(item_p);
+  item->set_mode("refresh_in_id");
+  item->move_to(room);
+  ASSERT_EQ(1, actor->run_sent("smprobe ruby", 0, 0));
+  // Because it went Interrogating -> Stale during apply, next parse refreshes cleanly:
+  item->set_id("opal");
+  ASSERT_EQ(1, actor->run_sent("smprobe opal", 0, 0));
+  destruct(item);
+
+  // 1c. Self-destruct during interrogate_object (both parse_command_id_list and inventory_visible).
+  item = clone_object(item_p);
+  item->set_mode("dest_in_id");
+  item->move_to(room);
+  catch(actor->run_sent("smprobe orb", 0, 0));
+  ASSERT2(!item, "item destructed during parse_command_id_list");
+  assert_check_memory("parser dest_in_id", "data/pkg_sm");
+
+  item = clone_object(item_p);
+  item->set_mode("dest_in_vis");
+  item->move_to(room);
+  catch(actor->run_sent("smprobe orb", 0, 0));
+  ASSERT2(!item, "item destructed during inventory_visible");
+  assert_check_memory("parser dest_in_vis", "data/pkg_sm");
+
+  // 1d. Recursive parse_sentence() inside parse_command_id_list and inside can_* must error cleanly.
+  item = clone_object(item_p);
+  item->set_mode("recurse_in_id");
+  item->move_to(room);
+  actor->run_sent("smprobe orb", 0, 0);
+  err = item->query_rec_err();
+  ASSERT2(
+    stringp(err) && strsrch(err, "recursively") != -1,
+    "recursive parse in Loading rejected: " + err
+  );
+  assert_check_memory("parser recursive Loading unwind", "data/pkg_sm");
+
+  item->set_mode("normal");
+  item->trigger_refresh();
+  actor->reset_flags();
+  actor->set_flags(0, 0, 1, 0, 0);
+  actor->run_sent("smprobe orb", 0, 0);
+  err = actor->query_rec_err();
+  ASSERT2(
+    stringp(err) && strsrch(err, "recursively") != -1,
+    "recursive parse in can_* rejected: " + err
+  );
+  assert_check_memory("parser recursive Parsing unwind", "data/pkg_sm");
+
+  // 1e. parse_init() on extra inside can_*, mid-parse check_memory(), and tail-recursive do_*!
+  actor->reset_flags();
+  actor->set_flags(1, 1, 0, 1, extra);
+  ASSERT_EQ(1, actor->run_sent("smprobe orb", 0, 0));
+  ASSERT_EQ(1, actor->query_do_ran());
+  ASSERT_EQ(1, actor->query_tail_ran());
+  assert_check_memory("parser tail-recursive do_* + mid check_memory", "data/pkg_sm");
+
+  // 1f. parse_my_rules(..., 0) returns wildcard args without leaking best_result,
+  // parse_my_rules(..., 1) dispatches cleanly, and can_* throw unwinds cleanly with zero leaks.
+  actor->reset_flags();
+  actor->set_flags(0, 0, 0, 0, 0);
+  res = actor->run_my("smprobe orb", 0);
+  ASSERT2(arrayp(res), "parse_my_rules(..., 0) returns arg array: " + save_variable(res));
+  assert_check_memory("parser parse_my_rules flag 0", "data/pkg_sm");
+
+  ASSERT_EQ(1, actor->run_my("smprobe orb", 1));
+  assert_check_memory("parser parse_my_rules flag 1", "data/pkg_sm");
+
+  res = 0;
+  err = catch(res = actor->run_my("smnope orb", 1));
+  ASSERT2(
+    (stringp(err) && strsrch(err, "boom inside can_smnope") != -1) || (!intp(res) || res != 1),
+    "can_* throw unwind cleanly rejects without leaking"
+  );
+  assert_check_memory("parser can_* throw unwind", "data/pkg_sm");
+
+  // 1g. f_parse_add_rule() when livings_are_remote() destructs the handler.
+  die_ob = write_and_load(die_p,
+    "void create() {\n"
+    "  parse_init();\n"
+    "  parse_add_rule(\"smdie\", \"OBJ\");\n"
+    "}\n"
+    "int livings_are_remote() {\n"
+    "  destruct(this_object());\n"
+    "  return 1;\n"
+    "}\n"
+  );
+  ASSERT2(!die_ob || !objectp(die_ob), "handler destructed during parse_add_rule");
+  assert_check_memory("parser handler destruct in parse_add_rule", "data/pkg_sm");
+
+  // 1h. Error unwind inside parse_sentence with explicit parse_env + parse_nicks.
+  nick_ob = clone_object(item_p);
+  nick_ob->set_mode("dest_in_id");
+  err = catch(actor->run_sent("smprobe foo", ({ room, nick_ob }), ([ "foo": nick_ob ])));
+  if (nick_ob) {
+    destruct(nick_ob);
+  }
+  destruct(item);
+  destruct(extra);
+  destruct(actor);
+  destruct(room);
+  assert_check_memory("parser final cleanup", "data/pkg_sm");
+}
+#endif
+
+/* --- 2. packages/core/add_action ---------------------------------------- */
+
+#ifndef __NO_ADD_ACTION__
+void test_add_action_state_machines() {
+  object a, b, helper;
+  mixed err;
+
+  a = write_and_load(SM_DIR + "/act_a.lpc",
+    "string inner_q = \"\";\n"
+    "string after_inner_q = \"\";\n"
+    "string outer_on_throw_q = \"\";\n"
+    "object victim;\n"
+    "void create() {\n"
+    "  object tp;\n"
+    "  SAVETP;\n"
+    "  enable_commands();\n"
+    "  add_action(\"do_throw\", \"smthrow\");\n"
+    "  add_action(\"do_outer\", \"smouter\");\n"
+    "  add_action(\"do_inner\", \"sminner\");\n"
+    "  add_action(\"do_rem_ok\", \"smremok\");\n"
+    "  add_action(\"do_rem_bad\", \"smrembad\");\n"
+    "  add_action(\"do_dest_bad\", \"smdestbad\");\n"
+    "  add_action(\"do_outer_other\", \"smother\");\n"
+    "  RESTORETP;\n"
+    "}\n"
+    "void set_victim(object v) { victim = v; }\n"
+    "int do_throw(string arg) { error(\"boom action\"); }\n"
+    "int do_inner(string arg) { inner_q = query_verb(); return 1; }\n"
+    "int do_outer(string arg) {\n"
+    "  string outer1 = query_verb();\n"
+    "  ASSERT_EQ(\"smouter\", outer1);\n"
+    "  command(\"sminner\");\n"
+    "  after_inner_q = query_verb();\n"
+    "  catch(command(\"smthrow\"));\n"
+    "  outer_on_throw_q = query_verb();\n"
+    "  return 1;\n"
+    "}\n"
+    "int do_rem_ok(string arg) { remove_action(\"do_rem_ok\", \"smremok\"); return 1; }\n"
+    "int do_rem_bad(string arg) { remove_action(\"do_rem_bad\", \"smrembad\"); return 0; }\n"
+    "int do_dest_bad(string arg) { destruct(this_object()); return 0; }\n"
+    "int do_outer_other(string arg) {\n"
+    "  if (victim) victim->run_rem();\n"
+    "  return 0;\n"
+    "}\n"
+    "int run(string c) { return command(c); }\n"
+    "string q_inner() { return inner_q; }\n"
+    "string q_after() { return after_inner_q; }\n"
+    "string q_after_throw() { return outer_on_throw_q; }\n"
+  );
+
+  b = write_and_load(SM_DIR + "/act_b.lpc",
+    "void create() {\n"
+    "  object tp;\n"
+    "  SAVETP;\n"
+    "  enable_commands();\n"
+    "  add_action(\"do_b_rem\", \"smbrem\");\n"
+    "  RESTORETP;\n"
+    "}\n"
+    "int do_b_rem(string arg) { remove_action(\"do_b_rem\", \"smbrem\"); return 1; }\n"
+    "int run_rem() { return command(\"smbrem\"); }\n"
+    "void move_to(object dest) { move_object(dest); }\n"
+  );
+
+  // 2a. Throwing out of an action must clear query_verb(), not leave a dangling verb_buff pointer.
+  err = catch(a->run("smthrow"));
+  ASSERT2(stringp(err) && strsrch(err, "boom action") != -1, "throw caught");
+  ASSERT_EQ(0, query_verb());
+
+  // 2b. Nested command() must restore outer query_verb() cleanly (on both success and caught throw).
+  ASSERT(a->run("smouter") > 0);
+  ASSERT_EQ("sminner", a->q_inner());
+  ASSERT_EQ("smouter", a->q_after());
+  ASSERT_EQ("smouter", a->q_after_throw());
+  ASSERT_EQ(0, query_verb());
+
+  // 2c. Unrelated inner command on B calling remove_action() and returning 1
+  // must NOT poison outer action on A when A returns 0.
+  a->set_victim(b);
+  ASSERT_EQ(0, a->run("smother"));
+
+  // 2d. remove_action() returning 1 succeeds; returning 0 errors cleanly.
+  ASSERT(a->run("smremok") > 0);
+  err = catch(a->run("smrembad"));
+  ASSERT2(stringp(err) && strsrch(err, "remove_action()") != -1, "illegal remove_action caught");
+
+  // 2e. Self-destruct returning 0 used to UAF s->ob->obname / illegal_sentence_ob->obname.
+  // Test via a helper holding the action on victim:
+  helper = write_and_load(SM_DIR + "/act_host.lpc",
+    "void create() { object tp; SAVETP; enable_commands(); RESTORETP; }\n"
+    "int run(string c) { return command(c); }\n"
+  );
+  b->move_to(helper);
+  destruct(b);
+  b = write_and_load(SM_DIR + "/act_def.lpc",
+    "void init() { add_action(\"die_zero\", \"smdiez\"); }\n"
+    "int die_zero(string arg) { destruct(this_object()); return 0; }\n"
+    "void move_to(object dest) { move_object(dest); }\n"
+  );
+  b->move_to(helper);
+  err = catch(helper->run("smdiez"));
+  ASSERT2(stringp(err) && strsrch(err, "destruct") != -1, "self-destruct return 0 caught cleanly");
+
+  destruct(helper);
+  if (b) destruct(b);
+  destruct(a);
+  assert_check_memory("add_action state machines", "data/pkg_sm");
+}
+#endif
+
+/* --- 3. packages/core/sprintf ------------------------------------------- */
+
+void test_sprintf_array_isolation() {
+  string out;
+  mixed *iarr, *farr;
+
+  // 3a. %@O previously clobbered finfo from INFO_T_LPC to INFO_T_STRING on element 0,
+  // causing element 1+ to fail with "Incorrect argument type to %s".
+  out = sprintf("%@O", ({ 1, "two", ({ 3 }) }));
+  ASSERT2(strsrch(out, "1") != -1 && strsrch(out, "\"two\"") != -1 &&
+    strsrch(out, "sizeof() == 1") != -1,
+    "%@O across multiple elements: " + out);
+
+  // 3b. %@|Ns and %@#Ns preserve elem_fs / elem_pres across array elements.
+  out = sprintf("%@|8s", ({ "a", "b" }));
+  ASSERT_EQ(16, strlen(out));
+  out = sprintf("%@#20s", ({ "1\n2\n3\n4", "a\nb" }));
+  ASSERT2(strsrch(out, "1") != -1 && strsrch(out, "a") != -1, "%@#20s table preserved");
+
+  // 3c. Numeric coercion for %@f / %@d must NOT mutate caller array elements in place!
+  iarr = ({ 1, 2, 3 });
+  out = sprintf("%@f", iarr);
+  ASSERT_EQ("1.0000002.0000003.000000", out);
+  ASSERT_EQ("int", typeof(iarr[0]));
+  ASSERT_EQ("int", typeof(iarr[1]));
+  ASSERT_EQ("int", typeof(iarr[2]));
+  ASSERT_EQ(1, iarr[0]);
+
+  farr = ({ 1.5, 2.75 });
+  out = sprintf("%@d", farr);
+  ASSERT_EQ("12", out);
+  ASSERT_EQ("float", typeof(farr[0]));
+  ASSERT_EQ("float", typeof(farr[1]));
+}
+
+/* --- 4. packages/external ------------------------------------------------ */
+
+#ifdef __PACKAGE_EXTERNAL__
+async void run_external_state_tests() {
+  int i, h;
+  mixed err, p, r, run_res;
+  mixed *echo_slots = ({ 3, 4, 6 });
+
+  for (i = 0; i < sizeof(echo_slots); i++) {
+    int slot = echo_slots[i];
+    mixed args = (slot == 6) ? ({ "/c", "echo", "sm_ext_ok" }) : ({ "sm_ext_ok" });
+    err = catch(h = external_create(slot, args));
+    if (err || !intp(h) || h <= 0) {
+      continue;
+    }
+    external_close_stdin(h);
+    err = catch(p = external_run(h));
+    if (err || typeof(p) != "promise") {
+      external_close(h);
+      continue;
+    }
+    err = acatch { r = await p; };
+    external_close(h);
+    if (!err && arrayp(r) && sizeof(r) == 3 && strsrch(r[0], "sm_ext_ok") != -1) {
+      ASSERT_EQ(0, r[2]);
+      break;
+    }
+  }
+
+  // Test valid_socket destructing owner mid external_run() & re-allocating slot.
+  {
+    object runner = write_and_load(SM_DIR + "/ext_dest_runner.lpc",
+      "mixed go_run() {\n"
+      "  int h;\n"
+      "  mixed p, err;\n"
+      "  foreach (int slot in ({ 3, 4, 6 })) {\n"
+      "    mixed args = (slot == 6) ? ({ \"/c\", \"echo\", \"hi\" }) : ({ \"hi\" });\n"
+      "    if (!catch(h = external_create(slot, args)) && h > 0) {\n"
+      "      err = catch(p = external_run(h));\n"
+      "      return ({ h, err, p });\n"
+      "    }\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"
+      "mixed go_dead_create() {\n"
+      "  destruct(this_object());\n"
+      "  return catch(external_create(3, ({ \"x\" })));\n"
+      "}\n"
+      "mixed go_dead_start() {\n"
+      "  destruct(this_object());\n"
+      "  return external_start(3, ({ \"x\" }));\n"
+      "}\n"
+    );
+    object probe_dead;
+
+    probe_dead = clone_object(SM_DIR + "/ext_dest_runner.lpc");
+    ASSERT2(stringp(probe_dead->go_dead_create()), "destructed external_create errors");
+    probe_dead = clone_object(SM_DIR + "/ext_dest_runner.lpc");
+    p = probe_dead->go_dead_start();
+    ASSERT_EQ("promise", typeof(p));
+    ASSERT2(acatch { await p; }, "destructed external_start rejects");
+
+    probe_dead = clone_object(SM_DIR + "/ext_dest_runner.lpc");
+    master()->set_valid_socket_probe(function(object caller, string func, mixed *info) {
+      if (caller && base_name(caller) == SM_DIR + "/ext_dest_runner") {
+        destruct(caller);
+      }
+      return 1;
+    });
+    run_res = 0;
+    catch(run_res = probe_dead->go_run());
+    master()->set_valid_socket_probe(0);
+    if (arrayp(run_res) && sizeof(run_res) == 3) {
+      if (typeof(run_res[2]) == "promise") {
+        acatch { await run_res[2]; };
+      }
+      if (intp(run_res[0]) && run_res[0] > 0) {
+        catch(external_close(run_res[0]));
+      }
+    }
+    if (probe_dead) destruct(probe_dead);
+    destruct(runner);
+  }
+
+  cleanup_dir();
+  assert_check_memory("external async teardown", "data/pkg_sm");
+  RELEASE_LATCH("packages_external_state_machines");
+}
+
+void test_external_state_machines() {
+  EXPECT_LATCH("packages_external_state_machines");
+  call_out((: run_external_state_tests :), 1);
+}
+#endif
+
+/* --- 5. packages/core/ed (!OLD_ED HelpMore + lifecycle) ------------------ */
+
+#if efun_defined(ed_start)
+void test_ed_state_machines() {
+  string doc = SM_DIR + "/ed_doc.txt";
+  object ed_ob;
+
+  rm(doc);
+  write_file(doc, "alpha\nbeta\ngamma\n");
+
+  // 5a. HelpMore allocates helpout linked list; quitting OR destructing mid-HelpMore must free it cleanly.
+  ed_ob = write_and_load(SM_DIR + "/ed_worker.lpc",
+    "string start_ed(string f) { return ed_start(f); }\n"
+    "string cmd(string c) { return ed_cmd(c); }\n"
+    "int mode() { return query_ed_mode(); }\n"
+  );
+  ed_ob->start_ed(doc);
+  ed_ob->cmd("h");
+  ASSERT_EQ(-2, ed_ob->mode());
+  {
+    int guard = 0;
+    while (ed_ob->mode() == -2 && guard++ < 20) {
+      ed_ob->cmd("");
+    }
+  }
+  ASSERT_EQ(0, ed_ob->mode());
+  ed_ob->cmd("Q");
+  ASSERT_EQ(-1, ed_ob->mode());
+  assert_check_memory("ed HelpMore quit cleanup", "data/pkg_sm");
+
+  // 5b. Destructing editor object directly during HelpMore invokes object_save_ed_buffer().
+  {
+    object clone_ed = clone_object(SM_DIR + "/ed_worker.lpc");
+    clone_ed->start_ed(doc);
+    clone_ed->cmd("h");
+    ASSERT_EQ(-2, clone_ed->mode());
+    master()->set_ed_save_probe(function(object who) {
+      if (who) {
+        ASSERT2(!in_edit(who), "O_IN_EDIT already cleared before get_save_file_name");
+      }
+    });
+    destruct(clone_ed);
+    master()->set_ed_save_probe(0);
+    assert_check_memory("ed destruct during HelpMore", "data/pkg_sm");
+  }
+
+  // 5c. Destructing object mid-valid_read in ed_start() must not leak buf or leave O_IN_EDIT.
+  {
+    object clone_ed = clone_object(SM_DIR + "/ed_worker.lpc");
+    master()->set_valid_read_probe(function(string file, object ob, string func) {
+      if (ob && base_name(ob) == SM_DIR + "/ed_worker" && func == "ed_start") {
+        destruct(ob);
+      }
+      return 1;
+    });
+    catch(clone_ed->start_ed(doc));
+    master()->set_valid_read_probe(0);
+    if (clone_ed) destruct(clone_ed);
+    assert_check_memory("ed start destruct during valid_read", "data/pkg_sm");
+  }
+
+  // 5d. Destructing object mid-valid_write inside ed_cmd("w ...") must unwind cleanly without UAF.
+  {
+    object clone_ed = clone_object(SM_DIR + "/ed_worker.lpc");
+    clone_ed->start_ed(doc);
+    master()->set_valid_write_probe(function(string file, mixed ob, string func) {
+      if (objectp(ob) && base_name(ob) == SM_DIR + "/ed_worker" && func == "ed_start") {
+        destruct(ob);
+      }
+      return 1;
+    });
+    catch(clone_ed->cmd("w " + SM_DIR + "/ed_out.txt"));
+    master()->set_valid_write_probe(0);
+    if (clone_ed) destruct(clone_ed);
+    rm(SM_DIR + "/ed_out.txt");
+    assert_check_memory("ed cmd w destruct during valid_write", "data/pkg_sm");
+  }
+
+  destruct(ed_ob);
+  rm(doc);
+}
+#endif
+
+void do_tests() {
+  cleanup_dir();
+  mkdir(SM_DIR);
+
+#ifdef __PACKAGE_PARSER__
+  test_parser_state_machines();
+#endif
+
+#ifndef __NO_ADD_ACTION__
+  test_add_action_state_machines();
+#endif
+
+  test_sprintf_array_isolation();
+
+#if efun_defined(ed_start)
+  test_ed_state_machines();
+#endif
+
+#ifdef __PACKAGE_EXTERNAL__
+  test_external_state_machines();
+#else
+  cleanup_dir();
+#endif
+
+  ASSERT(1);
+}

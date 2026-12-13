@@ -1,5 +1,7 @@
 #include "base/package_api.h"
 
+#include <string>
+
 #include "packages/core/add_action.h"
 
 #ifndef NO_ADD_ACTION
@@ -11,9 +13,33 @@ object_t** hashed_living = nullptr;
 static int num_living_names;
 static int num_searches = 1;
 static int search_length = 1;
-static int illegal_sentence_action;
-static const char* last_verb;
-static object_t* illegal_sentence_ob;
+
+namespace {
+
+struct ActiveCommandFrame {
+  ActiveCommandFrame* prev = nullptr;
+  object_t* cmd_giver = nullptr;
+  const char* verb = nullptr;
+  bool in_action = false;
+  int illegal_action = 0;
+  std::string illegal_obname;
+};
+
+ActiveCommandFrame* g_active_cmd_top = nullptr;
+
+struct ActiveCommandFrameScope {
+  ActiveCommandFrame frame;
+  explicit ActiveCommandFrameScope(object_t* cg) {
+    frame.prev = g_active_cmd_top;
+    frame.cmd_giver = cg;
+    g_active_cmd_top = &frame;
+  }
+  ~ActiveCommandFrameScope() noexcept { g_active_cmd_top = frame.prev; }
+  ActiveCommandFrameScope(const ActiveCommandFrameScope&) = delete;
+  ActiveCommandFrameScope& operator=(const ActiveCommandFrameScope&) = delete;
+};
+
+}  // namespace
 
 void init_living() {
   // make sure size is power of 2.
@@ -30,48 +56,58 @@ void init_living() {
 }
 
 static void notify_no_command() {
-  union string_or_func p;
-
   if (!command_giver || !command_giver->interactive) {
     return;
   }
-  p = command_giver->interactive->default_err_message;
-  if (command_giver->interactive->iflags & NOTIFY_FAIL_FUNC) {
+  interactive_t* const ip = command_giver->interactive;
+  if (ip->iflags & NOTIFY_FAIL_FUNC) {
+    // Detach BEFORE invoking LPC so nested notify_fail(), clear_notify(),
+    // or disconnect/destruct cannot double-free p.f or clobber a replacement.
+    vm::Value fn = vm::Value::refed(ip->default_err_message.f);
+    ip->iflags &= ~NOTIFY_FAIL_FUNC;
+    ip->default_err_message.s = nullptr;
+
     save_command_giver(command_giver);
-    vm::CallResult v = vm::Call().call(p.f);
+    vm::CallResult v = vm::Call().call(fn->u.fp);
     restore_command_giver();
-    free_funp(p.f);
-    if (command_giver && command_giver->interactive) {
-      if (v.is(T_STRING)) {
-        tell_object(command_giver, v->u.string, SVALUE_STRLEN(v.get()));
-      }
-      command_giver->interactive->iflags &= ~NOTIFY_FAIL_FUNC;
-      command_giver->interactive->default_err_message.s = nullptr;
+
+    if (v.is(T_STRING) && command_giver && !(command_giver->flags & O_DESTRUCTED) &&
+        command_giver->interactive) {
+      tell_object(command_giver, v->u.string, SVALUE_STRLEN(v.get()));
     }
-  } else {
-    if (p.s) {
-      tell_object(command_giver, p.s, strlen(p.s));
-      free_string(p.s);
-      command_giver->interactive->default_err_message.s = nullptr;
-    } else {
-      auto* dfm = CONFIG_STR(__DEFAULT_FAIL_MESSAGE__);
-      tell_object(command_giver, dfm, strlen(dfm));
-    }
+    return;
   }
+
+  if (ip->default_err_message.s) {
+    const char* raw = ip->default_err_message.s;
+    ip->default_err_message.s = nullptr;
+    vm::Value msg = vm::Value::str_shared(raw);
+    free_string(raw);
+    if (command_giver && !(command_giver->flags & O_DESTRUCTED)) {
+      tell_object(command_giver, msg->u.string, SHARED_STRLEN(msg->u.string));
+    }
+    return;
+  }
+
+  auto* dfm = CONFIG_STR(__DEFAULT_FAIL_MESSAGE__);
+  tell_object(command_giver, dfm, strlen(dfm));
 }
 
 void clear_notify(object_t* ob) {
-  union string_or_func dem;
   interactive_t* ip = ob->interactive;
 
-  dem = ip->default_err_message;
   if (ip->iflags & NOTIFY_FAIL_FUNC) {
-    free_funp(dem.f);
+    funptr_t* fp = ip->default_err_message.f;
     ip->iflags &= ~NOTIFY_FAIL_FUNC;
-  } else if (dem.s) {
-    free_string(dem.s);
+    ip->default_err_message.s = nullptr;
+    if (fp) {
+      free_funp(fp);
+    }
+  } else if (ip->default_err_message.s) {
+    const char* s = ip->default_err_message.s;
+    ip->default_err_message.s = nullptr;
+    free_string(s);
   }
-  ip->default_err_message.s = nullptr;
 }
 
 static int hash_living_name(const char* str) {
@@ -318,7 +354,6 @@ static int user_parser(char* buff) {
   int length;
   const char* user_verb = nullptr;
   int where;
-  int save_illegal_sentence_action;
 
   debug(add_action, "cmd [/%s]: '%s'\n", command_giver->obname, buff);
 
@@ -347,8 +382,7 @@ static int user_parser(char* buff) {
     user_verb = buff;
   }
   /*
-   * copy user_verb into a static character buffer to be pointed to by
-   * last_verb.
+   * copy user_verb into a stack buffer to be pointed to by the active frame.
    */
   u8_strncpy(reinterpret_cast<uint8_t*>(verb_buff), reinterpret_cast<const uint8_t*>(user_verb),
              sizeof(verb_buff) - 1);
@@ -363,8 +397,7 @@ static int user_parser(char* buff) {
     }
   }
 
-  save_illegal_sentence_action = illegal_sentence_action;
-  illegal_sentence_action = 0;
+  ActiveCommandFrameScope cmd_scope(command_giver);
   for (s = command_giver->sent; s; s = s->next) {
     /* Verbs are shared strings, so their length is counted: no scan, and no
      * cap (add_action() accepts a verb of any length; MAX_VERB_BUFF only
@@ -391,15 +424,15 @@ static int user_parser(char* buff) {
       int const l2 = static_cast<int>(strnlen(verb_buff, sizeof(verb_buff)));
 
       if (verb_len < l2) {
-        last_verb = verb_buff + verb_len;
+        cmd_scope.frame.verb = verb_buff + verb_len;
       } else {
-        last_verb = "";
+        cmd_scope.frame.verb = "";
       }
     } else {
       if (!s->verb[0] || (s->flags & V_SHORT)) {
-        last_verb = verb_buff;
+        cmd_scope.frame.verb = verb_buff;
       } else {
-        last_verb = s->verb;
+        cmd_scope.frame.verb = s->verb;
       }
     }
     /*
@@ -410,8 +443,21 @@ static int user_parser(char* buff) {
     where = (current_object ? ORIGIN_EFUN : ORIGIN_DRIVER);
 
     /*
-     * Remember the object, to update moves.
+     * Remember the action object before invoking LPC: `s` (and `s->ob`) may
+     * be freed/destructed before the callback returns.
      */
+    object_t* const action_ob = s->ob;
+    vm::Value action_ob_guard = action_ob ? vm::Value::addref(action_ob) : vm::Value();
+    std::string const action_obname = action_ob ? action_ob->obname : "<none>";
+
+    if (!(s->flags & V_FUNCTION) && s->function.s[0] == APPLY___INIT_SPECIAL_CHAR) {
+      error("Illegal function name.\n");
+    }
+
+    cmd_scope.frame.illegal_action = 0;
+    cmd_scope.frame.illegal_obname.clear();
+    cmd_scope.frame.in_action = true;
+
     save_command_giver(command_giver);
     vm::Call call;
     if (s->flags & V_NOSPACE) {
@@ -425,22 +471,19 @@ static int user_parser(char* buff) {
     if (s->flags & V_FUNCTION) {
       ret = call.call(s->function.f);
     } else {
-      if (s->function.s[0] == APPLY___INIT_SPECIAL_CHAR) {
-        error("Illegal function name.\n");
-      }
-      ret = call.apply(s->function.s, s->ob, where);
+      ret = call.apply(s->function.s, action_ob, where);
     }
     /* s may be dangling at this point */
 
+    cmd_scope.frame.in_action = false;
+    cmd_scope.frame.verb = nullptr;
     restore_command_giver();
-
-    last_verb = nullptr;
 
     /* was this the right verb? */
     if (!ret) {
       /* is it still around?  Otherwise, ignore this ...
          it moved somewhere or dested itself */
-      if (s == command_giver->sent) {
+      if (!cmd_scope.frame.illegal_action && command_giver && s == command_giver->sent) {
         char buf[256];
         // s->verb is an arbitrary-length shared string; bound the format so a
         // long verb cannot overflow buf (the result is only shown via error).
@@ -478,38 +521,38 @@ static int user_parser(char* buff) {
     }
     if (ret && (ret->type != T_NUMBER || ret->u.number != 0)) {
 #ifdef PACKAGE_MUDLIB_STATS
-      if (command_giver && command_giver->interactive
+      if (command_giver && command_giver->interactive && action_ob &&
+          !(action_ob->flags & O_DESTRUCTED)
 #ifndef NO_WIZARDS
           && !(command_giver->flags & O_IS_WIZARD)
 #endif
       ) {
-        add_moves(&s->ob->stats, 1);
+        add_moves(&action_ob->stats, 1);
       }
 #endif
-      if (!illegal_sentence_action) {
-        illegal_sentence_action = save_illegal_sentence_action;
-      }
       return 1;
     }
-    if (illegal_sentence_action) {
-      switch (illegal_sentence_action) {
+    if (cmd_scope.frame.illegal_action) {
+      switch (cmd_scope.frame.illegal_action) {
         case 1:
           error(
               "Illegal to call remove_action() [caller was /%s] from a verb "
               "returning zero.\n",
-              illegal_sentence_ob->obname);
+              cmd_scope.frame.illegal_obname.c_str());
           break;
         case 2:
           error(
               "Illegal to move or destruct an object (/%s) defining actions "
               "from a verb function(%s) in object(/%s) which returns zero.\n",
-              illegal_sentence_ob->obname, user_verb, s->ob->obname);
+              cmd_scope.frame.illegal_obname.c_str(), user_verb, action_obname.c_str());
           break;
       }
     }
+    if (!command_giver || (command_giver->flags & O_DESTRUCTED)) {
+      break;
+    }
   }
   notify_no_command();
-  illegal_sentence_action = save_illegal_sentence_action;
 
   return 0;
 }
@@ -644,8 +687,13 @@ static int remove_action(svalue_t* act, const char* verb) {
       if (match) {
         *s = tmp->next;
         free_sentence(tmp);
-        illegal_sentence_action = 1;
-        illegal_sentence_ob = current_object;
+        for (ActiveCommandFrame* f = g_active_cmd_top; f; f = f->prev) {
+          if (f->cmd_giver == ob && f->in_action) {
+            f->illegal_action = 1;
+            f->illegal_obname = current_object ? current_object->obname : "<none>";
+            break;
+          }
+        }
         return 1;
       }
     }
@@ -683,8 +731,13 @@ void remove_sent(object_t* ob, object_t* user) {
       tmp = *s;
       *s = tmp->next;
       free_sentence(tmp);
-      illegal_sentence_action = 2;
-      illegal_sentence_ob = ob;
+      for (ActiveCommandFrame* f = g_active_cmd_top; f; f = f->prev) {
+        if (f->cmd_giver == user && f->in_action) {
+          f->illegal_action = 2;
+          f->illegal_obname = ob ? ob->obname : "<none>";
+          break;
+        }
+      }
     } else {
       s = &((*s)->next);
     }
@@ -810,11 +863,11 @@ void f_notify_fail(vm::EfunArgs&, vm::Arg message) {
 
 #ifdef F_QUERY_VERB
 vm::Value f_query_verb(vm::EfunArgs&) {
-  if (!last_verb) {
+  if (!g_active_cmd_top || !g_active_cmd_top->verb) {
     return 0;
   }
-  /* last_verb need not be a shared string: share a copy */
-  return vm::Value::str_make_shared(last_verb);
+  /* verb need not be a shared string: share a copy */
+  return vm::Value::str_make_shared(g_active_cmd_top->verb);
 }
 #endif
 

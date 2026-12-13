@@ -22,7 +22,10 @@
 
 #include "base/package_api.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 #include "packages/parser/parser.h"
 #include "packages/core/outbuf.h"
@@ -55,7 +58,28 @@ char* pluralize(char*);
 enum { MS_HAS_LITERALS = 1, MS_HAS_SPECIALS = 2, MS_HAS_USERS = 4 };
 static int master_state = 0;
 
-static parse_info_t* pi = nullptr;
+// Explicit parser execution lifecycle phase.
+// Idle          : outside any parse_sentence / parse_my_rules call
+// Loading       : interrogating objects and master inside load_objects()
+// Parsing       : pattern matching / can_ / direct_ / indirect_ / error formatting
+// DispatchingDo : invoking do_* after parsing has torn down its session globals
+enum class ParseSessionPhase : uint8_t {
+  Idle = 0,
+  Loading,
+  Parsing,
+  DispatchingDo,
+};
+
+static ParseSessionPhase g_parse_phase = ParseSessionPhase::Idle;
+
+struct ParsePhaseScope {
+  ParseSessionPhase prev;
+  explicit ParsePhaseScope(ParseSessionPhase next) : prev(g_parse_phase) { g_parse_phase = next; }
+  ~ParsePhaseScope() noexcept { g_parse_phase = prev; }
+  ParsePhaseScope(const ParsePhaseScope&) = delete;
+  ParsePhaseScope& operator=(const ParsePhaseScope&) = delete;
+};
+static std::vector<parse_result_t*> g_active_parse_results;
 static hash_entry_t* hash_table[HASH_SIZE];
 static special_word_t* special_table[SPECIAL_HASH_SIZE];
 static verb_t* verbs[VERB_HASH_SIZE];
@@ -144,6 +168,9 @@ static int debug_parse_verbose = 0;
 
 static void parse_rule(parse_state_t*);
 static void clear_parallel_errors(saved_error_t**);
+static void free_parser_error(parser_error_t*);
+static void free_words();
+static void free_parse_result(parse_result_t*);
 static vm::CallResult get_the_error(parser_error_t*, int);
 
 /* UTF-8 lead/continuation bytes are word bytes (issue #660): the C locale
@@ -159,7 +186,7 @@ static vm::CallResult get_the_error(parser_error_t*, int);
 #define SHARED_STRING(x) ((x)->subtype == STRING_SHARED ? (x)->u.string : findstring((x)->u.string))
 
 #define NEED_REFRESH(ob) \
-  ((ob)->pinfo && (((ob)->pinfo->flags & (PI_SETUP | PI_REFRESH)) != PI_SETUP))
+  ((ob)->pinfo && ((ob)->pinfo->cache_state != ParseCacheState::Cached))
 
 /* parse_init() - setup the object
  * parse_refresh() - refresh an object's parse data
@@ -169,43 +196,84 @@ static vm::CallResult get_the_error(parser_error_t*, int);
 
 #ifdef DEBUGMALLOC_EXTENSIONS
 static void mark_error(parser_error_t* pe) {
-  if (pe->error_type == ERR_ALLOCATED) {
+  if (pe->error_type == ERR_ALLOCATED && pe->err.str) {
     MSTR_EXTRA_REF(pe->err.str)++;
   }
 }
 
+static void mark_parallel_errors(saved_error_t* se) {
+  while (se) {
+    DO_MARK(se, TAG_PARSER);
+    mark_error(&se->err);
+    se = se->next;
+  }
+}
+
+static void mark_parse_result(parse_result_t* pr) {
+  if (!pr) {
+    return;
+  }
+  DO_MARK(pr, TAG_PARSER);
+  if (pr->ob) {
+    pr->ob->extra_ref++;
+  }
+  if (pr->parallel) {
+    mark_parallel_errors(pr->parallel);
+  }
+  for (int i = 0; i < 4; i++) {
+    if (pr->res[i].func) {
+      MSTR_EXTRA_REF(pr->res[i].func)++;
+    }
+    if (pr->res[i].args) {
+      DO_MARK(pr->res[i].args, TAG_PARSER);
+      for (int j = 0; j < pr->res[i].num; j++) {
+        mark_svalue(((svalue_t*)pr->res[i].args) + j);
+      }
+    }
+  }
+}
+
 void parser_mark_verbs() {
-  int i, j;
+  int i;
 
-  if (best_result) {
-#ifdef DEBUGMALLOC_EXTENSIONS
-    if (best_result->ob) {
-      best_result->ob->extra_ref++;
-    }
-#endif
-    if (best_result->parallel)
-    /* mark parallel errors */ {
-      ;
-    }
-
-    for (i = 0; i < 4; i++) {
-      if (best_result->res[i].func) {
-        MSTR_EXTRA_REF(best_result->res[i].func)++;
-      }
-      if (best_result->res[i].args) {
-        for (j = 0; j < best_result->res[i].num; j++) {
-          mark_svalue(((svalue_t*)best_result->res[i].args) + j);
-        }
-        /* mark best_result->res[i].args */;
-      }
-    }
-    /* mark best_result */
+  mark_parse_result(best_result);
+  for (parse_result_t* pr : g_active_parse_results) {
+    mark_parse_result(pr);
   }
 
   mark_error(&current_error_info);
   mark_error(&best_error_info);
   mark_error(&parallel_error_info);
   mark_error(&second_parallel_error_info);
+  mark_parallel_errors(parallel_errors);
+
+  if (parse_nicks) {
+    parse_nicks->extra_ref++;
+  }
+  if (parse_env) {
+    parse_env->extra_ref++;
+  }
+  for (i = 0; i < num_objects; i++) {
+    if (loaded_objects[i]) {
+      loaded_objects[i]->extra_ref++;
+    }
+  }
+  for (i = 0; i < num_words; i++) {
+    if (words[i].type == WORD_ALLOCATED && words[i].string) {
+      MSTR_EXTRA_REF(words[i].string)++;
+    }
+  }
+  for (i = 0; i < HASH_SIZE; i++) {
+    for (hash_entry_t* he = hash_table[i]; he; he = he->next) {
+      DO_MARK(he, TAG_PARSER);
+      if (he->name) {
+        EXTRA_REF(BLOCK(he->name))++;
+      }
+    }
+  }
+  for (verb_node_t* vn = deferred_verb_nodes; vn; vn = vn->next) {
+    DO_MARK(vn, TAG_PARSER);
+  }
 
   for (i = 0; i < VERB_HASH_SIZE; i++) {
     verb_t* verb_entry = verbs[i];
@@ -231,6 +299,9 @@ void parser_mark_verbs() {
     }
   }
 
+  if (literals) {
+    DO_MARK(literals, TAG_PARSER);
+  }
   for (i = 0; i < num_literals; i++) {
     EXTRA_REF(BLOCK(literals[i]))++;
   }
@@ -248,11 +319,9 @@ void parser_mark_verbs() {
   if (my_string) {
     EXTRA_REF(BLOCK(my_string))++;
   }
-#ifdef DEBUGMALLOC_EXTENSIONS
-  if (master_user_list) {
+  if (master_user_list && master_user_list != &the_null_array) {
     master_user_list->extra_ref++;
   }
-#endif
 }
 
 void parser_mark(parse_info_t* pinfo) {
@@ -260,29 +329,25 @@ void parser_mark(parse_info_t* pinfo) {
 
   DO_MARK(pinfo, TAG_PARSER);
 
-  if (!(pinfo->flags & PI_SETUP)) {
-    return;
-  }
-
-  if (pinfo->num_ids) {
+  if (pinfo->num_ids && pinfo->ids) {
     DO_MARK(pinfo->ids, TAG_PARSER);
-  }
-  for (i = 0; i < pinfo->num_ids; i++) {
-    EXTRA_REF(BLOCK(pinfo->ids[i]))++;
+    for (i = 0; i < pinfo->num_ids; i++) {
+      EXTRA_REF(BLOCK(pinfo->ids[i]))++;
+    }
   }
 
-  if (pinfo->num_adjs) {
+  if (pinfo->num_adjs && pinfo->adjs) {
     DO_MARK(pinfo->adjs, TAG_PARSER);
-  }
-  for (i = 0; i < pinfo->num_adjs; i++) {
-    EXTRA_REF(BLOCK(pinfo->adjs[i]))++;
+    for (i = 0; i < pinfo->num_adjs; i++) {
+      EXTRA_REF(BLOCK(pinfo->adjs[i]))++;
+    }
   }
 
-  if (pinfo->num_plurals) {
+  if (pinfo->num_plurals && pinfo->plurals) {
     DO_MARK(pinfo->plurals, TAG_PARSER);
-  }
-  for (i = 0; i < pinfo->num_plurals; i++) {
-    EXTRA_REF(BLOCK(pinfo->plurals[i]))++;
+    for (i = 0; i < pinfo->num_plurals; i++) {
+      EXTRA_REF(BLOCK(pinfo->plurals[i]))++;
+    }
   }
 }
 #endif
@@ -437,6 +502,11 @@ static int parse_copy_array(array_t* arr, char*** sarrp, const char* desc) {
     }
   }
   if (n != arr->size) {
+    if (n == 0) {
+      FREE(table);
+      *sarrp = nullptr;
+      return 0;
+    }
     *sarrp = RESIZE(table, n, char*, TAG_PARSER, "parse_copy_array");
   }
   return n;
@@ -567,43 +637,41 @@ static void interrogate_master() {
 }
 
 void f_parse_init(vm::EfunArgs&) {
-  parse_info_t* pi;
-
-  if (current_object->pinfo) {
+  if (!current_object || (current_object->flags & O_DESTRUCTED) || current_object->pinfo) {
     return;
   }
 
-  pi = current_object->pinfo =
-      (parse_info_t*)DMALLOC(sizeof(parse_info_t), TAG_PARSER, "parse_init");
-  pi->ob = current_object;
-  pi->flags = 0;
+  auto* pinfo =
+      (parse_info_t*)DCALLOC(1, sizeof(parse_info_t), TAG_PARSER, "parse_init");
+  pinfo->ob = current_object;
+  pinfo->flags = 0;
+  pinfo->cache_state = ParseCacheState::Uninitialized;
+  current_object->pinfo = pinfo;
 }
 
 static void remove_ids(parse_info_t* pinfo) {
   int i;
 
-  if (pinfo->flags & PI_SETUP) {
-    if (pinfo->num_ids) {
-      for (i = 0; i < pinfo->num_ids; i++) {
-        free_string(pinfo->ids[i]);
-      }
-      FREE(pinfo->ids);
+  if (pinfo->num_ids && pinfo->ids) {
+    for (i = 0; i < pinfo->num_ids; i++) {
+      free_string(pinfo->ids[i]);
     }
-    if (pinfo->num_plurals) {
-      for (i = 0; i < pinfo->num_plurals; i++) {
-        free_string(pinfo->plurals[i]);
-      }
-      FREE(pinfo->plurals);
-    }
-    if (pinfo->num_adjs) {
-      for (i = 0; i < pinfo->num_adjs; i++) {
-        free_string(pinfo->adjs[i]);
-      }
-      FREE(pinfo->adjs);
-    }
-    pinfo->num_ids = pinfo->num_plurals = pinfo->num_adjs = 0;
-    pinfo->ids = pinfo->plurals = pinfo->adjs = nullptr;
+    FREE(pinfo->ids);
   }
+  if (pinfo->num_plurals && pinfo->plurals) {
+    for (i = 0; i < pinfo->num_plurals; i++) {
+      free_string(pinfo->plurals[i]);
+    }
+    FREE(pinfo->plurals);
+  }
+  if (pinfo->num_adjs && pinfo->adjs) {
+    for (i = 0; i < pinfo->num_adjs; i++) {
+      free_string(pinfo->adjs[i]);
+    }
+    FREE(pinfo->adjs);
+  }
+  pinfo->num_ids = pinfo->num_plurals = pinfo->num_adjs = 0;
+  pinfo->ids = pinfo->plurals = pinfo->adjs = nullptr;
 }
 
 /* The parse_refresh() efun.  Used to inform the parsing package that
@@ -611,8 +679,6 @@ static void remove_ids(parse_info_t* pinfo) {
  * and should be recached when necessary.
  */
 void f_parse_refresh(vm::EfunArgs&) {
-  parse_info_t* pi;
-
   /* If this is the master object, prepare to go through
    * interrogate_master() again.  Don't free the literals now, or
    * things can dangle if we are in the middle of a parse.
@@ -624,27 +690,33 @@ void f_parse_refresh(vm::EfunArgs&) {
     }
   }
 
-  if (!(pi = current_object->pinfo))
-    error("/%s is not known by the parser.  Call parse_init() first.\n", current_object->obname);
-
-  if (pi->flags & PI_SETUP) {
-    pi->flags &= PI_VERB_HANDLER;
-    pi->flags |= PI_REFRESH;
-  } else {
-    pi->flags &= PI_VERB_HANDLER;
+  if (!current_object || (current_object->flags & O_DESTRUCTED)) {
+    return;
   }
+
+  parse_info_t* pinfo = current_object->pinfo;
+  if (!pinfo) {
+    error("/%s is not known by the parser.  Call parse_init() first.\n", current_object->obname);
+  }
+
+  if (pinfo->cache_state == ParseCacheState::Cached ||
+      pinfo->cache_state == ParseCacheState::Interrogating) {
+    pinfo->cache_state = ParseCacheState::Stale;
+  }
+  pinfo->flags &= PI_VERB_HANDLER;
 
   /* Recheck this immediately since we don't resync handler objects, only
    * object involved in the parse.
    */
-  if (pi->flags & PI_VERB_HANDLER) {
+  if (pinfo->flags & PI_VERB_HANDLER) {
+    vm::Value ob_guard = vm::Value::addref(current_object);
     vm::CallResult ret = vm::Call().safe_apply(LIVINGS_ARE_REMOTE, current_object, ORIGIN_DRIVER);
-    if (current_object->flags & O_DESTRUCTED) {
+    if ((current_object->flags & O_DESTRUCTED) || !current_object->pinfo) {
       return;
     }
 
     if (APPLY_SAYS_YES(ret)) {
-      pi->flags |= PI_REMOTE_LIVINGS;
+      current_object->pinfo->flags |= PI_REMOTE_LIVINGS;
     }
   }
 }
@@ -753,14 +825,28 @@ static void free_parse_globals() {
 
   parse_nicks = nullptr;
   parse_env = nullptr;
+  parse_user = nullptr;
+  parse_restricted = nullptr;
 
-  pi = nullptr;
   hash_clean();
-  if (objects_loaded) {
-    for (i = 0; i < num_objects; i++) {
+  for (i = 0; i < num_objects; i++) {
+    if (loaded_objects[i]) {
       free_object(&loaded_objects[i], "free_parse_globals");
     }
-    objects_loaded = 0;
+  }
+  num_objects = 0;
+  objects_loaded = 0;
+
+  free_words();
+  clear_parallel_errors(&parallel_errors);
+  free_parser_error(&current_error_info);
+  free_parser_error(&best_error_info);
+  free_parser_error(&parallel_error_info);
+  free_parser_error(&second_parallel_error_info);
+
+  if (best_result) {
+    free_parse_result(best_result);
+    best_result = nullptr;
   }
 
   // End of one active parse: when the outermost one unwinds, it is finally
@@ -773,6 +859,62 @@ static void free_parse_globals() {
     }
   }
 }
+
+class ParseResultGuard {
+ public:
+  explicit ParseResultGuard(parse_result_t* pr) : pr_(pr) {
+    if (pr_) {
+      g_active_parse_results.push_back(pr_);
+    }
+  }
+  ~ParseResultGuard() noexcept { release(); }
+  ParseResultGuard(const ParseResultGuard&) = delete;
+  ParseResultGuard& operator=(const ParseResultGuard&) = delete;
+
+  parse_result_t* get() const { return pr_; }
+
+  void release() noexcept {
+    if (pr_) {
+      auto it = std::find(g_active_parse_results.begin(), g_active_parse_results.end(), pr_);
+      if (it != g_active_parse_results.end()) {
+        g_active_parse_results.erase(it);
+      }
+      try {
+        free_parse_result(pr_);
+      } catch (...) {
+      }
+      pr_ = nullptr;
+    }
+  }
+
+ private:
+  parse_result_t* pr_;
+};
+
+struct ParseGlobalsGuard {
+  ParseSessionPhase prev_phase;
+  bool active = true;
+  ParseGlobalsGuard() : prev_phase(g_parse_phase) {
+    g_parse_phase = ParseSessionPhase::Parsing;
+    parse_active_depth++; /* paired with the decrement in free_parse_globals */
+  }
+  ~ParseGlobalsGuard() noexcept {
+    if (active) {
+      try {
+        free_parse_globals();
+      } catch (...) {
+      }
+      g_parse_phase = prev_phase;
+    }
+  }
+  ParseGlobalsGuard(const ParseGlobalsGuard&) = delete;
+  ParseGlobalsGuard& operator=(const ParseGlobalsGuard&) = delete;
+  void dismiss() {
+    free_parse_globals();
+    g_parse_phase = prev_phase;
+    active = false;
+  }
+};
 
 token_def_t tokens[] = {
     {"OBJ", OBJ_A_TOKEN, 1}, {"STR", STR_TOKEN, 0}, {"WRD", WRD_TOKEN, 0}, {"LIV", LIV_A_TOKEN, 1},
@@ -921,81 +1063,80 @@ static void free_words() {
 }
 
 static void interrogate_object(object_t* ob) {
-  if (ob->pinfo->flags & PI_REFRESH) {
-    remove_ids(ob->pinfo);
-  }
-
-  /* don't bail if we're trying to refresh! */
-  if (ob->pinfo->flags & PI_SETUP && !(ob->pinfo->flags & PI_REFRESH)) {
+  if (!ob || (ob->flags & O_DESTRUCTED) || !ob->pinfo) {
     return;
   }
+  if (ob->pinfo->cache_state == ParseCacheState::Cached) {
+    return;
+  }
+
+  vm::Value ob_guard = vm::Value::addref(ob);
+  remove_ids(ob->pinfo);
+  ob->pinfo->cache_state = ParseCacheState::Interrogating;
+  ob->pinfo->flags &= ~(PI_LIVING | PI_INV_ACCESSIBLE | PI_INV_VISIBLE);
 
   DEBUG_P(("Interogating /%s.", ob->obname));
 
   DEBUG_PP(("[%s]", APPLY_NOUN));
   vm::CallResult ret = vm::Call().safe_apply(APPLY_NOUN, ob, ORIGIN_DRIVER);
-  if (ret.is(T_ARRAY)) {
-    ob->pinfo->num_ids = parse_copy_array(ret->u.arr, &ob->pinfo->ids, __CURRENT_FILE_LINE__);
-  } else {
-    ob->pinfo->num_ids = 0;
-  }
-  if (ob->flags & O_DESTRUCTED) {
+  if ((ob->flags & O_DESTRUCTED) || !ob->pinfo) {
     return;
   }
-  /* in case of an error */
-  ob->pinfo->flags |= PI_SETUP;
-  ob->pinfo->flags &= ~(PI_LIVING | PI_INV_ACCESSIBLE | PI_INV_VISIBLE);
-  ob->pinfo->num_adjs = 0;
-  ob->pinfo->num_plurals = 0;
+  if (ret.is(T_ARRAY)) {
+    ob->pinfo->num_ids = parse_copy_array(ret->u.arr, &ob->pinfo->ids, __CURRENT_FILE_LINE__);
+  }
 
   DEBUG_PP(("[%s]", APPLY_PLURAL));
   ret = vm::Call().safe_apply(APPLY_PLURAL, ob, ORIGIN_DRIVER);
+  if ((ob->flags & O_DESTRUCTED) || !ob->pinfo) {
+    return;
+  }
   if (ret.is(T_ARRAY)) {
     ob->pinfo->num_plurals =
         parse_copy_array(ret->u.arr, &ob->pinfo->plurals, __CURRENT_FILE_LINE__);
-  } else {
-    ob->pinfo->num_plurals = 0;
-  }
-  if (ob->flags & O_DESTRUCTED) {
-    return;
   }
 
   DEBUG_PP(("[%s]", APPLY_ADJECTIVE));
   ret = vm::Call().safe_apply(APPLY_ADJECTIVE, ob, ORIGIN_DRIVER);
+  if ((ob->flags & O_DESTRUCTED) || !ob->pinfo) {
+    return;
+  }
   if (ret.is(T_ARRAY)) {
     ob->pinfo->num_adjs = parse_copy_array(ret->u.arr, &ob->pinfo->adjs, __CURRENT_FILE_LINE__);
-  } else {
-    ob->pinfo->num_adjs = 0;
-  }
-  if (ob->flags & O_DESTRUCTED) {
-    return;
   }
 
   DEBUG_PP(("[%s]", IS_LIVING));
   ret = vm::Call().safe_apply(IS_LIVING, ob, ORIGIN_DRIVER);
+  if ((ob->flags & O_DESTRUCTED) || !ob->pinfo) {
+    return;
+  }
   if (APPLY_SAYS_YES(ret)) {
     ob->pinfo->flags |= PI_LIVING;
     DEBUG_PP(("(yes)"));
   }
-  if (ob->flags & O_DESTRUCTED) {
-    return;
-  }
 
   DEBUG_PP(("[%s]", INVENTORY_ACCESSIBLE));
   ret = vm::Call().safe_apply(INVENTORY_ACCESSIBLE, ob, ORIGIN_DRIVER);
+  if ((ob->flags & O_DESTRUCTED) || !ob->pinfo) {
+    return;
+  }
   if (APPLY_SAYS_YES(ret)) {
     ob->pinfo->flags |= PI_INV_ACCESSIBLE;
     DEBUG_PP(("(yes)"));
   }
-  if (ob->flags & O_DESTRUCTED) {
-    return;
-  }
 
   DEBUG_PP(("[%s]", INVENTORY_VISIBLE));
   ret = vm::Call().safe_apply(INVENTORY_VISIBLE, ob, ORIGIN_DRIVER);
+  if ((ob->flags & O_DESTRUCTED) || !ob->pinfo) {
+    return;
+  }
   if (APPLY_SAYS_YES(ret)) {
     ob->pinfo->flags |= PI_INV_VISIBLE;
     DEBUG_PP(("(yes)"));
+  }
+
+  if (ob->pinfo->cache_state == ParseCacheState::Interrogating) {
+    ob->pinfo->cache_state = ParseCacheState::Cached;
   }
 }
 
@@ -1297,6 +1438,8 @@ static void load_objects() {
   object_t *ob, *env;
   hash_entry_t* he;
 
+  ParsePhaseScope loading_scope(ParseSessionPhase::Loading);
+
   if (!my_string) {
     my_string = make_shared_string("my");
   }
@@ -1344,6 +1487,9 @@ static void load_objects() {
   if (parse_env) {
     add_objects_from_array(parse_env, RAO_INREACH);
   } else {
+    if (!parse_user || parse_user->flags & O_DESTRUCTED) {
+      error("No this_player()!\n");
+    }
     rec_add_object(super(parse_user), RAO_INREACH);
   }
   he = add_hash_entry(my_string);
@@ -1353,6 +1499,8 @@ static void load_objects() {
     add_nicknames(parse_nicks);
   }
 
+  object_t* const user_env =
+      (parse_user && !(parse_user->flags & O_DESTRUCTED)) ? super(parse_user) : nullptr;
   num_people = 0;
   for (i = 0; i < master_user_list->size; i++) {
     if (master_user_list->item[i].type != T_OBJECT) {
@@ -1360,12 +1508,12 @@ static void load_objects() {
     }
     /* check if we have them already */
     ob = master_user_list->item[i].u.ob;
-    if (!(ob->pinfo)) {
+    if ((ob->flags & O_DESTRUCTED) || !(ob->pinfo)) {
       continue;
     }
     env = ob;
     while (env) {
-      if (env == super(parse_user)) {
+      if (env == user_env) {
         break;
       }
       env = super(env);
@@ -1376,14 +1524,14 @@ static void load_objects() {
     if (env) {
       continue;
     }
-    if (num_objects + num_people == MAX_NUM_OBJECTS) {
+    if (num_objects == MAX_NUM_OBJECTS) {
       break;
     }
-    object_flags[num_objects + num_people] = 1;
-    loaded_objects[num_objects + num_people++] = ob;
+    object_flags[num_objects] = 1;
+    loaded_objects[num_objects++] = ob;
     add_ref(ob, "load_objects");
+    num_people++;
   }
-  num_objects += num_people;
 
   for (i = 0; i < num_objects; i++) {
     add_to_hash_table(loaded_objects[i], i);
@@ -2931,23 +3079,23 @@ static void we_are_finished(parse_state_t* state) {
   DEBUG_DEC;
 }
 
-static void do_the_call() {
-  int i, n;
-  object_t* ob;
-  if (best_result) {
-    ob = best_result->ob;
-  } else {
+static void do_the_call(ParseResultGuard& pr_guard) {
+  parse_result_t* pr = pr_guard.get();
+  if (!pr || !pr->ob) {
     return;
   }
 
-  for (i = 0; i < 4; i++) {
+  ParsePhaseScope dispatch_scope(ParseSessionPhase::DispatchingDo);
+  object_t* ob = pr->ob;
+
+  for (int i = 0; i < 4; i++) {
     if (ob->flags & O_DESTRUCTED) {
       return;
     }
-    n = best_result->res[i].num;
+    int const n = pr->res[i].num;
     vm::Call call;
     if (n) {
-      svalue_t* args = best_result->res[i].args;
+      svalue_t* args = pr->res[i].args;
       /* Make sure we don't dump any dested obs onto the stack. */
       for (int j = 0; j < n; j++) {
         if (args[j].type == T_OBJECT && (args[j].u.ob->flags & O_DESTRUCTED)) {
@@ -2956,7 +3104,7 @@ static void do_the_call() {
         }
       }
       for (int j = 0; j < n; j++) {
-        /* best_result gives up each value as it is handed over, so a stack
+        /* pr gives up each value as it is handed over, so a stack
          * overflow error part-way leaves free_parse_result() only the rest */
         svalue_t v = args[j];
         args[j] = const0;
@@ -2964,23 +3112,19 @@ static void do_the_call() {
       }
       FREE(args);
     }
-    best_result->res[i].args = nullptr;
-    DEBUG_P(("Calling %s ...", best_result->res[i].func));
-    if (call.safe_apply(best_result->res[i].func, ob, ORIGIN_DRIVER)) {
+    pr->res[i].args = nullptr;
+    pr->res[i].num = 0;
+    DEBUG_P(("Calling %s ...", pr->res[i].func));
+    if (call.safe_apply(pr->res[i].func, ob, ORIGIN_DRIVER)) {
       return;
     }
   }
   {
-    // Copy the name out, then release best_result's ref on `ob` (and its
-    // other allocations) *before* error() longjmps out of this function --
-    // otherwise the pending ref/allocations are only ever reclaimed by the
-    // next f_parse_sentence() call, which may never come. Capture the name
-    // first since dropping the ref can be the last one and free `ob`.
+    // Copy the name out, then release pr's ref on `ob` (and its
+    // other allocations) *before* error() throws out of this function.
+    // Capture the name first since dropping the ref can be the last one and free `ob`.
     std::string obname = ob->obname;
-    if (best_result) {
-      free_parse_result(best_result);
-      best_result = nullptr;
-    }
+    pr_guard.release();
     error("Parse accepted, but no do_* function found in object /%s!\n", obname.c_str());
   }
 }
@@ -3430,8 +3574,10 @@ vm::Value f_parse_sentence(vm::EfunArgs& f, vm::StringArg sentence, std::optiona
   if (!current_object->pinfo)
     error("/%s is not known by the parser.  Call parse_init() first.\n", current_object->obname);
 
-  // if (pi)
-  //  error("Illegal to call parse_sentence() recursively.\n");
+  if (g_parse_phase == ParseSessionPhase::Loading ||
+      g_parse_phase == ParseSessionPhase::Parsing) {
+    error("Illegal to call parse_sentence() recursively.\n");
+  }
 
   /* may not be done in case of an error, or in case of tail recursion.
    * if we are called tail recursively, we don't need this any more.
@@ -3470,46 +3616,27 @@ vm::Value f_parse_sentence(vm::EfunArgs& f, vm::StringArg sentence, std::optiona
 
   /* free_parse_globals() runs exactly once: below on the normal path, or
    * here on an error() unwind before that point. */
-  struct ParseGlobalsGuard {
-    bool active = true;
-    ~ParseGlobalsGuard() noexcept {
-      if (active) {
-        try {
-          free_parse_globals();
-        } catch (...) {
-        }
-      }
-    }
-    void dismiss() {
-      free_parse_globals();
-      active = false;
-    }
-  } globals_guard;
-  parse_active_depth++; /* paired with the decrement in free_parse_globals */
+  vm::Value parse_user_guard = vm::Value::addref(current_object);
+  ParseGlobalsGuard globals_guard;
 
   parse_user = current_object;
-  pi = current_object->pinfo;
   parse_restricted = nullptr;
   parse_sentence(sentence.c_str());
 
-  vm::Value result;
   if (best_match) {
+    ParseResultGuard pr_guard(best_result);
+    best_result = nullptr;
     globals_guard.dismiss();
-    do_the_call();
-    result = 1;
-  } else {
-    vm::CallResult ret = get_the_error(&best_error_info, -1);
-    globals_guard.dismiss();
-    if (ret) {
-      result = ret.take();
-    }
+    do_the_call(pr_guard);
+    return 1;
   }
 
-  if (best_result) {
-    free_parse_result(best_result);
-    best_result = nullptr;
+  vm::CallResult ret = get_the_error(&best_error_info, -1);
+  globals_guard.dismiss();
+  if (ret) {
+    return ret.take();
   }
-  return result;
+  return 0;
 }
 
 vm::Value f_parse_my_rules(vm::EfunArgs&, object_t* user, vm::StringArg sentence,
@@ -3521,23 +3648,31 @@ vm::Value f_parse_my_rules(vm::EfunArgs&, object_t* user, vm::StringArg sentence
   if (!current_object->pinfo)
     error("/%s is not known by the parser.  Call parse_init() first.\n", current_object->obname);
 
-  if (pi) {
+  if (g_parse_phase == ParseSessionPhase::Loading ||
+      g_parse_phase == ParseSessionPhase::Parsing) {
     error("Illegal to call parse_sentence() recursively.\n");
   }
 
-  /* on every exit from here, an error() unwind included; on the normal path
-   * after the result is built */
-  DEFER { free_parse_globals(); };
-  parse_active_depth++; /* paired with the decrement in free_parse_globals */
+  if (best_result) {
+    free_parse_result(best_result);
+    best_result = nullptr;
+  }
+
+  /* free_parse_globals() runs on every exit (error unwind or dismiss). */
+  vm::Value parse_user_guard = vm::Value::addref(user);
+  vm::Value parse_restricted_guard = vm::Value::addref(current_object);
+  ParseGlobalsGuard globals_guard;
 
   parse_user = user;
-  pi = parse_user->pinfo;
   parse_restricted = current_object;
   parse_sentence(sentence.c_str());
 
   if (best_match) {
     if (flag) {
-      do_the_call();
+      ParseResultGuard pr_guard(best_result);
+      best_result = nullptr;
+      globals_guard.dismiss();
+      do_the_call(pr_guard);
       return 1;
     } else {
       int n;
@@ -3545,6 +3680,7 @@ vm::Value f_parse_my_rules(vm::EfunArgs&, object_t* user, vm::StringArg sentence
       /* give them the info for the wildcard call */
       n = best_result->res[3].num;
       arr = allocate_empty_array(n);
+      vm::Value arr_val = vm::Value::refed(arr);
       if (n) {
         memcpy((char*)arr->item, best_result->res[3].args, n * sizeof(svalue_t));
         while (n--) {
@@ -3556,10 +3692,13 @@ vm::Value f_parse_my_rules(vm::EfunArgs&, object_t* user, vm::StringArg sentence
         FREE(best_result->res[3].args);
       }
       best_result->res[3].args = nullptr;
-      return vm::Value::refed(arr);
+      best_result->res[3].num = 0;
+      globals_guard.dismiss();
+      return arr_val;
     }
   }
   vm::CallResult ret = get_the_error(&best_error_info, -1);
+  globals_guard.dismiss();
   if (ret) {
     return ret.take();
   }
@@ -3603,11 +3742,18 @@ void f_parse_add_rule(vm::EfunArgs&, vm::StringArg verb_name, vm::StringArg rule
   verb = SHARED_STRING(verb_name.sv());
   verb_entry = nullptr;
   handler = current_object;
-  if (!(handler->pinfo))
-    error("/%s is not known by the parser.  Call parse_init() first.\n", handler->obname);
+  if (!handler || (handler->flags & O_DESTRUCTED) || !(handler->pinfo)) {
+    error("/%s is not known by the parser.  Call parse_init() first.\n",
+          handler ? handler->obname : "<none>");
+  }
+
+  vm::Value handler_guard = vm::Value::addref(handler);
 
   /* We need the literals */
   interrogate_master();
+  if ((handler->flags & O_DESTRUCTED) || !(handler->pinfo)) {
+    return;
+  }
 
   /* Create the rule */
   make_rule(rule, tokens, &weight);
@@ -3671,6 +3817,9 @@ void f_parse_add_rule(vm::EfunArgs&, vm::StringArg verb_name, vm::StringArg rule
   verb_entry->node = verb_node;
 
   vm::CallResult ret = vm::Call().safe_apply(LIVINGS_ARE_REMOTE, handler, ORIGIN_DRIVER);
+  if ((handler->flags & O_DESTRUCTED) || !(handler->pinfo)) {
+    return;
+  }
   if (APPLY_SAYS_YES(ret)) {
     handler->pinfo->flags |= PI_REMOTE_LIVINGS;
   }
