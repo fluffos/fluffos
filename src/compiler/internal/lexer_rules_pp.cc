@@ -735,6 +735,10 @@ int64_t ifexpr_pull_defined(bool efun_form, void* yyscanner, bool* ended) {
     *ended = true;
     return 0;
   }
+  if (paren && tok == ')') {
+    lexerror("missing identifier after defined in #if");
+    return 0;
+  }
   ScratchString name = ifexpr_token_name(tok, &lv);
   if (!name.empty()) {
     if (efun_form) {
@@ -783,6 +787,8 @@ struct IfExprScope {
     ctx->is_template = saved_template;
     ctx->template_stack.swap(saved_template_stack);
   }
+  IfExprScope(const IfExprScope&) = delete;
+  IfExprScope& operator=(const IfExprScope&) = delete;
 };
 
 }  // namespace
@@ -1573,7 +1579,9 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
               raw_file.remove_prefix(1);
             }
             ScratchString new_file(raw_file);
-            free_string(current_file);
+            if (current_file) {
+              free_string(current_file);
+            }
             current_file = make_shared_string(new_file.c_str());
           }
         }

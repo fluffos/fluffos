@@ -31,7 +31,6 @@
 #include <string_view>
 #include <vector>
 
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include "base/internal/debugmalloc.h"
@@ -172,7 +171,10 @@ class LexerTest : public ::testing::Test {
     clear_state();
     current_object = master_ob;
   }
-  void TearDown() override { clear_state(); }
+  void TearDown() override {
+    lpc_lex_reset_context(&g_last_lex_ctx);
+    clear_state();
+  }
 };
 
 // ============================================================================
@@ -1488,6 +1490,7 @@ class LexerStateMachineFixes : public ::testing::Test {
     current_object = master_ob;
   }
   void TearDown() override {
+    lpc_lex_reset_context(&g_last_lex_ctx);
     compiler_drop_arena_state();
     clear_state();
   }
@@ -1624,6 +1627,13 @@ TEST_F(LexerStateMachineFixes, Bug04_ScannerReuseAfterArenaDestroyResetsContext)
     mem_block[i].max_size = START_BLOCK_SIZE;
   }
   DEFER {
+    if (mem_block[A_STRINGS].block) {
+      int const nstr = mem_block[A_STRINGS].current_size / static_cast<int>(sizeof(char*));
+      auto** strings = reinterpret_cast<char**>(mem_block[A_STRINGS].block);
+      for (int j = 0; j < nstr; j++) {
+        if (strings[j]) free_string(strings[j]);
+      }
+    }
     for (int i = 0; i < NUMAREAS; i++) {
       if (mem_block[i].block) {
         FREE(mem_block[i].block);
@@ -1667,6 +1677,7 @@ TEST_F(LexerStateMachineFixes, Bug04_ScannerReuseAfterArenaDestroyResetsContext)
       tok.text = yyget_text(scanner);
       toks.push_back(std::move(tok));
     }
+    lpc_lex_teardown_active();
     end_new_file();
     return toks;
   };
@@ -1844,6 +1855,7 @@ TEST_F(LexerStateMachineFixes, Bug10_ScanModeDecouplesTokensOnlyAndIfExprFromPar
   // `(:` inside #if must not push a dangling function_context into the file body.
   program_t* bad = compile_file("#if (: 1 :)\n#endif\nint f() { return $1; }\n", "/bug10_if");
   EXPECT_EQ(bad, nullptr);
+  if (bad) deallocate_program(bad);
   EXPECT_EQ(current_function_context, nullptr);
 }
 
@@ -2159,6 +2171,15 @@ TEST_F(LexerStateMachineFixes, Bug25_StageOutputAndStickyLexerFlagsReset) {
   EXPECT_NE(out2.find("\"/second_stage.lpc\""), std::string::npos) << out2;
   EXPECT_EQ(out2.find("/first_stage.lpc"), std::string::npos) << out2;
 
+  // Empty defined() must report a single error without swallowing the following token.
+  Tokenize("#if defined() && 1\nint x = 1;\n#endif\n");
+  EXPECT_EQ(num_parse_error, 1);
+
+  // Unterminated template interpolation at main-file EOF must report and clear stack.
+  Tokenize("string s = `open ${ 1");
+  EXPECT_GT(num_parse_error, 0);
+  EXPECT_TRUE(g_last_lex_ctx.template_stack.empty());
+
   for (int i = 0; i < NUMAREAS; i++) {
     mem_block[i].block =
         reinterpret_cast<char*>(DMALLOC(START_BLOCK_SIZE, TAG_COMPILER, "Bug25"));
@@ -2166,6 +2187,13 @@ TEST_F(LexerStateMachineFixes, Bug25_StageOutputAndStickyLexerFlagsReset) {
     mem_block[i].max_size = START_BLOCK_SIZE;
   }
   DEFER {
+    if (mem_block[A_STRINGS].block) {
+      int const nstr = mem_block[A_STRINGS].current_size / static_cast<int>(sizeof(char*));
+      auto** strings = reinterpret_cast<char**>(mem_block[A_STRINGS].block);
+      for (int j = 0; j < nstr; j++) {
+        if (strings[j]) free_string(strings[j]);
+      }
+    }
     for (int i = 0; i < NUMAREAS; i++) {
       if (mem_block[i].block) {
         FREE(mem_block[i].block);
@@ -2192,13 +2220,17 @@ TEST_F(LexerStateMachineFixes, Bug25_StageOutputAndStickyLexerFlagsReset) {
     lpc_lex_scanner_destroyed(scanner);
     yylex_destroy(scanner);
   };
-  start_new_file("`tpl` \"plain\" 'a' 42 0x10 0b1 'ab' 7\n", scanner);
+  start_new_file("`tpl` \"plain\" @END\nhi\nEND\n'a' 42 0x10 0b1 'ab' 7\n", scanner);
   YYSTYPE yylval;
   YYLTYPE yylloc;
   // `tpl`
   EXPECT_EQ(yylex(&yylval, &yylloc, scanner), L_STRING);
   EXPECT_TRUE(ctx.is_template);
   // "plain" -> must clear is_template
+  EXPECT_EQ(yylex(&yylval, &yylloc, scanner), L_STRING);
+  EXPECT_FALSE(ctx.is_template);
+  // `tpl` -> @END heredoc -> must also clear is_template
+  ctx.is_template = true;
   EXPECT_EQ(yylex(&yylval, &yylloc, scanner), L_STRING);
   EXPECT_FALSE(ctx.is_template);
   // 'a' -> sets is_char_literal
@@ -2219,5 +2251,6 @@ TEST_F(LexerStateMachineFixes, Bug25_StageOutputAndStickyLexerFlagsReset) {
   ctx.is_char_literal = true;
   (void)yylex(&yylval, &yylloc, scanner);
   EXPECT_FALSE(ctx.is_char_literal);
+  lpc_lex_teardown_active();
   end_new_file();
 }

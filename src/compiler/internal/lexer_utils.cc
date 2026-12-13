@@ -1154,6 +1154,7 @@ int parseHeredoc(const char* terminator, int is_array, union YYSTYPE* yylval_par
     return LPC_TOKEN_RESCAN;
   }
   yylval_param->string = scratch_new_string(std::string_view(text));
+  yyget_extra(yyscanner)->is_template = false;
   return L_STRING;
 }
 
@@ -1184,6 +1185,7 @@ int lpc_lex_badlex(unsigned char c, void* yyscanner) {
 // file (include buffers pop in the <<EOF>> rule itself before this is
 // ever reached). Returns -1, the compile loop's end-of-tokens signal.
 int parseMainEof(union YYSTYPE* yylval_param, void* yyscanner) {
+  lpc_lex_close_file_templates(yyscanner, 0);
   if (g_compile.pp_active && !g_compile.conds.empty()) {
     // Name the outermost level left open, as the end of an #include does.
     yyerror("Missing #endif (for the conditional opened at line %d)", g_compile.conds.front().line);

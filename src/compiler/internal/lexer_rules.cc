@@ -167,6 +167,7 @@ int lpc_lex_accum_overflow(void* yyscanner, union YYSTYPE* yylval_param, bool in
     tok = YYerror;
   } else {
     yylval_param->string = scratch_new_string(std::string_view(ctx->str_accum));
+    ctx->is_template = in_template;
     tok = L_STRING;
   }
   // Pop the abandoned template frame (HEAD or MIDDLE/TAIL) on overflow so

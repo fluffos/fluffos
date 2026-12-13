@@ -295,12 +295,12 @@ inline constexpr LpcBufferTraits lpc_lex_buffer_traits(int kind) {
   switch (kind) {
     case LPC_BUF_INCLUDE:
       return {true, false};
-    case LPC_BUF_IF_EXPR:
-      return {false, false};
     case LPC_BUF_PLAIN:
     case LPC_BUF_EXPANSION:
-    default:
       return {false, true};
+    case LPC_BUF_IF_EXPR:
+    default:
+      return {false, false};
   }
 }
 
