@@ -804,14 +804,13 @@ static array_t* MySQL_fetch(dbconn_t* c, int row) {
 static int MySQL_connect(dbconn_t* c, const char* host, const char* database, const char* username,
                          const char* password) {
   int ret;
-  MYSQL* raw = (MYSQL*)DMALLOC(sizeof(MYSQL), TAG_DB, "MySQL_connect");
+  auto* raw = reinterpret_cast<MYSQL*>(DMALLOC(sizeof(MYSQL), TAG_DB, "MySQL_connect"));
   MYSQL* tmp = mysql_init(raw);
   *(c->mysql.errormsg) = 0;
   if (!tmp) {
     FREE(raw);
     c->mysql.handle = nullptr;
-    strncpy(c->mysql.errormsg, "mysql_init failed", sizeof(c->mysql.errormsg) - 1);
-    c->mysql.errormsg[sizeof(c->mysql.errormsg) - 1] = 0;
+    snprintf(c->mysql.errormsg, sizeof(c->mysql.errormsg), "mysql_init failed");
     return 0;
   }
   c->mysql.handle = mysql_real_connect(tmp, host, username, password, database, 0, nullptr, 0);
