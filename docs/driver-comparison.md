@@ -29,9 +29,9 @@ This guide compares the four main LPMUD driver families and gives a concrete mig
 | **Text & CJK support** | Native **UTF-8**, `widecharwidth`, built-in Chinese encoding helpers + `gbk2utf8` | 8-bit/GBK hacks only; breaks modern terminals | UTF-8 supported (different string/charset model) | Byte/minimalist core; mudlib must build higher-level text layers |
 | **Modern networking** | Built-in **Telnet**, **WebSocket**, **TLS/SSL**, GMCP, MXP | Plain Telnet only | Telnet, TLS, external/mudlib hooks | Minimal binary/telnet port model |
 | **Async & DB I/O** | Native **`async`/`await`**, first-class promises, async SQL/external commands | Synchronous blocking or ad-hoc callbacks | Callouts / ERQ external daemon | Single-threaded atomic execution commits |
-| **Live hot reload** | Dependency graph tracking (`recompile_object`) across clones | Manual `update` leaves stale inherits unless handled in-lib | Requires in-lib recompile tooling | First-class state dump + upgrade model |
+| **Live hot reload** | Compile-time dependency hooks (`inherit_program`/`include_file`) + in-place `recompile_object()` across clones (keeps state) | Manual `update` leaves stale inherits unless handled in-lib | Requires in-lib recompile tooling | First-class state dump + upgrade model |
 | **WebAssembly / Browser** | Official **Emscripten WebAssembly** target + `jsbridge` | Not supported | Not standard | Not standard |
-| **Editor & tooling** | `fluffos-vscode` (syntax, formatter, DAP debugger), `lpcshell`, clang-style diagnostics | None | Community editors | Custom tooling |
+| **Editor & tooling** | `fluffos-vscode` (syntax, formatter, LSP), built-in DAP debugger + `lpcdbg`, `lpcshell`, clang-style diagnostics | None | Community editors | Custom tooling |
 
 ## When to choose FluffOS
 
@@ -69,7 +69,7 @@ Most legacy Chinese MudOS mudlibs (`GBK` / `GB2312` / `BIG5`) fail or scramble m
 
 Modern FluffOS reports exact `file:line:column` errors and stricter semantic checks. Run your boot/load scripts and consult [Compiler Diagnostics](/lpc/diagnostics) and the [LPC language reference](/lpc/) for common legacy patterns:
 
-- **Function prototypes & return types:** ensure functions returning values declare matching types (`void` functions cannot return expressions, typed functions must return on all paths).
+- **Function prototypes & return types:** ensure returned expressions match the declared return type (`void` functions cannot return values, non-void functions warn on bare `return;`).
 - **Pre-defined / strict types & efuns:** verify legacy efun names and argument counts against [Efuns](/efun/) and [Applies](/apply/) (or wrap missing legacy names in your `simul_efun` object).
 - **Extension resolution:** FluffOS resolves both `.lpc` and `.c` source files cleanly (preferring `.lpc` when extensionless); see [Source Files & Object Names](/lpc/source-files).
 
@@ -79,7 +79,7 @@ Once your mudlib boots cleanly and passes login/combat smoke checks:
 
 - Add encrypted/browser entry points via [WebSocket](/concepts/general/websocket) and [TLS](/concepts/general/tls)
 - Replace blocking database/external calls with [`async`/`await`](/concepts/general/async)
-- Wire [Hot reload](/concepts/general/hot_reload) into wizard build workflows and attach [VS Code debugging](/lpc/dev-environment)
+- Wire [Hot reload](/concepts/general/hot_reload) into wizard build workflows and attach debugging via [DAP debugger](/concepts/general/debugger) or [IDE tooling](/lpc/dev-environment)
 - Package a static browser edition using the [WASM driver cookbook](/driver/wasm) and [Build for WebAssembly](/build-wasm)
 
 If you use Claude Code, Gemini CLI, or Codex while migrating, point your coding assistant at [`/llm`](/llm) and drop [`/mudlib-agents`](/mudlib-agents) into your mudlib repository root.
@@ -96,4 +96,4 @@ Yes. Upgrading directly to `master` (rather than stopping at `v2017`) saves doub
 Only if it does not depend on LDMud-specific `driver_hook` semantics and Amylaar-only efuns (for instance, `ldmuddev/lp245` uses `set_driver_hook`, whereas pre-fork `LPmud 2.4.5` boots directly on FluffOS with a tiny `master`/`simul_efun` shim).
 
 **Can players test my migrated mudlib right in the browser?**
-Yes. Compile with the Emscripten target ([Build for WebAssembly](/build-wasm)) or follow the [WASM driver cookbook](/driver/wasm) to bundle your mudlib ZIP with `fluffos.js` / `fluffos.wasm`.
+Yes. Compile with the Emscripten target ([Build for WebAssembly](/build-wasm)) or follow the [WASM driver cookbook](/driver/wasm) to bundle your mudlib directory (`pack-mudlib.sh` → `mudlib.data` + `mudlib.js`) with `fluffos.js` / `fluffos.wasm`.
