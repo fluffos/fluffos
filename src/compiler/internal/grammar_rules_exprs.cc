@@ -1836,7 +1836,8 @@ void rule_expr_add(struct parse_node_t** result, struct parse_node_t* expr1,
       }
       if (expr2->kind == NODE_NUMBER) {
         *result = expr1;
-        expr1->v.number += expr2->v.number;
+        expr1->v.number = static_cast<LPC_INT>(static_cast<uint64_t>(expr1->v.number) +
+                                               static_cast<uint64_t>(expr2->v.number));
         break;
       }
       if (expr2->kind == NODE_REAL) {
@@ -1970,7 +1971,8 @@ void rule_expr_sub(struct parse_node_t** result, struct parse_node_t* expr1,
         CREATE_UNARY_OP(*result, F_NEGATE, expr2->type, expr2);
       } else if (expr2->kind == NODE_NUMBER) {
         *result = expr1;
-        expr1->v.number -= expr2->v.number;
+        expr1->v.number = static_cast<LPC_INT>(static_cast<uint64_t>(expr1->v.number) -
+                                               static_cast<uint64_t>(expr2->v.number));
       } else if (expr2->kind == NODE_REAL) {
         *result = expr2;
         expr2->v.real = expr1->v.number - expr2->v.real;
@@ -2051,7 +2053,8 @@ void rule_expr_mul(struct parse_node_t** result, struct parse_node_t* expr1,
     case NODE_NUMBER:
       if (expr2->kind == NODE_NUMBER) {
         *result = expr1;
-        (*result)->v.number *= expr2->v.number;
+        (*result)->v.number = static_cast<LPC_INT>(static_cast<uint64_t>(expr1->v.number) *
+                                                   static_cast<uint64_t>(expr2->v.number));
         break;
       }
       if (expr2->kind == NODE_REAL) {
@@ -2258,7 +2261,7 @@ void rule_expr_neg(struct parse_node_t** result, struct parse_node_t* expr) {
   switch (expr->kind) {
     case NODE_NUMBER:
       *result = expr;
-      (*result)->v.number = -(*result)->v.number;
+      (*result)->v.number = static_cast<LPC_INT>(0ULL - static_cast<uint64_t>((*result)->v.number));
       break;
     case NODE_REAL:
       *result = expr;

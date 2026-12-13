@@ -2091,26 +2091,6 @@ TEST_F(DriverTest, GlobalModifiersAndInheritedPrivateAndClassReturnRemap) {
     ASSERT_TRUE(f.good()) << p;
     f << src;
   };
-  write_file(base_path,
-             "class BaseBox { string tag; }\n"
-             "private int secret_var = 77;\n"
-             "private int secret_fn() { return 88; }\n"
-             "public:\n"
-             "private int hidden_override() { return 11; }\n"
-             "int pub_default() { return 22; }\n"
-             "private:\n"
-             "public int public_override() { return 33; }\n"
-             "int priv_default() { return 44; }\n"
-             "public class BaseBox make_box() {\n"
-             "  class BaseBox b = new(class BaseBox);\n"
-             "  b->tag = \"base\";\n"
-             "  return b;\n"
-             "}\n");
-  write_file(caller_path,
-             "mixed ext_call(object target, string fn) {\n"
-             "  return call_other(target, fn);\n"
-             "}\n");
-
   object_t* base = nullptr;
   object_t* caller = nullptr;
   DEFER {
@@ -2132,6 +2112,25 @@ TEST_F(DriverTest, GlobalModifiersAndInheritedPrivateAndClassReturnRemap) {
       remove_destructed_objects();
     });
   };
+  write_file(base_path,
+             "class BaseBox { string tag; }\n"
+             "private int secret_var = 77;\n"
+             "private int secret_fn() { return 88; }\n"
+             "public:\n"
+             "private int hidden_override() { return 11; }\n"
+             "int pub_default() { return 22; }\n"
+             "private:\n"
+             "public int public_override() { return 33; }\n"
+             "int priv_default() { return 44; }\n"
+             "public class BaseBox make_box() {\n"
+             "  class BaseBox b = new(class BaseBox);\n"
+             "  b->tag = \"base\";\n"
+             "  return b;\n"
+             "}\n");
+  write_file(caller_path,
+             "mixed ext_call(object target, string fn) {\n"
+             "  return call_other(target, fn);\n"
+             "}\n");
 
   RunGuarded([&] {
     base = load_object("/data/zz_priv_mod_base", 1);
@@ -2175,6 +2174,7 @@ TEST_F(DriverTest, GlobalModifiersAndInheritedPrivateAndClassReturnRemap) {
   const char* const bad_hidden_uses[] = {
       "inherit \"/data/zz_priv_mod_base\";\nfunction f() { return (: secret_fn :); }\n",
       "inherit \"/data/zz_priv_mod_base\";\nfunction f() { return (: secret_fn() :); }\n",
+      "inherit \"/data/zz_priv_mod_base\";\nfunction f() { return (: secret_var :); }\n",
       "inherit \"/data/zz_priv_mod_base\";\nvoid f() { foreach (secret_var in ({ 1 })) {} }\n",
   };
   for (const char* src : bad_hidden_uses) {
@@ -2185,7 +2185,8 @@ TEST_F(DriverTest, GlobalModifiersAndInheritedPrivateAndClassReturnRemap) {
 
   // Child defines its own class first so parent's BaseBox has a DIFFERENT
   // class index in parent vs child; strict return-type check on make_box()->tag
-  // validates fix_class_type() remapping in validate_function_call().
+  // validates fix_class_type() remapping in validate_function_call(), and the
+  // untyped overload validates prog initialization when exact_types == 0.
   program_t* good_child = compile_file(
       "#pragma strict_types\n"
       "class ChildFirst { int z; }\n"
@@ -2194,11 +2195,34 @@ TEST_F(DriverTest, GlobalModifiersAndInheritedPrivateAndClassReturnRemap) {
       "/zz_cls_remap_child", &g_driver_vm_context);
   ASSERT_NE(good_child, nullptr);
   deallocate_program(good_child);
+
+  object_t* untyped_child = nullptr;
+  RunGuarded([&] {
+    untyped_child = load_object_from_source(
+        "class ChildFirst { int z; }\n"
+        "inherit \"/data/zz_priv_mod_base\";\n"
+        "f() { return make_box()->tag; }\n",
+        "zz_cls_remap_untyped", 0);
+  });
+  ASSERT_NE(untyped_child, nullptr);
+  DEFER {
+    RunGuarded([&] {
+      destruct_object(untyped_child);
+      free_object(&untyped_child, "GlobalModifiersAndInheritedPrivateAndClassReturnRemap");
+      remove_destructed_objects();
+    });
+  };
+  svalue_t* ur = nullptr;
+  RunGuarded([&] { ur = apply("f", untyped_child, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(ur, nullptr);
+  ASSERT_EQ(ur->type, T_STRING);
+  EXPECT_STREQ(ur->u.string, "base");
 }
 
-#ifdef DEBUG
 TEST_F(DriverTest, ReturnFromForeachAndTimeExpressionRestoresTemporaries) {
+#ifdef DEBUG
   extern int stack_in_use_as_temporary;
+#endif
   object_t* ob = nullptr;
   RunGuarded([&] {
     ob = load_object_from_source(
@@ -2268,14 +2292,17 @@ TEST_F(DriverTest, ReturnFromForeachAndTimeExpressionRestoresTemporaries) {
       {"ret_catch_div0", 77}, {"ret_foreach_te", 55}, {"ret_te_only", 88},
       {"ret_foreach_lam", 42}, {"mutate_returned_map", 123},
   };
+#ifdef DEBUG
   int const before = stack_in_use_as_temporary;
+#endif
   for (const Case& c : cases) {
     svalue_t* r = nullptr;
     RunGuarded([&] { r = apply(c.fn, ob, 0, ORIGIN_DRIVER); });
     ASSERT_NE(r, nullptr) << c.fn;
     ASSERT_EQ(r->type, T_NUMBER) << c.fn;
     EXPECT_EQ(r->u.number, c.expected) << c.fn;
+#ifdef DEBUG
     EXPECT_EQ(stack_in_use_as_temporary, before) << c.fn;
+#endif
   }
 }
-#endif  // DEBUG

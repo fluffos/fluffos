@@ -256,7 +256,9 @@ static bool dump_stage_tokens_impl(int fd, const char* name, StageDumpMode mode,
     int const nstr = mem_block[A_STRINGS].current_size / static_cast<int>(sizeof(char*));
     auto** strings = reinterpret_cast<char**>(mem_block[A_STRINGS].block);
     for (int i = 0; i < nstr; i++) {
-      free_string(strings[i]);
+      if (strings[i]) {
+        free_string(strings[i]);
+      }
     }
   }
   for (int i = 0; i < NUMAREAS; i++) {

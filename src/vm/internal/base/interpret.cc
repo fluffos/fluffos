@@ -363,16 +363,28 @@ void kill_ref(ref_t* ref) {
   }
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
 static void kill_refs_for_frame(control_stack_t* frame_csp) {
   ref_t* refp = global_ref_list;
   while (refp) {
-    if (refp->csp >= frame_csp) {
-      ref_t* ref = refp;
-      refp = refp->next;
-      kill_ref(ref);
-    } else {
-      refp = refp->next;
+    if (refp->csp < frame_csp) {
+      break;
     }
+    ref_t* ref = refp;
+    refp = refp->next;
+    kill_ref(ref);
+  }
+}
+
+static inline void kill_refs_if_needed(control_stack_t* frame_csp) {
+#if defined(__GNUC__) || defined(__clang__)
+  if (__builtin_expect(!!(global_ref_list != nullptr && global_ref_list->csp >= frame_csp), 0)) {
+#else
+  if (global_ref_list != nullptr && global_ref_list->csp >= frame_csp) {
+#endif
+    kill_refs_for_frame(frame_csp);
   }
 }
 
@@ -3053,7 +3065,8 @@ static void eval_instruction_impl(char* p) {
         if (s->type == T_NUMBER) {
           i = s->u.number--;
         } else if (s->type == T_REAL) {
-          i = s->u.real--;
+          LPC_FLOAT f = s->u.real--;
+          i = (f != 0.0);
         } else {
           error("-- of non-numeric argument\n");
         }
@@ -5075,7 +5088,7 @@ static void eval_instruction_impl(char* p) {
          * Deallocate frame and return (including any open foreach/ref state
          * belonging to this frame).
          */
-        kill_refs_for_frame(csp);
+        kill_refs_if_needed(csp);
         pop_n_elems(sp - fp + 1);
         STACK_INC;
 
@@ -5104,13 +5117,13 @@ static void eval_instruction_impl(char* p) {
           csp->framekind |= FRAME_RETURNED_FROM_CATCH;
         }
 
+        /*
+         * Deallocate frame and return (including any open foreach/ref state
+         * belonging to this frame).
+         */
+        kill_refs_if_needed(csp);
         if (sp - fp + 1) {
           sv = *sp--;
-          /*
-           * Deallocate frame and return (including any open foreach/ref state
-           * belonging to this frame).
-           */
-          kill_refs_for_frame(csp);
           pop_n_elems(sp - fp + 1);
           STACK_INC;
           DEBUG_CHECK(sp != fp, "Bad stack at F_RETURN\n");
@@ -5926,13 +5939,14 @@ static int find_line(char* p, const program_t* progp, const char** ret_file, int
   const unsigned char* li_end =
       reinterpret_cast<const unsigned char*>(progp->file_info) + progp->file_info[0];
   lns = progp->line_info;
-  if (lns + sizeof(ADDRESS_TYPE) + 1 > li_end) {
+  if (lns > li_end || static_cast<size_t>(li_end - lns) < sizeof(ADDRESS_TYPE) + 1) {
     return 4;
   }
   while (offset > *lns) {
     offset -= *lns;
     lns += (sizeof(ADDRESS_TYPE) + 1);
-    if (lns + sizeof(ADDRESS_TYPE) + 1 > li_end || offset > progp->program_size || offset < 0) {
+    if (lns > li_end || static_cast<size_t>(li_end - lns) < sizeof(ADDRESS_TYPE) + 1 ||
+        offset > progp->program_size || offset < 0) {
       debug_message("Something is wrong when looking for line number, bail out.");
       return 4;
     }

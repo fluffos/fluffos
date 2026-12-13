@@ -216,4 +216,21 @@ void do_tests() {
   ASSERT_EQ(0, g_init_a);
   ASSERT_EQ(11, helper_between_inits());
   ASSERT_EQ(0, g_init_b);
+
+  // 8. Runtime F_WHILE_DEC on an int-typed local holding a T_REAL, plus
+  //    expression-context -INT_MIN signed-overflow folding.
+  mixed mr = 0.5;
+  int xi = mr;
+  int xsteps = 0;
+  while (xi--) {
+    xsteps++;
+    if (xsteps > 5) {
+      break;
+    }
+  }
+  ASSERT_EQ(6, xsteps);
+  ASSERT_EQ(-5.5, xi);
+
+  int neg_min = -(-9223372036854775807 - 1);
+  ASSERT_EQ((-9223372036854775807 - 1), neg_min);
 }

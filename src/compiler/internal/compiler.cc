@@ -2398,7 +2398,7 @@ int validate_function_call(int f, parse_node_t* args) {
   int num_var = 0;
   parse_node_t* pn = args;
   lpc_type_t* arg_types = nullptr;
-  program_t* prog;
+  program_t* prog = FUNCTION_PROG(f);
 
   while (pn) {
     if (pn->type & 1) {
@@ -2434,7 +2434,7 @@ int validate_function_call(int f, parse_node_t* args) {
     /*
      * Check the argument types.
      */
-    if ((prog = FUNCTION_PROG(f))) {
+    if (prog) {
       int which = (FUNCTION_TEMP(f)->u.func - prog->function_table);
       if (prog->type_start) {
         int start = prog->type_start[which];
