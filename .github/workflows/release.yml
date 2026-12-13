@@ -36,6 +36,8 @@ permissions:
 jobs:
   check-changes:
     name: Check for Changes Since Last Release
+    # Every other job depends on this one, so on a fork the whole release is skipped.
+    if: github.repository == 'fluffos/fluffos'
     runs-on: ubuntu-latest
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
