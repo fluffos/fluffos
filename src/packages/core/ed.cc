@@ -2375,9 +2375,13 @@ static int docmd(int glob) {
 
     case 'H':
     case 'h':
+#ifdef RECEIVE_ED
       if ((st = print_help(*(inptr++))) < 0) {
         return st;
       }
+#else
+      (void)print_help(*(inptr++));
+#endif
       break;
 
     case 'P':
@@ -3338,7 +3342,11 @@ that help is desired for. \n",
       outstr = edout;
 #endif
 
-      if (outstr && *outstr != '\0') {  // We need to figure out the paging
+#ifdef RECEIVE_ED
+      if (outstr != nullptr && *outstr != '\0') {  // We need to figure out the paging
+#else
+      if (*outstr != '\0') {  // We need to figure out the paging
+#endif
         free_helpout(ED_BUFFER);
         int lines = 0;
 

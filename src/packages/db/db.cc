@@ -576,7 +576,8 @@ int install_db_conn(db_defn_t* defn, const dbconn_t* conn) {
 
 #ifdef PACKAGE_ASYNC
   if (!db_mut) {
-    db_mut = (pthread_mutex_t*)DMALLOC(sizeof(pthread_mutex_t), TAG_PERMANENT, "install_db_conn");
+    db_mut = static_cast<pthread_mutex_t*>(
+        DMALLOC(sizeof(pthread_mutex_t), TAG_PERMANENT, "install_db_conn"));
     pthread_mutex_init(db_mut, nullptr);
   }
 #endif
@@ -587,7 +588,8 @@ int install_db_conn(db_defn_t* defn, const dbconn_t* conn) {
     i = db_conn_alloc;
     db_conn_alloc += 10;
     if (!db_conn_list) {
-      db_conn_list = (db_t*)DCALLOC(db_conn_alloc, sizeof(db_t), TAG_DB, "install_db_conn");
+      db_conn_list =
+          static_cast<db_t*>(DCALLOC(db_conn_alloc, sizeof(db_t), TAG_DB, "install_db_conn"));
     } else {
       db_conn_list = RESIZE(db_conn_list, db_conn_alloc, db_t, TAG_DB, "install_db_conn");
     }

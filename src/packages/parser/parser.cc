@@ -227,7 +227,7 @@ static void mark_parse_result(parse_result_t* pr) {
     if (pr->res[i].args) {
       DO_MARK(pr->res[i].args, TAG_PARSER);
       for (int j = 0; j < pr->res[i].num; j++) {
-        mark_svalue(((svalue_t*)pr->res[i].args) + j);
+        mark_svalue(pr->res[i].args + j);
       }
     }
   }
@@ -642,7 +642,7 @@ void f_parse_init(vm::EfunArgs&) {
   }
 
   auto* pinfo =
-      (parse_info_t*)DCALLOC(1, sizeof(parse_info_t), TAG_PARSER, "parse_init");
+      static_cast<parse_info_t*>(DCALLOC(1, sizeof(parse_info_t), TAG_PARSER, "parse_init"));
   pinfo->ob = current_object;
   pinfo->flags = 0;
   pinfo->cache_state = ParseCacheState::Uninitialized;

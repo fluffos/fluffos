@@ -46,9 +46,11 @@ void cleanup_db_dir() {
 void do_tests() {
   mixed res;
   int h1;
+  string before_status;
 
   cleanup_db_dir();
   mkdir(DB_DIR);
+  before_status = db_status();
 
   // 1. Denied valid_write during SQLite3 db_connect() must return "Permission denied"
   // cleanly (must not pass nullptr to sqlite3_errmsg() or allocate/leak a DB slot).
@@ -61,12 +63,12 @@ void do_tests() {
   res = db_connect("", DB_DIR + "/denied.sqlite", "", __USE_SQLITE3__);
   master()->set_valid_write_probe(0);
   ASSERT_EQ("Permission denied", res);
-  ASSERT_EQ(-1, strsrch(db_status(), "(SQLite3)"));
+  ASSERT_EQ(before_status, db_status());
 
   // 2. Failed sqlite3_open() (missing parent dir) must return error string and NOT leak a DB slot.
   res = db_connect("", DB_DIR + "/no_such_subdir/fail.sqlite", "", __USE_SQLITE3__);
   ASSERT2(stringp(res) && strlen(res) > 0, "sqlite3_open failure returns error string");
-  ASSERT_EQ("", db_status());
+  ASSERT_EQ(before_status, db_status());
 
   // 3. Re-entrant db_connect() burst inside valid_write forcing RESIZE(db_conn_list)
   // used to trigger ASan heap-use-after-free in f_db_connect() because it passed
@@ -100,7 +102,7 @@ void do_tests() {
   foreach (int nh in nested_handles) {
     ASSERT_EQ(1, db_close(nh));
   }
-  ASSERT_EQ("", db_status());
+  ASSERT_EQ(before_status, db_status());
   cleanup_db_dir();
   assert_db_check_memory("packages_db_state_machines");
 }
