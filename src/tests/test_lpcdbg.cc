@@ -1698,9 +1698,8 @@ TEST(DebugSessionTest, HalfPausedAfterNonRpcStopRefreshesFramesOnInspect) {
       MockDapServer::send_event(fd, "stopped", {{"reason", "breakpoint"}, {"threadId", 1}});
       MockDapServer::send_resp(fd, req, true, {{"objects", nlohmann::json::array()}, {"total", 0}});
     } else if (cmd == "stackTrace") {
-      int const cur = ++stack_calls;
+      ++stack_calls;
       int const line = (stop_seq.load() == 1) ? 4 : 5;
-      (void)cur;
       MockDapServer::send_resp(
           fd, req, true,
           {{"stackFrames",
@@ -1862,7 +1861,7 @@ TEST(DebugSessionTest, ReconnectResetsAllSessionState) {
     } else if (cmd == "source") {
       std::string text = (conn_gen.load() == 1) ? "int old_v = 1;\nint old_fn() { return old_v; }\n"
                                                 : "// new source v2\nint new_fn() { return 2; }\n";
-      MockDapServer::send_resp(fd, req, true, {{"content", text}});
+      MockDapServer::send_resp(fd, req, true, {{"content", std::move(text)}});
     } else if (cmd == "evaluate" || cmd == "fluffos/eval") {
       MockDapServer::send_resp(fd, req, true, {{"result", "42"}, {"type", "int"}});
     } else {

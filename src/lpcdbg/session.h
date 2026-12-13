@@ -172,7 +172,7 @@ class DebugSession {
  private:
   void reset_session_state();
   void clear_paused_state(bool clear_disasm = true);
-  void enter_detached_error(const std::string& reason);
+  void enter_detached_error(std::string reason);
   bool ensure_paused_frames();
   void log(const std::string& text, MsgLevel level = MsgLevel::Normal);
   bool send_req(const std::string& cmd, const nlohmann::json& args, nlohmann::json& out_resp,

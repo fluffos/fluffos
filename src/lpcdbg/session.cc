@@ -606,14 +606,14 @@ void DebugSession::clear_paused_state(bool clear_disasm) {
   pending_stop_body_ = nlohmann::json();
 }
 
-void DebugSession::enter_detached_error(const std::string& reason) {
+void DebugSession::enter_detached_error(std::string reason) {
   clear_paused_state();
   if (is_detached()) {
     return;
   }
   state_ = SessionState::kDetachedError;
   disconnect_reason_ =
-      reason.empty() ? std::string("Debugger connection closed unexpectedly.") : reason;
+      reason.empty() ? std::string("Debugger connection closed unexpectedly.") : std::move(reason);
   log(disconnect_reason_, MsgLevel::Error);
 }
 
@@ -702,13 +702,13 @@ void DebugSession::disconnect() {
       log("Detached cleanly from " + opts_.host + ":" + std::to_string(opts_.port) + ".",
           MsgLevel::Success);
     } else {
-      enter_detached_error(err);
+      enter_detached_error(std::move(err));
     }
   }
 }
 
 void DebugSession::handle_stopped_event(const nlohmann::json& body, bool refresh_state) {
-  if (is_detached() || !is_connected()) {
+  if (!is_attached() || !is_connected()) {
     return;
   }
   clear_paused_state(false);
@@ -882,7 +882,8 @@ void DebugSession::handle_event(const nlohmann::json& ev, bool allow_rpcs,
       client_.close();
     }
     std::string reason = j_str(body, "reason", "Debugger server closed connection.");
-    enter_detached_error(reason.empty() ? std::string("Debugger connection closed.") : reason);
+    enter_detached_error(reason.empty() ? std::string("Debugger connection closed.")
+                                        : std::move(reason));
   }
 }
 
@@ -2070,7 +2071,10 @@ bool DebugSession::cmd_disassemble(const std::string& raw_arg) {
     log("Disassembly requires a paused frame.", MsgLevel::Warn);
     return false;
   }
-  if (!ensure_paused_frames() || !current_frame()) {
+  if (!ensure_paused_frames()) {
+    return false;
+  }
+  if (!current_frame()) {
     log("Disassembly requires a paused frame.", MsgLevel::Warn);
     return false;
   }
@@ -2292,8 +2296,7 @@ bool DebugSession::cmd_wait(const std::string& raw_arg) {
     ms = std::max(100, static_cast<int>(secs * 1000.0));
   }
   if (is_paused()) {
-    (void)ensure_paused_frames();
-    return true;
+    return ensure_paused_frames();
   }
   std::string stop_err;
   if (!wait_for_stop(ms, &stop_err)) {
@@ -2342,14 +2345,17 @@ bool DebugSession::pause_target() {
 
 void DebugSession::set_layout(LayoutMode mode) {
   layout_ = mode;
+  bool hydrated = true;
+  if (mode != LayoutMode::None && is_paused()) {
+    hydrated = ensure_paused_frames();
+  }
   if (eager_source_fetch_ && (mode == LayoutMode::Src || mode == LayoutMode::Split)) {
     set_eager_source_fetch(true);
   }
-  if ((mode == LayoutMode::Split || mode == LayoutMode::Asm) && is_paused()) {
-    if (ensure_paused_frames() && disasm_.empty()) {
-      std::string err;
-      (void)refresh_disasm(16, false, err);
-    }
+  if ((mode == LayoutMode::Split || mode == LayoutMode::Asm) && is_paused() && hydrated &&
+      disasm_.empty()) {
+    std::string err;
+    (void)refresh_disasm(16, false, err);
   }
 }
 

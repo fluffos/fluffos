@@ -6114,7 +6114,6 @@ TEST_F(DebuggerTest, ReattachRejectedWhileAlreadyAttached) {
 TEST_F(DebuggerTest, FastReconnectPreemptsDrainingCloseClient) {
   auto& s = dbg::g_session;
   ASSERT_TRUE(dbg::transport_init({0, "127.0.0.1", true}));
-  ASSERT_FALSE(s.listeners.empty());
 
   evutil_socket_t c1 = -1;
   evutil_socket_t c2 = -1;
@@ -6126,6 +6125,7 @@ TEST_F(DebuggerTest, FastReconnectPreemptsDrainingCloseClient) {
     s.bad_token_by_ip.clear();
     s.outq.clear();
   };
+  ASSERT_FALSE(s.listeners.empty());
 
   evutil_socket_t const lfd = evconnlistener_get_fd(s.listeners[0]);
   ASSERT_GE(lfd, 0);
@@ -6169,24 +6169,28 @@ TEST_F(DebuggerTest, FastReconnectPreemptsDrainingCloseClient) {
 
   // Put client 1 into kDrainingClose with its disconnect response buffered (disable EV_WRITE so the
   // event loop does not drain bev1 before on_accept handles client 2).
+  evutil_socket_t const fd1 = bufferevent_getfd(bev1);
+  ASSERT_NE(fd1, -1);
   ASSERT_EQ(bufferevent_disable(bev1, EV_WRITE), 0);
   dbg::dispatch_message(R"({"type":"request","seq":2,"command":"disconnect"})");
   ASSERT_EQ(s.client, bev1);
   ASSERT_EQ(s.conn_state, dbg::ClientConnState::kDrainingClose);
   EXPECT_EQ(g_lpc_debug_flags, 0u);
-  EXPECT_GT(evbuffer_get_length(bufferevent_get_output(bev1)), 0u);
+  struct evbuffer* const bev1_out = bufferevent_get_output(bev1);
+  ASSERT_NE(bev1_out, nullptr);
+  EXPECT_GT(evbuffer_get_length(bev1_out), 0u);
 
   // Reconnect immediately from client 2: on_accept must flush bev1, close it, and accept client 2.
   c2 = socket(AF_INET, SOCK_STREAM, 0);
   ASSERT_GE(c2, 0);
   ASSERT_EQ(connect(c2, reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst)), 0);
-  for (int i = 0; i < 50 && s.client == bev1; ++i) {
+  for (int i = 0; i < 50 && s.conn_state == dbg::ClientConnState::kDrainingClose; ++i) {
     dbg::transport_pump();
-    if (s.client == bev1) usleep(1000);
+    if (s.conn_state == dbg::ClientConnState::kDrainingClose) usleep(1000);
   }
   ASSERT_NE(s.client, nullptr);
-  EXPECT_NE(s.client, bev1);
   EXPECT_EQ(s.conn_state, dbg::ClientConnState::kAuthenticating);
+  EXPECT_NE(bufferevent_getfd(s.client), fd1);
   EXPECT_TRUE(s.bad_token_by_ip.empty());
 
   // Client 1 must have received its flushed disconnect response before being closed.

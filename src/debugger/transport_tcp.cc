@@ -252,8 +252,11 @@ void on_accept(struct evconnlistener* /*listener*/, evutil_socket_t fd, struct s
   try {
     auto& s = g_session;
     std::string const peer = format_peer_ip(addr);
-    auto bit = s.bad_token_by_ip.find(peer);
-    if (bit != s.bad_token_by_ip.end() && monotonic_ms() - bit->second < 1000) {
+    auto is_throttled = [&]() {
+      auto bit = s.bad_token_by_ip.find(peer);
+      return bit != s.bad_token_by_ip.end() && monotonic_ms() - bit->second < 1000;
+    };
+    if (is_throttled()) {
       // A wrong token in the last second from this IP: refuse immediately.
       evutil_closesocket(fd);
       return;
@@ -277,6 +280,11 @@ void on_accept(struct evconnlistener* /*listener*/, evutil_socket_t fd, struct s
           }
         }
         close_client_now();
+        // Closing an unauthenticated draining session may just have recorded a cooldown for `peer`.
+        if (is_throttled()) {
+          evutil_closesocket(fd);
+          return;
+        }
       } else {
         // Single-client policy: reject the newcomer, keep the active session.
         debug_message("Debugger: rejecting second concurrent client.\n");

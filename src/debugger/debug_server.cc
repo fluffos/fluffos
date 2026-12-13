@@ -943,6 +943,7 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
     return;
   }
   clear_step_state();
+  s.run_state = RunState::kRunning;
   s.pause_reason = nullptr;
   s.pause_desc = nullptr;
   update_flags();
