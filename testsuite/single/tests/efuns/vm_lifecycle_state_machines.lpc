@@ -1,0 +1,659 @@
+#include <hooks.h>
+
+#define VM_SM_DIR "/data/vm_sm"
+
+private int *attached_hooks = ({});
+private string *tmp_files = ({});
+private object *tmp_obs = ({});
+
+private promise g_defer_gate, g_defer_p;
+private int teardown_defer_ran;
+private int cancel_in_defer_ret = -1;
+private int cancel_in_defer_status = -1;
+
+private promise g_rec_gate, g_rec_p;
+private object g_cross_ob;
+private object g_rp_c1, g_rp_c2;
+private function g_rp_fp;
+private promise g_rp_never, g_rp_p;
+
+private int hook_before_ran;
+private int hook_decide_ran;
+private int hook_after_ran;
+private int efun_before_ran;
+private int efun_decide_ran;
+private int efun_after_ran;
+private string after_proceed_err = "";
+private string second_proceed_err = "";
+
+private void assert_check_memory(string label) {
+#if efun_defined(check_memory)
+  string rep = check_memory();
+  string *bad = filter(
+    explode(rep, "\n"),
+    (: $1 && $1[0] && strsrch($1, "Performing memory tests") == -1 &&
+    (strsrch($1, " is dangling.") == -1 || strsrch($1, "vm_sm") != -1) :)
+  );
+  ASSERT2(strsrch(rep, "Bad ref") == -1 && !sizeof(bad), label + ": " + rep);
+#endif
+}
+
+private void write_src(string path, string body) {
+  ASSERT2(write_file(path, body, 1), "write " + path);
+  if (member_array(path, tmp_files) == -1) {
+    tmp_files += ({ path });
+  }
+}
+
+private object load_tmp(string vpath, string body) {
+  write_src(vpath + ".lpc", body);
+  object ob = load_object(vpath);
+  ASSERT(objectp(ob));
+  if (member_array(ob, tmp_obs) == -1) {
+    tmp_obs += ({ ob });
+  }
+  return ob;
+}
+
+private void cleanup_sync_resources() {
+  foreach (int id in attached_hooks) {
+    catch(hook_detach(id));
+  }
+  attached_hooks = ({});
+  foreach (object ob in tmp_obs) {
+    if (ob) {
+      destruct(ob);
+    }
+  }
+  tmp_obs = ({});
+  g_defer_gate = 0;
+  g_defer_p = 0;
+  g_rec_gate = 0;
+  g_rec_p = 0;
+  g_cross_ob = 0;
+  g_rp_fp = 0;
+  g_rp_never = 0;
+  g_rp_p = 0;
+  if (g_rp_c1) {
+    destruct(g_rp_c1);
+    g_rp_c1 = 0;
+  }
+  if (g_rp_c2) {
+    destruct(g_rp_c2);
+    g_rp_c2 = 0;
+  }
+  foreach (
+    string vp in
+    ({ VM_SM_DIR "/rp_child_fp", VM_SM_DIR "/rp_child_async", VM_SM_DIR "/cg_probe" })
+  ) {
+    object bp = find_object(vp);
+    if (bp) {
+      destruct(bp);
+    }
+  }
+  foreach (string p in tmp_files) {
+    catch(rm(p));
+  }
+  tmp_files = ({});
+  if (file_size(VM_SM_DIR) == -2) {
+    catch(rmdir(VM_SM_DIR));
+  }
+}
+
+/* --- Hook handlers ------------------------------------------------------- */
+
+private mixed on_fn_before(
+  int id,
+  object actor,
+  object caller,
+  object target,
+  string fn,
+  mixed *args
+) {
+  hook_before_ran++;
+  assert_check_memory("HOOK_BEFORE function");
+  return 0;
+}
+
+private mixed on_fn_decide(
+  int id,
+  object actor,
+  object caller,
+  object target,
+  string fn,
+  mixed *args
+) {
+  hook_decide_ran++;
+  assert_check_memory("HOOK_DECIDE function");
+  return 0;
+}
+
+private mixed on_fn_around_once(
+  int id,
+  object actor,
+  object caller,
+  object target,
+  string fn,
+  mixed *args
+) {
+  assert_check_memory("HOOK_AROUND before proceed");
+  mixed res = hook_proceed();
+  second_proceed_err = "" + catch(hook_proceed());
+  assert_check_memory("HOOK_AROUND after proceed");
+  return res;
+}
+
+private mixed on_fn_around_simple(
+  int id,
+  object actor,
+  object caller,
+  object target,
+  string fn,
+  mixed *args
+) {
+  return hook_proceed();
+}
+
+private mixed on_fn_after(int id, object actor, object caller, object target, string fn, mixed *args,
+  mixed ret) {
+  hook_after_ran++;
+  after_proceed_err = "" + catch(hook_proceed());
+  assert_check_memory("HOOK_AFTER function");
+  return 0;
+}
+
+private mixed on_efun_before(
+  int id,
+  object actor,
+  object caller,
+  object target,
+  string fn,
+  mixed *args
+) {
+  efun_before_ran++;
+  assert_check_memory("HOOK_BEFORE efun");
+  return 0;
+}
+
+private mixed on_efun_decide(
+  int id,
+  object actor,
+  object caller,
+  object target,
+  string fn,
+  mixed *args
+) {
+  efun_decide_ran++;
+  assert_check_memory("HOOK_DECIDE efun");
+  return 0;
+}
+
+private mixed on_efun_after(int id, object actor, object caller, object target, string fn, mixed *args,
+  mixed ret) {
+  efun_after_ran++;
+  assert_check_memory("HOOK_AFTER efun");
+  return 0;
+}
+
+/* --- 1. Hooks state machines (ParkedArgs, AroundFrame, AFTER, timing) --- */
+
+private void test_hooks_state_machines() {
+  object ht = load_tmp(
+    VM_SM_DIR "/hook_target",
+    "mixed echo_compound(mixed *arr, mapping m) {\n"
+    "  return ({ arr, m, \"ok\" });\n"
+    "}\n"
+    "string inner_fn(string s) {\n"
+    "  return \"inner:\" + s;\n"
+    "}\n"
+    "string outer_fn(string s) {\n"
+    "  return \"outer(\" + this_object()->inner_fn(s) + \")\";\n"
+    "}\n"
+    "string call_proceed_in_body() {\n"
+    "  return \"\" + catch(hook_proceed());\n"
+    "}\n"
+    "int add_one(int x) {\n"
+    "  return x + 1;\n"
+    "}\n"
+    "int self_destruct_in_body() {\n"
+    "  destruct(this_object());\n"
+    "  return 99;\n"
+    "}\n");
+
+  hook_before_ran = 0;
+  hook_decide_ran = 0;
+  hook_after_ran = 0;
+  after_proceed_err = "";
+  second_proceed_err = "";
+
+  int id_b = hook_attach("function", (: on_fn_before :),
+    ([ "object": ht, "function": "echo_compound" ]), HOOK_BEFORE);
+  int id_d = hook_attach("function", (: on_fn_decide :),
+    ([ "object": ht, "function": "echo_compound" ]), HOOK_DECIDE);
+  int id_ar = hook_attach("function", (: on_fn_around_once :),
+    ([ "object": ht, "function": "echo_compound" ]), HOOK_AROUND);
+  int id_af = hook_attach("function", (: on_fn_after :),
+    ([ "object": ht, "function": "echo_compound" ]), HOOK_AFTER);
+  attached_hooks += ({ id_b, id_d, id_ar, id_af });
+
+  mixed out = ht->echo_compound(({ "a", "b" }), ([ "k": 10 ]));
+  ASSERT_EQ(1, hook_before_ran);
+  ASSERT_EQ(1, hook_decide_ran);
+  ASSERT_EQ(1, hook_after_ran);
+  ASSERT_EQ("ok", out[2]);
+  ASSERT_EQ(10, out[1]["k"]);
+  ASSERT2(strsrch(second_proceed_err, "already called") != -1,
+    "second hook_proceed error: " + second_proceed_err);
+  ASSERT2(strsrch(after_proceed_err, "no active HOOK_AROUND handler") != -1,
+    "HOOK_AFTER hook_proceed error: " + after_proceed_err);
+
+  hook_detach(id_b);
+  hook_detach(id_d);
+  hook_detach(id_ar);
+  hook_detach(id_af);
+
+  // Calling hook_proceed() from inside the proceeded body itself must say
+  // "no active HOOK_AROUND handler" rather than "already called".
+  int id_body = hook_attach("function", (: on_fn_around_simple :),
+    ([ "object": ht, "function": "call_proceed_in_body" ]), HOOK_AROUND);
+  attached_hooks += ({ id_body });
+  string body_err = ht->call_proceed_in_body();
+  ASSERT2(strsrch(body_err, "no active HOOK_AROUND handler") != -1,
+    "body hook_proceed error: " + body_err);
+  hook_detach(id_body);
+
+  // Nested HOOK_AROUND frames must stack cleanly without clobbering outer state.
+  int id_out = hook_attach("function", (: on_fn_around_once :),
+    ([ "object": ht, "function": "outer_fn" ]), HOOK_AROUND);
+  int id_in = hook_attach("function", (: on_fn_around_simple :),
+    ([ "object": ht, "function": "inner_fn" ]), HOOK_AROUND);
+  attached_hooks += ({ id_out, id_in });
+  second_proceed_err = "";
+  ASSERT_EQ("outer(inner:z)", ht->outer_fn("z"));
+  ASSERT2(strsrch(second_proceed_err, "already called") != -1,
+    "outer post-nested hook_proceed error: " + second_proceed_err);
+  hook_detach(id_out);
+  hook_detach(id_in);
+
+  // HOOK_AFTER "time" with HOOK_AROUND must record a realistic body duration.
+  int id_time = hook_attach(
+    "function",
+    "time",
+    ([ "object": ht, "function": "add_one" ]),
+    HOOK_AFTER
+  );
+  int id_ar_add = hook_attach("function", (: on_fn_around_simple :),
+    ([ "object": ht, "function": "add_one" ]), HOOK_AROUND);
+  attached_hooks += ({ id_time, id_ar_add });
+  ASSERT_EQ(42, ht->add_one(41));
+  mapping tq = hook_query(id_time);
+  ASSERT(tq["events"] >= 1);
+  ASSERT2(
+    tq["eval_us"] >= 0 && tq["eval_us"] < 5000000,
+    "unexpected AROUND eval_us: " + tq["eval_us"]
+  );
+  hook_detach(id_time);
+  hook_detach(id_ar_add);
+
+  // mark_command_giver_stack() regression: non-null command_giver saved across hook_call().
+  write_src(VM_SM_DIR "/cg_probe.lpc",
+    "void create(object target) {\n"
+    "  if (!target) return;\n"
+    "#if efun_defined(enable_commands)\n"
+    "  enable_commands();\n"
+    "#elif efun_defined(set_this_player)\n"
+    "  set_this_player(this_object());\n"
+    "#endif\n"
+    "  target->add_one(1);\n"
+    "}\n");
+  int id_cg = hook_attach("function", (: on_fn_before :),
+    ([ "object": ht, "function": "add_one" ]), HOOK_BEFORE);
+  attached_hooks += ({ id_cg });
+  hook_before_ran = 0;
+  object cg = new(VM_SM_DIR "/cg_probe", ht);
+  tmp_obs += ({ cg });
+  ASSERT_EQ(1, hook_before_ran);
+  hook_detach(id_cg);
+  destruct(cg);
+  if (find_object(VM_SM_DIR "/cg_probe")) {
+    destruct(find_object(VM_SM_DIR "/cg_probe"));
+  }
+
+  // Self-destruct inside HOOK_AROUND body + subsequent HOOK_AFTER stays safe.
+  // Use a "target" name filter for AFTER so destructing `ht` does not
+  // auto-detach the AFTER pin via hooks_owner_destructed().
+  int id_sd_ar = hook_attach("function", (: on_fn_around_simple :),
+    ([ "object": ht, "function": "self_destruct_in_body" ]), HOOK_AROUND);
+  int id_sd_af = hook_attach("function", (: on_fn_after :),
+    ([ "target": "data/vm_sm/hook_target", "function": "self_destruct_in_body" ]), HOOK_AFTER);
+  attached_hooks += ({ id_sd_ar, id_sd_af });
+  hook_after_ran = 0;
+  ASSERT_EQ(99, ht->self_destruct_in_body());
+  ASSERT(!ht);
+  ASSERT_EQ(1, hook_after_ran);
+  hook_detach(id_sd_ar);
+  hook_detach(id_sd_af);
+
+  // Efun hooks with compound args and compound result + check_memory().
+  efun_before_ran = 0;
+  efun_decide_ran = 0;
+  efun_after_ran = 0;
+  int id_eb = hook_attach(
+    "efun:implode",
+    (: on_efun_before :),
+    ([ "caller_object": this_object() ]),
+    HOOK_BEFORE
+  );
+  int id_ed = hook_attach(
+    "efun:implode",
+    (: on_efun_decide :),
+    ([ "caller_object": this_object() ]),
+    HOOK_DECIDE
+  );
+  int id_ea = hook_attach(
+    "efun:implode",
+    (: on_efun_after :),
+    ([ "caller_object": this_object() ]),
+    HOOK_AFTER
+  );
+  attached_hooks += ({ id_eb, id_ed, id_ea });
+  string *parts = ({ "hi", "there" });
+  ASSERT_EQ("hi-there", implode(parts, "-"));
+  ASSERT_EQ(1, efun_before_ran);
+  ASSERT_EQ(1, efun_decide_ran);
+  ASSERT_EQ(1, efun_after_ran);
+  hook_detach(id_eb);
+  hook_detach(id_ed);
+  hook_detach(id_ea);
+}
+
+/* --- 2. replace_program() state machine ---------------------------------- */
+
+private void verify_replace_program() {
+  // Case A: func_ref > 0 aborted replace_program cleanly with no swap.
+  ASSERT_NE(0, function_exists("extra", g_rp_c1));
+  ASSERT_EQ(77, evaluate(g_rp_fp));
+  ASSERT_EQ(77, g_rp_c1->extra());
+
+  // Case B: parked frame must be abandoned immediately without waiting for `g_rp_never` to settle,
+  // and object lifecycle flags must be recomputed for the replacement program.
+  ASSERT_EQ(0, sizeof(filter(async_info(), (: $1["object"] == $2 :), g_rp_c2)));
+  ASSERT_EQ(2, promise_status(g_rp_p));
+  ASSERT(stringp(promise_result(g_rp_p)));
+  ASSERT(strsrch(promise_result(g_rp_p), "replaced") != -1);
+#if efun_defined(debug_info)
+  string dbg_after = debug_info(0, g_rp_c2);
+  ASSERT(strsrch(dbg_after, "O_WILL_CLEAN_UP   : FALSE") != -1);
+  ASSERT(strsrch(dbg_after, "O_WILL_RESET      : FALSE") != -1);
+#endif
+  assert_check_memory("after replace_program");
+
+  g_rp_fp = 0;
+  g_rp_p = 0;
+  g_rp_never = 0;
+  destruct(g_rp_c1);
+  g_rp_c1 = 0;
+  destruct(g_rp_c2);
+  g_rp_c2 = 0;
+  RELEASE_LATCH("vm_sm replace_program");
+}
+
+private void start_replace_program_state_machine() {
+  EXPECT_LATCH("vm_sm replace_program");
+
+  load_tmp(VM_SM_DIR "/rp_base",
+    "nosave promise gate;\n"
+    "void set_gate(promise p) { gate = p; }\n"
+    "int tag() { return 1; }\n"
+    "async int parked() {\n"
+    "  int v = await gate;\n"
+    "  return v + 10;\n"
+    "}\n");
+
+  write_src(VM_SM_DIR "/rp_child_fp.lpc",
+    "inherit \"" VM_SM_DIR "/rp_base\";\n"
+    "int extra() { return 77; }\n"
+    "function get_extra_fp() { return (: extra :); }\n"
+    "void do_rp() { replace_program(\"" VM_SM_DIR "/rp_base\"); }\n");
+
+  write_src(VM_SM_DIR "/rp_child_async.lpc",
+    "inherit \"" VM_SM_DIR "/rp_base\";\n"
+    "void reset() {}\n"
+    "int clean_up(int inh) { return 0; }\n"
+    "void do_rp() { replace_program(\"" VM_SM_DIR "/rp_base\"); }\n");
+
+  // Case A: func_ref > 0 must abort replace_program cleanly with no swap.
+  g_rp_c1 = new(VM_SM_DIR "/rp_child_fp");
+  tmp_obs += ({ g_rp_c1 });
+  g_rp_fp = g_rp_c1->get_extra_fp();
+  g_rp_c1->do_rp();
+
+  // Case B: eager coroutine abandonment + flag recomputation on replace_program.
+  g_rp_c2 = new(VM_SM_DIR "/rp_child_async");
+  tmp_obs += ({ g_rp_c2 });
+#if efun_defined(debug_info)
+  string dbg_before = debug_info(0, g_rp_c2);
+  ASSERT(strsrch(dbg_before, "O_WILL_CLEAN_UP   : TRUE") != -1);
+  ASSERT(strsrch(dbg_before, "O_WILL_RESET      : TRUE") != -1);
+#endif
+  g_rp_never = promise_create();
+  g_rp_c2->set_gate(g_rp_never);
+  g_rp_p = g_rp_c2->parked();
+  ASSERT_EQ(1, sizeof(filter(async_info(), (: $1["object"] == $2 :), g_rp_c2)));
+
+  g_rp_c2->do_rp();
+  reclaim_objects();
+  call_out((: verify_replace_program :), 1);
+}
+
+/* --- 3. recompile_object() & set_reset() state machine ------------------- */
+
+private void test_recompile_and_reset_state_machine() {
+  object m = load_tmp(VM_SM_DIR "/rec_master",
+    "int ver() { return 1; }\n"
+    "int cloned_ver() { return 0; }\n");
+  object clone1 = new(VM_SM_DIR "/rec_master");
+  tmp_obs += ({ clone1 });
+
+  write_src(VM_SM_DIR "/rec_master.lpc",
+    "nosave int did_clone_probe;\n"
+    "int take_clone_probe() {\n"
+    "  if (did_clone_probe) return 0;\n"
+    "  did_clone_probe = 1;\n"
+    "  return 1;\n"
+    "}\n"
+    "int ver() { return 2; }\n"
+    "int init_probe() {\n"
+    "#if efun_defined(check_memory)\n"
+    "  string rep = check_memory();\n"
+    "  string *bad = filter(explode(rep, \"\\n\"), (: $1 && $1[0] && strsrch($1, \"Performing memory tests\") == -1 && (strsrch($1, \" is dangling.\") == -1 || strsrch($1, \"vm_sm\") != -1) :));\n"
+    "  if (strsrch(rep, \"Bad ref\") != -1 || sizeof(bad)) {\n"
+    "    error(\"check_memory failed in __INIT: \" + rep);\n"
+    "  }\n"
+    "#endif\n"
+    "  if (clonep(this_object())) {\n"
+    "    object master_ob = find_object(\"" VM_SM_DIR "/rec_master\");\n"
+    "    if (master_ob && master_ob->take_clone_probe()) {\n"
+    "      object c2 = clone_object(\"" VM_SM_DIR "/rec_master\");\n"
+    "      int v = c2->ver();\n"
+    "      destruct(c2);\n"
+    "      return v;\n"
+    "    }\n"
+    "  }\n"
+    "  return 1;\n"
+    "}\n"
+    "int cv = init_probe();\n"
+    "int cloned_ver() { return cv; }\n");
+
+  int n = recompile_object(m);
+  ASSERT_EQ(2, n);
+  // Master was updated before clone1, so clone1's __INIT cloned v2.
+  ASSERT_EQ(2, clone1->cloned_ver());
+  ASSERT_EQ(2, clone1->ver());
+  destruct(clone1);
+  destruct(m);
+
+  // set_reset() re-arms reset cleanly on an object that defines reset().
+  object rob = load_tmp(VM_SM_DIR "/reset_ob",
+    "void reset() {}\n");
+  set_reset(rob, 1);
+#if efun_defined(debug_info)
+  string rdbg = debug_info(0, rob);
+  ASSERT(strsrch(rdbg, "O_RESET_STATE     : FALSE") != -1);
+  ASSERT(strsrch(rdbg, "O_WILL_RESET      : TRUE") != -1);
+#endif
+  destruct(rob);
+}
+
+/* --- 4. async_info() hiding internal promise after promise_cancel() ------ */
+
+private promise cancel_target_gate;
+
+private async int park_cancellable() {
+  await cancel_target_gate;
+  return 1;
+}
+
+private void test_async_cancel_hides_internal_awaiting() {
+  cancel_target_gate = promise_create();
+  promise p = park_cancellable();
+  ASSERT_EQ(1, promise_cancel(p));
+
+  mixed *entries = filter(async_info(), (: $1["promise"] == $2 :), p);
+  ASSERT_EQ(1, sizeof(entries));
+  ASSERT_EQ(0, entries[0]["awaiting"]);
+
+  promise_resolve(cancel_target_gate, 0);
+  p = 0;
+  cancel_target_gate = 0;
+}
+
+/* --- 5. Asynchronous checks (call_out, defer cancel, recompile coro) ----- */
+
+private void co_string_cb(mixed *arr, string s) {
+  ASSERT_EQ("alpha", arr[0]);
+  ASSERT_EQ(42, arr[1]["k"]);
+  ASSERT_EQ("beta", s);
+  assert_check_memory("call_out string callback");
+  RELEASE_LATCH("vm_sm call_out string");
+}
+
+private void co_funptr_cb(int *nums, mapping extra) {
+  ASSERT_EQ(3, sizeof(nums));
+  ASSERT_EQ("v", extra["m"]);
+  assert_check_memory("call_out funptr callback");
+  RELEASE_LATCH("vm_sm call_out funptr");
+}
+
+private void check_cancel_in_teardown() {
+  teardown_defer_ran = 1;
+  if (g_defer_p) {
+    cancel_in_defer_status = promise_status(g_defer_p);
+    cancel_in_defer_ret = promise_cancel(g_defer_p);
+  }
+}
+
+private async int run_with_defer_teardown() {
+  defer((: check_cancel_in_teardown :));
+  await g_defer_gate;
+  return 1;
+}
+
+private void verify_cross_co(int handle) {
+  ASSERT_EQ(-1, find_call_out(handle));
+  ASSERT_EQ(1, g_cross_ob->query_fired());
+  destruct(g_cross_ob);
+  g_cross_ob = 0;
+  RELEASE_LATCH("vm_sm cross-object call_out");
+}
+
+private void verify_defer_cancel() {
+  ASSERT_EQ(1, teardown_defer_ran);
+  ASSERT_EQ(0, cancel_in_defer_status);
+  ASSERT_EQ(0, cancel_in_defer_ret);
+  ASSERT_EQ(2, promise_status(g_defer_p));
+  g_defer_p = 0;
+  g_defer_gate = 0;
+  RELEASE_LATCH("vm_sm cancel during freeing");
+}
+
+private void verify_recompile_coro() {
+  ASSERT_EQ(2, promise_status(g_rec_p));
+  ASSERT(stringp(promise_result(g_rec_p)));
+  ASSERT(strsrch(promise_result(g_rec_p), "recompiled") != -1);
+  g_rec_p = 0;
+  g_rec_gate = 0;
+  RELEASE_LATCH("vm_sm recompile parked coro");
+}
+
+private void final_cleanup() {
+  cleanup_sync_resources();
+  RELEASE_LATCH("vm_sm cleanup");
+}
+
+void do_tests() {
+  ASSERT(mkdir(VM_SM_DIR) || file_size(VM_SM_DIR) == -2);
+
+  mixed err = catch {
+    test_hooks_state_machines();
+    test_recompile_and_reset_state_machine();
+    test_async_cancel_hides_internal_awaiting();
+  };
+  if (err) {
+    cleanup_sync_resources();
+    error(err);
+  }
+
+  start_replace_program_state_machine();
+
+  EXPECT_LATCH("vm_sm call_out string");
+  call_out("co_string_cb", 0.1, ({ "alpha", ([ "k": 42 ]) }), "beta");
+
+  EXPECT_LATCH("vm_sm call_out funptr");
+  call_out((: co_funptr_cb, ({ 1, 2, 3 }) :), 0.1, ([ "m": "v" ]));
+
+  EXPECT_LATCH("vm_sm cross-object call_out");
+  g_cross_ob = load_tmp(VM_SM_DIR "/co_other",
+    "int fired, h;\n"
+    "void start() { h = call_out(\"on_fire\", 1); }\n"
+    "void on_fire() { fired = 1; }\n"
+    "int query_handle() { return h; }\n"
+    "int query_fired() { return fired; }\n");
+  g_cross_ob->start();
+  int oh = g_cross_ob->query_handle();
+  ASSERT(oh > 0);
+  ASSERT_EQ(-1, find_call_out(oh));
+  ASSERT_EQ(-1, remove_call_out(oh));
+  call_out((: verify_cross_co, oh :), 2);
+
+  EXPECT_LATCH("vm_sm cancel during freeing");
+  g_defer_gate = promise_create();
+  g_defer_p = run_with_defer_teardown();
+  call_out(function() { promise_reject(g_defer_gate, "boom"); }, 1);
+  call_out((: verify_defer_cancel :), 3);
+
+  EXPECT_LATCH("vm_sm recompile parked coro");
+  object rc = load_tmp(VM_SM_DIR "/rec_coro",
+    "nosave promise gate;\n"
+    "async int park(promise p) {\n"
+    "  gate = p;\n"
+    "  return await gate;\n"
+    "}\n");
+  g_rec_gate = promise_create();
+  g_rec_p = rc->park(g_rec_gate);
+  write_src(VM_SM_DIR "/rec_coro.lpc",
+    "int extra = 5;\n"
+    "nosave promise gate;\n"
+    "async int park(promise p) {\n"
+    "  gate = p;\n"
+    "  return await gate;\n"
+    "}\n");
+  recompile_object(rc);
+  // Debugger inspects recompiled parked coroutines until their gate settles.
+  ASSERT_EQ(1, sizeof(filter(async_info(), (: $1["promise"] == $2 :), g_rec_p)));
+  call_out(function() { promise_resolve(g_rec_gate, 9); }, 1);
+  call_out((: verify_recompile_coro :), 3);
+
+  EXPECT_LATCH("vm_sm cleanup");
+  call_out((: final_cleanup :), 4);
+}

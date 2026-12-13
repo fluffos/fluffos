@@ -3161,6 +3161,10 @@ void f_set_reset(vm::EfunArgs&, object_t* ob, std::optional<LPC_INT> seconds) {
         g_current_gametick + time_to_next_gametick(std::chrono::seconds(
                                  time_to_reset / 2 + random_number(time_to_reset / 2)));
   }
+  ob->flags &= ~O_RESET_STATE;
+  if (!(ob->flags & O_DESTRUCTED) && function_exists(APPLY_RESET, ob, 1)) {
+    ob->flags |= O_WILL_RESET;
+  }
 }
 #endif
 

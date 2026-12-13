@@ -735,6 +735,7 @@ vm::Value check_all_blocks(int flag) {
     mark_free_sentences();
     mark_iptable();
     mark_stack();
+    mark_recompile_state([](void* p) { DO_MARK(p, TAG_OBJ_VARS); });
     vm::mark_live_values();
     mark_command_giver_stack();
     mark_call_outs();

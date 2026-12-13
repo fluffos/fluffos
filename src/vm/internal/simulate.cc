@@ -116,6 +116,7 @@ void shutdownMudOS(int exit_code) {
   // queue, or those reactions (and any parked coroutine they own) leak
   // into the dead queue at exit.
   clear_call_outs();
+  clear_pending_replace_programs();
   hooks_clear(); /* no detach callbacks at shutdown */
   // Same ordering constraint as jsbridge above: drop queued promise
   // deliveries before their drain event is discarded by
@@ -857,24 +858,13 @@ static void recompile_variable_names(program_t* prog, std::vector<const char*>& 
  * object's prog_generation is bumped and call_function_pointer()
  * errors cleanly on the mismatch instead of running mis-indexed code.
  */
-int recompile_object(object_t* target) {
-  // Nested recompile_object (from a parent load's create(), or from __INIT
-  // below) would mutate the target set under the outer call's feet.
-  static bool in_recompile_object = false;
-
-  program_t* old_prog = target->prog;
-  if (!old_prog) {
-    error("recompile_object: object has no program.\n");
+static void validate_recompile_preconditions(object_t* target, program_t* old_prog) {
+  if (target->flags & O_DESTRUCTED) {
+    error("recompile_object: target object was destructed.\n");
   }
-  if (in_recompile_object) {
-    error("recompile_object: already updating; nested recompile_object is not allowed.\n");
+  if (target->prog != old_prog) {
+    error("recompile_object: '/%s' program changed during update.\n", target->obname);
   }
-  if (strrchr(target->obname, '#')) {
-    // Normalize the request: updating "a clone" really means updating
-    // the shared program; demand the master copy so the intent is clear.
-    error("recompile_object: pass the master copy, not a clone.\n");
-  }
-
   /*
    * Refuse while any frame still executes (or will return into) the old
    * program: bytecode positions and variable indices in live frames are
@@ -896,6 +886,112 @@ int recompile_object(object_t* target) {
       error("recompile_object: '/%s' has a pending replace_program().\n", ob->obname);
     }
   }
+}
+
+enum class RecompilePhase : uint8_t { Idle, Validating, Compiling, Applying };
+
+struct RecompileState {
+  RecompilePhase phase = RecompilePhase::Idle;
+  object_t* target = nullptr;
+  program_t* old_prog = nullptr;
+  program_t* new_prog = nullptr;
+  std::vector<object_t*> targets;
+  size_t next_target_idx = 0;
+  svalue_t* active_old_vars = nullptr;
+  int active_old_n = 0;
+  program_t* active_prev_prog = nullptr;
+};
+
+static RecompileState g_recompile_state;
+
+// free_prog() / free_object() poison the pointed-to variable instead of
+// setting nullptr, so always reset nullable state-machine slots explicitly.
+static inline void release_prog_ptr(program_t*& p) {
+  if (p) {
+    free_prog(&p);
+    p = nullptr;
+  }
+}
+
+static inline void release_object_ptr(object_t*& ob, const char* tag) {
+  if (ob) {
+    free_object(&ob, tag);
+    ob = nullptr;
+  }
+}
+
+#ifdef DEBUGMALLOC_EXTENSIONS
+void mark_recompile_state(void (*mark_vars)(void*)) {
+  if (g_recompile_state.target) {
+    g_recompile_state.target->extra_ref++;
+  }
+  if (g_recompile_state.old_prog) {
+    g_recompile_state.old_prog->extra_ref++;
+  }
+  if (g_recompile_state.new_prog) {
+    g_recompile_state.new_prog->extra_ref++;
+  }
+  if (g_recompile_state.active_prev_prog) {
+    g_recompile_state.active_prev_prog->extra_ref++;
+  }
+  for (size_t i = g_recompile_state.next_target_idx; i < g_recompile_state.targets.size(); i++) {
+    if (g_recompile_state.targets[i]) {
+      g_recompile_state.targets[i]->extra_ref++;
+    }
+  }
+  if (g_recompile_state.active_old_vars) {
+    mark_vars(g_recompile_state.active_old_vars);
+    for (int i = 0; i < g_recompile_state.active_old_n; i++) {
+      mark_svalue(&g_recompile_state.active_old_vars[i]);
+    }
+  }
+}
+#endif
+
+int recompile_object(object_t* target) {
+  // Nested recompile_object (from master->valid_read(), a parent load's
+  // create(), or __INIT below) would mutate the target set under the outer
+  // call's feet.
+  program_t* old_prog = target->prog;
+  if (!old_prog) {
+    error("recompile_object: object has no program.\n");
+  }
+  if (g_recompile_state.phase != RecompilePhase::Idle) {
+    error("recompile_object: already updating; nested recompile_object is not allowed.\n");
+  }
+  if (strrchr(target->obname, '#')) {
+    // Normalize the request: updating "a clone" really means updating
+    // the shared program; demand the master copy so the intent is clear.
+    error("recompile_object: pass the master copy, not a clone.\n");
+  }
+
+  validate_recompile_preconditions(target, old_prog);
+
+  g_recompile_state.phase = RecompilePhase::Validating;
+  add_ref(target, "recompile_object target");
+  reference_prog(old_prog, "recompile_object old_prog");
+  g_recompile_state.target = target;
+  g_recompile_state.old_prog = old_prog;
+  DEFER {
+    if (g_recompile_state.active_old_vars) {
+      for (int i = 0; i < g_recompile_state.active_old_n; i++) {
+        free_svalue(&g_recompile_state.active_old_vars[i], "recompile_object");
+      }
+      FREE(g_recompile_state.active_old_vars);
+      g_recompile_state.active_old_vars = nullptr;
+    }
+    g_recompile_state.active_old_n = 0;
+    release_prog_ptr(g_recompile_state.active_prev_prog);
+    for (size_t i = g_recompile_state.next_target_idx; i < g_recompile_state.targets.size(); i++) {
+      release_object_ptr(g_recompile_state.targets[i], "recompile_object");
+    }
+    g_recompile_state.targets.clear();
+    g_recompile_state.next_target_idx = 0;
+    release_prog_ptr(g_recompile_state.new_prog);
+    release_prog_ptr(g_recompile_state.old_prog);
+    release_object_ptr(g_recompile_state.target, "recompile_object target");
+    g_recompile_state.phase = RecompilePhase::Idle;
+  };
 
   // The compiled name survives old_prog's release below.
   std::string obname(old_prog->filename);
@@ -911,17 +1007,16 @@ int recompile_object(object_t* target) {
   }
   std::string source_path(pnamev->u.string);
 
-  in_recompile_object = true;
-  // error() throws, so the flag must reset on every path.
-  DEFER { in_recompile_object = false; };
+  // Re-validate after valid_read() LPC ran.
+  validate_recompile_preconditions(target, old_prog);
 
   /*
    * Recompile, resolving unloaded parents with the same iterative dance
    * as load_object() -- the recompile also re-consults the master's
    * inherit_program/include_file applies.
    */
+  g_recompile_state.phase = RecompilePhase::Compiling;
   auto inherit_chain_size = CONFIG_INT(__INHERIT_CHAIN_SIZE__);
-  program_t* new_prog = nullptr;
   for (int rounds = 0;; rounds++) {
     int f = open(source_path.c_str(), O_RDONLY);
     if (f == -1) {
@@ -941,7 +1036,7 @@ int recompile_object(object_t* target) {
       // pointer it's given in g_compile.filename for the duration of the
       // compile, so it must not be the address of a local std::string's
       // internal buffer.
-      new_prog = compile_file_fd(f, old_prog->filename);
+      g_recompile_state.new_prog = compile_file_fd(f, old_prog->filename);
     }
     restore_command_giver();
     update_compile_av(total_lines);
@@ -964,10 +1059,7 @@ int recompile_object(object_t* target) {
     FREE(inherit_file);
     inherit_file = nullptr;
 
-    if (new_prog) {
-      free_prog(&new_prog);
-      new_prog = nullptr;
-    }
+    release_prog_ptr(g_recompile_state.new_prog);
     if (strcmp(inhbuf, obbase) == 0) {
       error("Illegal to inherit self.\n");
     }
@@ -990,10 +1082,9 @@ int recompile_object(object_t* target) {
     }
   }
 
+  program_t* new_prog = g_recompile_state.new_prog;
   if (num_parse_error > 0 || new_prog == nullptr) {
-    if (new_prog) {
-      free_prog(&new_prog);
-    }
+    release_prog_ptr(g_recompile_state.new_prog);
     error("recompile_object: error compiling '/%s'.\n", obname.c_str());
   }
 
@@ -1018,33 +1109,44 @@ int recompile_object(object_t* target) {
   lpc_debugger_on_program_loaded(new_prog);
 
   // Snapshot the update set first: __INIT below runs arbitrary LPC that
-  // may load/destruct objects and reshuffle obj_list.
-  std::vector<object_t*> targets;
+  // may load/destruct objects and reshuffle obj_list. Place the master
+  // copy (`target`) first so a clone's __INIT calling clone_object()
+  // sees the updated master program rather than old_prog.
+  g_recompile_state.phase = RecompilePhase::Applying;
+  g_recompile_state.targets.clear();
+  g_recompile_state.next_target_idx = 0;
+  if (!(target->flags & O_DESTRUCTED) && target->prog == old_prog) {
+    add_ref(target, "recompile_object");
+    g_recompile_state.targets.push_back(target);
+  }
   for (object_t* ob = obj_list; ob; ob = ob->next_all) {
-    if (ob->prog == old_prog && !(ob->flags & O_DESTRUCTED)) {
+    if (ob != target && ob->prog == old_prog && !(ob->flags & O_DESTRUCTED)) {
       add_ref(ob, "recompile_object");
-      targets.push_back(ob);
+      g_recompile_state.targets.push_back(ob);
     }
   }
 
   int count = 0;
-  for (object_t* ob : targets) {
+  for (size_t idx = 0; idx < g_recompile_state.targets.size(); idx++) {
+    g_recompile_state.next_target_idx = idx;
+    object_t* ob = g_recompile_state.targets[idx];
     if (ob->flags & O_DESTRUCTED) {
       // Destructed by an earlier target's __INIT: it still carries the
       // old program and dies with it.
-      object_t* tmp = ob;
-      free_object(&tmp, "recompile_object");
+      release_object_ptr(g_recompile_state.targets[idx], "recompile_object");
+      g_recompile_state.next_target_idx = idx + 1;
       continue;
     }
-
-    svalue_t* old_vars = ob->variables;
-    program_t* prev_prog = ob->prog;
 
     // Old code running on a not-yet-swapped target (driven from an
     // earlier target's __INIT) may have registered a replace_program()
     // since the pre-flight check: computed against the program we are
     // replacing right now, so void it.
     cancel_pending_replace_program(ob);
+
+    g_recompile_state.active_old_vars = ob->variables;
+    g_recompile_state.active_old_n = old_n;
+    g_recompile_state.active_prev_prog = ob->prog;
 
     reference_prog(new_prog, "recompile_object");
     ob->prog = new_prog;
@@ -1086,6 +1188,7 @@ int recompile_object(object_t* target) {
         call___INIT(ob);
       } catch (const char*) {
         restore_context(&econ);
+        eval_note_caught_error();
         init_ok = false;
       }
       pop_context(&econ);
@@ -1093,17 +1196,19 @@ int recompile_object(object_t* target) {
     if (init_ok && !(ob->flags & O_DESTRUCTED)) {
       for (int i = 0; i < new_n; i++) {
         if (old_index[i] >= 0) {
-          assign_svalue(&ob->variables[i], &old_vars[old_index[i]]);
+          assign_svalue(&ob->variables[i], &g_recompile_state.active_old_vars[old_index[i]]);
         }
       }
     }
     // The old variable block and the old program reference are dropped
     // regardless of how __INIT fared -- ob has already moved off them.
     for (int i = 0; i < old_n; i++) {
-      free_svalue(&old_vars[i], "recompile_object");
+      free_svalue(&g_recompile_state.active_old_vars[i], "recompile_object");
     }
-    FREE(old_vars);
-    free_prog(&prev_prog);
+    FREE(g_recompile_state.active_old_vars);
+    g_recompile_state.active_old_vars = nullptr;
+    g_recompile_state.active_old_n = 0;
+    release_prog_ptr(g_recompile_state.active_prev_prog);
 
     if (init_ok && !(ob->flags & O_DESTRUCTED)) {
       // Recompute the function-presence flags load_object derives.
@@ -1126,9 +1231,14 @@ int recompile_object(object_t* target) {
 #endif
       count++;
     }
-    object_t* tmp = ob;
-    free_object(&tmp, "recompile_object");
+    release_object_ptr(g_recompile_state.targets[idx], "recompile_object");
+    g_recompile_state.next_target_idx = idx + 1;
   }
+
+  // Drop the pre-validated old_prog reference BEFORE the second debugger
+  // hot-reload notification so old_prog is deallocated cleanly when no
+  // targets or funptrs keep it alive.
+  release_prog_ptr(g_recompile_state.old_prog);
 
   // And again now that the targets have dropped the old program: its
   // addresses died with it (deallocate_program()), and a line resolved while
@@ -1137,7 +1247,7 @@ int recompile_object(object_t* target) {
   lpc_debugger_on_program_loaded(new_prog);
 
   // Drop the compile's own reference; the updated objects hold theirs.
-  free_prog(&new_prog);
+  release_prog_ptr(g_recompile_state.new_prog);
 
   return count;
 }
@@ -1623,6 +1733,7 @@ void destruct_object(object_t* ob, const char* cause) {
   if (g_hook_mask) {
     hooks_owner_destructed(ob);  // any re-attached by the prepare phase's LPC
   }
+  cancel_pending_replace_program(ob);
   remove_object_from_stack(ob);
 #ifndef NO_SHADOWS
   /*
@@ -2749,7 +2860,8 @@ void do_message(svalue_t* lclass, svalue_t* msg, array_t* scope, array_t* exclud
 }
 
 void try_reset(object_t* ob) {
-  if ((ob->next_reset < g_current_gametick) && !(ob->flags & O_RESET_STATE)) {
+  if ((ob->flags & O_WILL_RESET) && (ob->next_reset < g_current_gametick) &&
+      !(ob->flags & O_RESET_STATE)) {
     debug(d_flag, "(lazy) RESET /%s\n", ob->obname);
 
     /* need to set the flag here to prevent infinite loops in apply_low */
