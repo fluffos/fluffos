@@ -54,9 +54,22 @@ void rule_cond(parse_node_t** result, parse_node_t* expr, parse_node_t* then_bra
 
 void rule_foreach_var_defined(decl_t* result, ident_hash_elem_t* ihe) {
   if (ihe->dn.local_num != -1) {
-    CREATE_OPCODE_1(result->node, F_LOCAL_LVALUE, 0, ihe->dn.local_num);
+    if (current_function_context) {
+      current_function_context->num_locals++;
+    }
     type_of_locals_ptr[ihe->dn.local_num] &= ~LOCAL_MOD_UNUSED;
+    if (type_of_locals_ptr[ihe->dn.local_num] & LOCAL_MOD_REF) {
+      CREATE_OPCODE_1(result->node, F_REF_LVALUE, 0, ihe->dn.local_num);
+    } else {
+      CREATE_OPCODE_1(result->node, F_LOCAL_LVALUE, 0, ihe->dn.local_num);
+    }
   } else if (ihe->dn.global_num != -1) {
+    if (current_function_context) {
+      current_function_context->bindable = FP_NOT_BINDABLE;
+    }
+    if (VAR_TEMP(ihe->dn.global_num)->type & DECL_HIDDEN) {
+      yyerror("Illegal to use private variable '%s'", ihe->name);
+    }
     CREATE_OPCODE_1(result->node, F_GLOBAL_LVALUE, 0, ihe->dn.global_num);
   } else {
     char buf[256];

@@ -363,6 +363,19 @@ void kill_ref(ref_t* ref) {
   }
 }
 
+static void kill_refs_for_frame(control_stack_t* frame_csp) {
+  ref_t* refp = global_ref_list;
+  while (refp) {
+    if (refp->csp >= frame_csp) {
+      ref_t* ref = refp;
+      refp = refp->next;
+      kill_ref(ref);
+    } else {
+      refp = refp->next;
+    }
+  }
+}
+
 ref_t* make_ref(void) {
   auto* ref = reinterpret_cast<ref_t*>(DMALLOC(sizeof(ref_t), TAG_TEMPORARY, "make_ref"));
   ref->next = global_ref_list;
@@ -1717,6 +1730,9 @@ void pop_control_stack() {
       csp->trace_id.reset();
     }
   }
+#ifdef DEBUG
+  stack_in_use_as_temporary = csp->save_temporaries;
+#endif
   csp--;
 }
 
@@ -2125,6 +2141,9 @@ void setup_fake_frame(funptr_t* fun) {
    * funptr) reads and chains onto whatever stale defer_list pointer the
    * reused control-stack slot still holds. */
   csp->defers = nullptr;
+#ifdef DEBUG
+  csp->save_temporaries = stack_in_use_as_temporary;
+#endif
 
   pc = reinterpret_cast<char*>(&fake_program);
   caller_type = ORIGIN_FUNCTION_POINTER;
@@ -2146,6 +2165,9 @@ void remove_fake_frame() {
   fp = csp->fp;
   function_index_offset = csp->function_index_offset;
   variable_index_offset = csp->variable_index_offset;
+#ifdef DEBUG
+  stack_in_use_as_temporary = csp->save_temporaries;
+#endif
   csp--;
 }
 
@@ -4898,6 +4920,10 @@ static void eval_instruction_impl(char* p) {
         if (sp->type == T_NUMBER) {
           sp->u.number = !sp->u.number;
           sp->subtype = 0;
+        } else if (sp->type == T_REAL) {
+          sp->type = T_NUMBER;
+          sp->subtype = 0;
+          sp->u.number = !sp->u.real;
         } else {
           free_svalue(sp, "f_not");
           *sp = const0;
@@ -5046,8 +5072,10 @@ static void eval_instruction_impl(char* p) {
         }
 
         /*
-         * Deallocate frame and return.
+         * Deallocate frame and return (including any open foreach/ref state
+         * belonging to this frame).
          */
+        kill_refs_for_frame(csp);
         pop_n_elems(sp - fp + 1);
         STACK_INC;
 
@@ -5079,8 +5107,10 @@ static void eval_instruction_impl(char* p) {
         if (sp - fp + 1) {
           sv = *sp--;
           /*
-           * Deallocate frame and return.
+           * Deallocate frame and return (including any open foreach/ref state
+           * belonging to this frame).
            */
+          kill_refs_for_frame(csp);
           pop_n_elems(sp - fp + 1);
           STACK_INC;
           DEBUG_CHECK(sp != fp, "Bad stack at F_RETURN\n");
@@ -5885,7 +5915,7 @@ static int find_line(char* p, const program_t* progp, const char** ret_file, int
     return 2;
   }
 
-  if (!progp->line_info) {
+  if (!progp->file_info || !progp->line_info) {
     return 4;
   }
 
@@ -5893,13 +5923,18 @@ static int find_line(char* p, const program_t* progp, const char** ret_file, int
   DEBUG_CHECK2(offset > progp->program_size, "Illegal offset %d in object /%s\n", offset,
                progp->filename);
 
+  const unsigned char* li_end =
+      reinterpret_cast<const unsigned char*>(progp->file_info) + progp->file_info[0];
   lns = progp->line_info;
+  if (lns + sizeof(ADDRESS_TYPE) + 1 > li_end) {
+    return 4;
+  }
   while (offset > *lns) {
     offset -= *lns;
     lns += (sizeof(ADDRESS_TYPE) + 1);
-    if (offset > progp->program_size || offset < 0) {
+    if (lns + sizeof(ADDRESS_TYPE) + 1 > li_end || offset > progp->program_size || offset < 0) {
       debug_message("Something is wrong when looking for line number, bail out.");
-      return 0;
+      return 4;
     }
   }
 
@@ -6495,7 +6530,6 @@ void pop_context(error_context_t* econ) { current_error_context = econ->save_con
 
 /* can the error handler do this ? */
 void restore_context(error_context_t* econ) {
-  ref_t* refp;
 #ifdef PACKAGE_DWLIB
   extern int _in_reference_allowed;
   _in_reference_allowed = 0;
@@ -6529,14 +6563,5 @@ void restore_context(error_context_t* econ) {
       *++sp = const0;
     }
   }
-  refp = global_ref_list;
-  while (refp) {
-    if (refp->csp >= csp) {
-      ref_t* ref = refp;
-      refp = refp->next;
-      kill_ref(ref);
-    } else {
-      refp = refp->next;
-    }
-  }
+  kill_refs_for_frame(csp);
 }

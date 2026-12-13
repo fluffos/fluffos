@@ -48,7 +48,11 @@ void rule_switch(parse_node_t** result, parse_node_t* expr, decl_t* local_decls,
   switch_node->r.expr = cases_list;
   prepare_cases(switch_node, saved_cases_size);
   context = saved_context;
-  *result = switch_node;
+  if (local_decls->node) {
+    CREATE_STATEMENTS(*result, local_decls->node, switch_node);
+  } else {
+    *result = switch_node;
+  }
   pop_n_locals(local_decls->num);
 }
 
@@ -66,6 +70,7 @@ void rule_case_range(parse_node_t** result, parse_node_t* label1, parse_node_t* 
     yyerror("Mixed case label list not allowed");
   }
   if (label1->r.number > label2->r.number) {
+    *result = nullptr;
     return;
   }
 
@@ -177,17 +182,27 @@ void rule_constant_order(LPC_INT* result, LPC_INT val1, LPC_INT op, LPC_INT val2
 void rule_constant_lt(LPC_INT* result, LPC_INT val1, LPC_INT val2) { *result = val1 < val2; }
 
 void rule_constant_shift(LPC_INT* result, LPC_INT op, LPC_INT val1, LPC_INT val2) {
-  *result = (op == F_LSH) ? (val1 << val2) : (val1 >> val2);
+  unsigned const shift = static_cast<unsigned>(val2) & 63u;
+  *result = (op == F_LSH) ? static_cast<LPC_INT>(static_cast<uint64_t>(val1) << shift)
+                          : (val1 >> shift);
 }
 
-void rule_constant_add(LPC_INT* result, LPC_INT val1, LPC_INT val2) { *result = val1 + val2; }
+void rule_constant_add(LPC_INT* result, LPC_INT val1, LPC_INT val2) {
+  *result = static_cast<LPC_INT>(static_cast<uint64_t>(val1) + static_cast<uint64_t>(val2));
+}
 
-void rule_constant_sub(LPC_INT* result, LPC_INT val1, LPC_INT val2) { *result = val1 - val2; }
+void rule_constant_sub(LPC_INT* result, LPC_INT val1, LPC_INT val2) {
+  *result = static_cast<LPC_INT>(static_cast<uint64_t>(val1) - static_cast<uint64_t>(val2));
+}
 
-void rule_constant_mul(LPC_INT* result, LPC_INT val1, LPC_INT val2) { *result = val1 * val2; }
+void rule_constant_mul(LPC_INT* result, LPC_INT val1, LPC_INT val2) {
+  *result = static_cast<LPC_INT>(static_cast<uint64_t>(val1) * static_cast<uint64_t>(val2));
+}
 
 void rule_constant_mod(LPC_INT* result, LPC_INT val1, LPC_INT val2) {
-  if (val2) {
+  if (val2 == -1) {
+    *result = 0;
+  } else if (val2) {
     *result = val1 % val2;
   } else {
     yyerror("Modulo by zero");
@@ -196,7 +211,9 @@ void rule_constant_mod(LPC_INT* result, LPC_INT val1, LPC_INT val2) {
 }
 
 void rule_constant_div(LPC_INT* result, LPC_INT val1, LPC_INT val2) {
-  if (val2) {
+  if (val2 == -1) {
+    *result = static_cast<LPC_INT>(0ULL - static_cast<uint64_t>(val1));
+  } else if (val2) {
     *result = val1 / val2;
   } else {
     yyerror("Division by zero");
@@ -204,7 +221,9 @@ void rule_constant_div(LPC_INT* result, LPC_INT val1, LPC_INT val2) {
   }
 }
 
-void rule_constant_neg(LPC_INT* result, LPC_INT val) { *result = -val; }
+void rule_constant_neg(LPC_INT* result, LPC_INT val) {
+  *result = static_cast<LPC_INT>(0ULL - static_cast<uint64_t>(val));
+}
 
 void rule_constant_not(LPC_INT* result, LPC_INT val) { *result = !val; }
 

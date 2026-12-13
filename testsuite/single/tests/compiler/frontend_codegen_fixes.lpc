@@ -1,0 +1,219 @@
+// Regression tests for compiler front-end and codegen fixes.
+
+mixed g_init_a = catch {
+  string sa = "init_a";
+  if (!stringp(sa)) {
+    error("bad init_a");
+  }
+};
+
+class InterleavedClass {
+  int cid;
+}
+
+int helper_between_inits() {
+  int local0 = 11;
+  return local0;
+}
+
+mixed g_init_b = catch {
+  int ib = 333;
+  if (ib != 333) {
+    error("bad init_b");
+  }
+};
+
+private int sum_spread(int a, int b) {
+  return a + b;
+}
+
+private void bump_ref_param(int *arr, int ref out) {
+  foreach (out in arr) {
+    if (out == 20) {
+      out = 99;
+    }
+  }
+}
+
+private int foreach_ret_val(int *arr) {
+  foreach (int v in arr) {
+    return v;
+  }
+  return -1;
+}
+
+private int foreach_ret_te(int *arr) {
+  foreach (int v in arr) {
+    time_expression {
+      return v + 10;
+    };
+  }
+  return -1;
+}
+
+private int switch_rev_range(int x) {
+  switch (x) {
+    case 5..1:
+      return 111;
+    case 10:
+      return 222;
+    default:
+      return 333;
+  }
+}
+
+private int switch_int_min_and_shift(int x) {
+  switch (x) {
+    case (-9223372036854775807 - 1) / -1:
+      return 1;
+    case ((-9223372036854775807 - 1) % -1) + 7:
+      return 2;
+    case 1 << 64:
+      return 3;
+    default:
+      return 0;
+  }
+}
+
+private untyped_sub_str_zero() {
+  return "hi" - 0;
+}
+
+private int switch_precase_init(int x) {
+  switch (x) {
+    int y = 42;
+    string s = "pre";
+    case 1:
+      return y;
+    case 2:
+      return strlen(s);
+    default:
+      return -1;
+  }
+}
+
+void do_tests() {
+  // 1. arr[..<N] and str[..<N] (typed & untyped).
+  int *arr = ({ 1, 2, 3, 4 });
+  mixed uarr = ({ 10, 20, 30, 40 });
+  string str = "abcdef";
+  ASSERT_EQ(({ 1, 2, 3 }), arr[..<2]);
+  ASSERT_EQ(({ 1, 2, 3, 4 }), arr[..<1]);
+  ASSERT_EQ(({ 10, 20, 30 }), uarr[..<2]);
+  ASSERT_EQ("abcde", str[..<2]);
+  ASSERT_EQ("abcdef", str[..<0]);
+
+  // 2. Integer literals matching F_NEXT_FOREACH/F_LOOP_COND_* internal opcodes.
+  int w33 = 0;
+  while (33) {
+    if (++w33 == 3) {
+      break;
+    }
+  }
+  ASSERT_EQ(3, w33);
+
+  int w34 = 0;
+  while (34) {
+    if (++w34 == 4) {
+      break;
+    }
+  }
+  ASSERT_EQ(4, w34);
+
+  // 3. foreach + return and ref parameter in foreach.
+  ASSERT_EQ(5, foreach_ret_val(({ 5, 6, 7 })));
+  ASSERT_EQ(15, foreach_ret_te(({ 5, 6, 7 })));
+  int *mut = ({ 10, 20, 30 });
+  int ref_dummy = 0;
+  bump_ref_param(mut, ref ref_dummy);
+  ASSERT_EQ(({ 10, 99, 30 }), mut);
+
+  // 4. Switch edge cases: reversed range, INT_MIN / -1, % -1, 1 << 64, pre-case init.
+  ASSERT_EQ(222, switch_rev_range(10));
+  ASSERT_EQ(333, switch_rev_range(3));
+  ASSERT_EQ(1, switch_int_min_and_shift((-9223372036854775807 - 1)));
+  ASSERT_EQ(2, switch_int_min_and_shift(7));
+  ASSERT_EQ(3, switch_int_min_and_shift(1));
+  ASSERT_EQ(42, switch_precase_init(1));
+  ASSERT_EQ(3, switch_precase_init(2));
+
+  // 5. Float negation, comparison with NaN, and while (float--).
+  float zf = 0.0;
+  float nzf = 1.5;
+  ASSERT_EQ(1, !0.0);
+  ASSERT_EQ(1, !zf);
+  ASSERT_EQ(0, !nzf);
+  ASSERT_EQ(1, (zf == 0));
+
+  float inf = 1.0e308 * 10.0;
+  float nan = inf - inf;
+  mixed mnan = nan;
+  int branch_hit = 0;
+  if (nan < 1.0) {
+    branch_hit = 1;
+  }
+  ASSERT_EQ(0, branch_hit);
+  if (nan > 1.0) {
+    branch_hit = 1;
+  }
+  ASSERT_EQ(0, branch_hit);
+  if (1.0 < nan) {
+    branch_hit = 1;
+  }
+  ASSERT_EQ(0, branch_hit);
+  if (1.0 > nan) {
+    branch_hit = 1;
+  }
+  ASSERT_EQ(0, branch_hit);
+  if (mnan < 1.0) {
+    branch_hit = 1;
+  }
+  ASSERT_EQ(0, branch_hit);
+  if (mnan > 1.0) {
+    branch_hit = 1;
+  }
+  ASSERT_EQ(0, branch_hit);
+
+  float fx = 0.5;
+  int fsteps = 0;
+  while (fx--) {
+    fsteps++;
+    if (fsteps > 5) {
+      break;
+    }
+  }
+  ASSERT_EQ(6, fsteps);
+  ASSERT_EQ(-5.5, fx);
+
+  float fy = 1.0;
+  int f1 = 0;
+  while (fy--) {
+    f1++;
+  }
+  ASSERT_EQ(1, f1);
+  ASSERT_EQ(-1.0, fy);
+
+  // 6. Array literal spread/side-effect/lvalue/sizeof/function constructor/sub folding.
+  int *part = ({ 10, 20 });
+  ASSERT_EQ(({ 10, 20, 30 }), ({ part..., 30 })[0..2]);
+  ASSERT_EQ(20, ({ part..., 30 })[1]);
+
+  int sx = 0;
+  ASSERT_EQ(2, ({ sx = 1, 2 })[1]);
+  ASSERT_EQ(1, sx);
+
+  int *empty = ({});
+  ASSERT_EQ(3, sizeof(({ part..., 30 })));
+  ASSERT(catch(sizeof(({ empty[99] }))) != 0);
+
+  int cap_x = 0;
+  (: sum_spread($(cap_x = 1), 2) :);
+  ASSERT_EQ(1, cap_x);
+
+  ASSERT(catch(untyped_sub_str_zero()) != 0);
+
+  // 7. Interleaved globals around class + function didn't alias __INIT locals.
+  ASSERT_EQ(0, g_init_a);
+  ASSERT_EQ(11, helper_between_inits());
+  ASSERT_EQ(0, g_init_b);
+}

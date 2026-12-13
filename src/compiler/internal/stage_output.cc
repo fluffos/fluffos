@@ -252,8 +252,18 @@ static bool dump_stage_tokens_impl(int fd, const char* name, StageDumpMode mode,
   yylex_destroy(scanner);
   free_string(const_cast<char*>(current_file));
   current_file = nullptr;
+  if (mem_block[A_STRINGS].block) {
+    int const nstr = mem_block[A_STRINGS].current_size / static_cast<int>(sizeof(char*));
+    auto** strings = reinterpret_cast<char**>(mem_block[A_STRINGS].block);
+    for (int i = 0; i < nstr; i++) {
+      free_string(strings[i]);
+    }
+  }
   for (int i = 0; i < NUMAREAS; i++) {
     FREE(mem_block[i].block);
+    mem_block[i].block = nullptr;
+    mem_block[i].current_size = 0;
+    mem_block[i].max_size = 0;
   }
   return ok;
 }

@@ -545,6 +545,7 @@ void deactivate_current_locals() {
   int i;
 
   for (i = 0; i < current_number_of_locals; i++) {
+    locals_ptr[i].ihe->sem_value--;
     locals_ptr[i].ihe->dn.local_num = -1;
   }
 }
@@ -579,6 +580,7 @@ void clean_up_locals() {
   }
   current_number_of_locals = 0;
   max_num_locals = 0;
+  g_compile.init_max_num_locals = 0;
   locals_ptr = locals;
   type_of_locals_ptr = type_of_locals;
 }
@@ -646,9 +648,9 @@ int add_local_name(const char* str, int type, parse_node_t* optional_default_arg
   locals_ptr[idx].ihe = ihe;
   locals_ptr[idx].funcptr_default = optional_default_arg_value;
   locals_ptr[idx].runtime_index = max_num_locals;
-  if (ihe->dn.local_num == -1) {
-    ihe->sem_value++;
-  }
+  // Every entry in locals_ptr[] decrements sem_value on release/pop/cleanup,
+  // so increment unconditionally here too (including when shadowing an outer local).
+  ihe->sem_value++;
   if (max_num_locals + 1 > compile_max_num_locals) {
     compile_max_num_locals = max_num_locals + 1;
   }
@@ -1919,6 +1921,11 @@ int define_new_function(const char* name, int num_arg, int num_local, int flags,
   funp->num_local = num_local;
   funp->num_arg = num_arg;
   funp->min_arg = num_arg;
+  if (!(flags & FUNC_TRUE_VARARGS) && num_arg > 0 && num_arg <= current_number_of_locals) {
+    for (int di = num_arg - 1; di >= 0 && locals_ptr[di].funcptr_default; di--) {
+      funp->min_arg--;
+    }
+  }
   funp->type = type;
   funp->address = 0;
 #ifdef PROFILE_FUNCTIONS
@@ -2419,7 +2426,7 @@ int validate_function_call(int f, parse_node_t* args) {
       if (num_var) {
         yyerror("Illegal to pass a variable number of arguments to non-varargs function '%s'.",
                 funp->funcname);
-      } else if (funp->num_arg != num_arg && num_arg < funp->min_arg) {
+      } else if (num_arg < funp->min_arg || num_arg > funp->num_arg) {
         yyerror("Wrong number of arguments to '%s', expected: %d, minimum: %d, got: %d.",
                 funp->funcname, funp->num_arg, funp->min_arg, num_arg);
       }
@@ -2446,7 +2453,7 @@ int validate_function_call(int f, parse_node_t* args) {
     if (arg_types) {
       int arg, i, tmp;
       parse_node_t* enode = args;
-      int fnarg = funp->min_arg;
+      int fnarg = funp->num_arg;
 
       if (funflags & FUNC_TRUE_VARARGS) {
         fnarg--;
@@ -2473,14 +2480,18 @@ int validate_function_call(int f, parse_node_t* args) {
           p = strput(p, end, " of ");
           p = strput(p, end, funp->funcname);
           p = strput(p, end, " ");
-          p = get_two_types(p, end, arg_types[i], tmp);
+          p = get_two_types(p, end, arg, tmp);
           yyerror("%s", buff);
         }
         enode = enode->r.expr;
       }
     }
   }
-  return funp->type;
+  int ret = funp->type;
+  if (prog) {
+    fix_class_type(&ret, prog);
+  }
+  return ret;
 }
 
 parse_node_t* promote_to_float(parse_node_t* node) {
@@ -2726,16 +2737,27 @@ parse_node_t* validate_efun_call(int f, parse_node_t* args) {
         /* Obscene crap like: sizeof( ({ 1, i++, x + 1, foo() }) )
          *                    -> i++, foo(), 4
          */
-        if (!pn && num == 1 && IS_NODE(args->r.expr->v.expr, NODE_CALL, F_AGGREGATE)) {
-          parse_node_t *repl, *ret, *node;
+        if (!num_var && !(context & KEEP_ERRORS_CONTEXT) && num == 1 &&
+            IS_NODE(args->r.expr->v.expr, NODE_CALL, F_AGGREGATE)) {
+          parse_node_t* agg = args->r.expr->v.expr;
+          bool has_spread = false;
+          for (parse_node_t* elem = agg->r.expr; elem; elem = elem->r.expr) {
+            if (elem->type & 1) {
+              has_spread = true;
+              break;
+            }
+          }
+          if (!has_spread) {
+            parse_node_t *repl, *ret, *node;
 
-          CREATE_NUMBER(node, args->r.expr->v.expr->l.number);
-          ret = throw_away_call(args->r.expr->v.expr);
-          if (ret) {
-            CREATE_TWO_VALUES(repl, TYPE_NUMBER, ret, node);
-            return repl;
-          } else {
-            return node;
+            CREATE_NUMBER(node, agg->l.number);
+            ret = throw_away_call(agg);
+            if (ret) {
+              CREATE_TWO_VALUES(repl, TYPE_NUMBER, ret, node);
+              return repl;
+            } else {
+              return node;
+            }
           }
         }
 #endif
@@ -3871,6 +3893,7 @@ static bool prolog(std::string_view source, const char* name, void* scanner) {
     comp_trees[i] = nullptr;
   }
   compile_max_num_locals = 0;
+  g_compile.init_max_num_locals = 0;
   prog_flags = nullptr;
   func_index_map = nullptr;
   comp_sorted_funcs = nullptr;
