@@ -172,34 +172,33 @@ intptr_t logical_depth_fast(const control_stack_t* cur) {
 }
 
 // Arm a one-shot stop at the next executed instruction.
+// Stepping and pause are mutually exclusive: arming a pause clears any step in flight.
 void arm_pause(const char* reason, const char* desc) {
   auto& s = g_session;
-  s.pause_pending = true;
+  clear_step_state();
   s.pause_reason = reason;
   s.pause_desc = desc;
+  if (s.is_resuming()) {
+    s.run_state = RunState::kResumingPauseArmed;
+  } else if (!s.is_stopped()) {
+    s.run_state = RunState::kPauseArmed;
+  }
   update_flags();
 }
 
 void arm_step(StepMode mode, bool instruction) {
   auto& s = g_session;
   intptr_t const depth = logical_depth_at(csp);
+  clear_step_state();
+  s.pause_reason = nullptr;
+  s.pause_desc = nullptr;
   if (mode == StepMode::kOut && depth <= 0) {
-    s.step_mode = StepMode::kNone;
-    s.step_instruction = false;
-    s.step_file.clear();
-    s.step_line = 0;
-    invalidate_step_run_cache();
-    invalidate_step_depth_cache();
     update_flags();
     return;
   }
   s.step_mode = mode;
   s.step_instruction = instruction;
   s.step_depth = depth;
-  s.step_file.clear();
-  s.step_line = 0;
-  invalidate_step_run_cache();
-  invalidate_step_depth_cache();
   if (current_prog) {
     const char* file;
     int line;
@@ -377,7 +376,7 @@ bool handle_breakpoint_hit() {
 
     if (!err_text.empty()) {
       send_event("output", {{"category", "console"}, {"output", err_text + "\n"}});
-      if (!s.attached) return false;
+      if (!s.is_attached()) return false;
     }
     if (action == BpHitAction::kLog) {
       if (!got_line) {
@@ -392,12 +391,12 @@ bool handle_breakpoint_hit() {
         if (hit_line > 0) ev["line"] = hit_line;
       }
       send_event("output", std::move(ev));
-      if (!s.attached) return false;
+      if (!s.is_attached()) return false;
     } else if (action == BpHitAction::kStop) {
       record_stop(id);
     }
   }
-  if (!s.attached) return false;
+  if (!s.is_attached()) return false;
   if (single_stop >= 0) {
     if (multi_stops.empty()) multi_stops.push_back(single_stop);
     const char* reason =
@@ -425,6 +424,14 @@ void handle_request(const djson& msg) try {
   }
 
   if (cmd == "attach") {
+    if (s.is_attached()) {
+      send_response(msg, false, nullptr, "already attached");
+      return;
+    }
+    if (s.is_closing()) {
+      send_response(msg, false, nullptr, "connection closing");
+      return;
+    }
     const char* pw = CONFIG_STR(__RC_DEBUGGER_PASSWORD__);
     if (pw && *pw) {
       std::string token = json_str(args, "token", "");
@@ -432,21 +439,21 @@ void handle_request(const djson& msg) try {
         debug_message("Debugger: attach rejected (bad token).\n");
         record_bad_token_ip(s.client_addr);
         send_response(msg, false, nullptr, "authentication failed");
-        if (s.attached) {
-          detach_client(true);
-        } else {
-          transport_kill_client(true);
-        }
+        transport_kill_client(true);
         return;
       }
     }
-    if (!s.attached) {
+    {
       EvalLimitSnapshot saved_eval = eval_limit_save();
       set_eval(max_eval_cost > 0 ? max_eval_cost : 1000000);
       DEFER { eval_limit_restore(saved_eval); };
 
+      struct bufferevent* const start_client = s.client;
       vm::CallResult mret = vm::Call(std::string_view(s.client_addr)).safe_apply_master(
           APPLY_VALID_DEBUGGER);
+      if (s.client != start_client || s.is_attached() || s.is_closing()) {
+        return;
+      }
       if (mret.status() == vm::CallResult::kNotFound) {
         debug_message(
             "Debugger: attach from %s denied: the master object does not define "
@@ -493,9 +500,8 @@ void handle_request(const djson& msg) try {
     }
     s.local_root = std::move(root);
 
-    s.authed = true;
-    s.ever_authed = true;
-    s.attached = true;
+    s.conn_state = ClientConnState::kAttached;
+    s.was_authed_session = true;
     g_lpc_debug_poll_countdown = kPollEvery;
     update_flags();
     debug_message("Debugger: client attached.\n");
@@ -511,7 +517,7 @@ void handle_request(const djson& msg) try {
     return;
   }
 
-  if (!s.attached) {
+  if (!s.is_attached()) {
     send_response(msg, false, nullptr, "not attached");
     return;
   }
@@ -555,37 +561,33 @@ void handle_request(const djson& msg) try {
   } else if (cmd == "threads") {
     send_response(msg, true, build_threads(), nullptr);
   } else if (cmd == "pause") {
-    if (!s.stopped || s.resume) {
+    if (!s.is_stopped()) {
       arm_pause("pause", nullptr);
     }
     send_response(msg, true, djson::object(), nullptr);
   } else if (cmd == "continue") {
-    if (!s.stopped || s.resume) {
+    if (!s.is_stopped()) {
       send_response(msg, false, nullptr, "not stopped");
     } else {
-      s.step_mode = StepMode::kNone;
-      s.step_await_coro = 0;
-      s.step_await_mode = StepMode::kNone;
-      s.step_file.clear();
-      s.step_line = 0;
-      s.step_instruction = false;
-      invalidate_step_run_cache();
+      clear_step_state();
+      s.pause_reason = nullptr;
+      s.pause_desc = nullptr;
+      s.run_state = RunState::kResuming;
       update_flags();
       send_response(msg, true, djson{{"allThreadsContinued", true}}, nullptr);
-      s.resume = true;
     }
   } else if (cmd == "next" || cmd == "stepIn" || cmd == "stepOut") {
-    if (!s.stopped || s.resume) {
+    if (!s.is_stopped()) {
       send_response(msg, false, nullptr, "not stopped");
     } else {
       arm_step(cmd == "next" ? StepMode::kOver
                              : (cmd == "stepIn" ? StepMode::kIn : StepMode::kOut),
                json_str(args, "granularity", "") == "instruction");
+      s.run_state = RunState::kResuming;
       send_response(msg, true, djson::object(), nullptr);
-      s.resume = true;
     }
   } else if (cmd == "disassemble") {
-    if (!s.stopped) {
+    if (!s.is_stopped()) {
       send_response(msg, false, nullptr, "not stopped");
     } else {
       std::string err;
@@ -597,7 +599,7 @@ void handle_request(const djson& msg) try {
       }
     }
   } else if (cmd == "stackTrace") {
-    if (!s.stopped) {
+    if (!s.is_stopped()) {
       send_response(msg, false, nullptr, "not stopped");
     } else {
       int const tid = json_arg_int(args, "threadId", 1);
@@ -609,13 +611,13 @@ void handle_request(const djson& msg) try {
                     nullptr);
     }
   } else if (cmd == "scopes") {
-    if (!s.stopped) {
+    if (!s.is_stopped()) {
       send_response(msg, false, nullptr, "not stopped");
     } else {
       send_response(msg, true, build_scopes(json_arg_int(args, "frameId", 0)), nullptr);
     }
   } else if (cmd == "variables") {
-    if (!s.stopped) {
+    if (!s.is_stopped()) {
       send_response(msg, false, nullptr, "not stopped");
     } else {
       send_response(msg, true,
@@ -625,7 +627,7 @@ void handle_request(const djson& msg) try {
                     nullptr);
     }
   } else if (cmd == "setVariable") {
-    if (!s.stopped) {
+    if (!s.is_stopped()) {
       send_response(msg, false, nullptr, "not stopped");
     } else {
       std::string err;
@@ -639,11 +641,11 @@ void handle_request(const djson& msg) try {
       }
     }
   } else if (cmd == "evaluate") {
-    if (!s.stopped && json_str(args, "context", "") == "hover") {
+    if (!s.is_stopped() && json_str(args, "context", "") == "hover") {
       send_response(msg, false, nullptr, "hover evaluation is available while the VM is stopped");
     } else {
       std::string err;
-      djson body = evaluate_request(args, err, /*allow_frame=*/s.stopped);
+      djson body = evaluate_request(args, err, /*allow_frame=*/s.is_stopped());
       if (body.is_null()) {
         send_response(msg, false, nullptr, err.c_str());
       } else {
@@ -699,7 +701,7 @@ void handle_request(const djson& msg) try {
                   nullptr);
   } else if (cmd == "fluffos_eval" || cmd == "fluffos/eval") {
     std::string err;
-    djson body = evaluate_request(args, err, /*allow_frame=*/s.stopped);
+    djson body = evaluate_request(args, err, /*allow_frame=*/s.is_stopped());
     if (body.is_null()) {
       send_response(msg, false, nullptr, err.c_str());
     } else {
@@ -723,6 +725,19 @@ void handle_request(const djson& msg) try {
 }
 
 }  // namespace
+
+void clear_step_state() noexcept {
+  auto& s = g_session;
+  s.step_mode = StepMode::kNone;
+  s.step_await_coro = 0;
+  s.step_await_mode = StepMode::kNone;
+  s.step_depth = 0;
+  s.step_file.clear();
+  s.step_line = 0;
+  s.step_instruction = false;
+  invalidate_step_run_cache();
+  invalidate_step_depth_cache();
+}
 
 void invalidate_bp_cache() noexcept {
   for (auto& slot : g_session.bp_cache) {
@@ -755,7 +770,7 @@ void send_event(const char* event, djson body) {
 void update_flags() noexcept {
   auto& s = g_session;
   uint32_t f = 0;
-  if (s.attached) {
+  if (s.is_attached()) {
     f |= LPC_DEBUG_ATTACHED;
     if (!s.bp_addrs.empty()) {
       f |= LPC_DEBUG_BREAKPOINTS;
@@ -763,7 +778,7 @@ void update_flags() noexcept {
     if (s.step_mode != StepMode::kNone) {
       f |= LPC_DEBUG_STEPPING;
     }
-    if (s.pause_pending) {
+    if (s.is_pause_armed()) {
       f |= LPC_DEBUG_PAUSE_ARMED;
     }
   }
@@ -772,7 +787,7 @@ void update_flags() noexcept {
 
 void dispatch_message(const std::string& text) {
   auto& s = g_session;
-  if (!s.authed && ++s.pre_auth_msgs > kMaxPreAuthMsgs) {
+  if (!s.is_attached() && ++s.pre_auth_msgs > kMaxPreAuthMsgs) {
     debug_message("Debugger: closing client that sent %d messages without attaching.\n",
                   s.pre_auth_msgs);
     record_bad_token_ip(s.client_addr);
@@ -794,16 +809,14 @@ void dispatch_message(const std::string& text) {
 void on_client_established(struct bufferevent* bev, const std::string& peer_addr) {
   auto& s = g_session;
   s.client = bev;
-  s.authed = false;
-  s.ever_authed = false;
+  s.conn_state = ClientConnState::kAuthenticating;
+  s.was_authed_session = false;
   s.connect_time_ms = monotonic_ms();
   s.inbuf.clear();
   s.frame_state = {};
   s.outq.clear();
   s.pre_auth_msgs = 0;
   s.bad_msgs_logged = 0;
-  s.pending_close = false;
-  s.force_close = false;
   s.pending_close_since_ms = 0;
   s.client_addr = peer_addr;
   debug_message("Debugger: client connected from %s, waiting for attach.\n", s.client_addr.c_str());
@@ -814,13 +827,12 @@ void on_client_closed(struct bufferevent* bev) {
   if (bev != s.client) {
     return;
   }
-  bool const was_authed = s.authed || s.ever_authed;
+  bool const was_authed = s.was_authed_session || s.is_attached();
   std::string const peer = std::move(s.client_addr);
   s.client = nullptr;
-  s.ever_authed = false;
+  s.conn_state = ClientConnState::kDisconnected;
+  s.was_authed_session = false;
   s.client_addr.clear();
-  s.pending_close = false;
-  s.force_close = false;
   s.pending_close_since_ms = 0;
   if (!was_authed && !peer.empty()) {
     record_bad_token_ip(peer);
@@ -832,23 +844,14 @@ void on_client_closed(struct bufferevent* bev) {
 void detach_client(bool close_socket) {
   auto& s = g_session;
   breakpoints_clear_all();
-  s.step_mode = StepMode::kNone;
-  s.step_await_coro = 0;
-  s.step_file.clear();
-  s.step_line = 0;
-  s.step_instruction = false;
-  invalidate_step_run_cache();
-  invalidate_step_depth_cache();
+  clear_step_state();
   invalidate_bp_cache();
-  s.pause_pending = false;
   s.pause_reason = nullptr;
   s.pause_desc = nullptr;
   s.break_uncaught = false;
   s.break_all = false;
   s.last_error.clear();
   s.last_error_caught = false;
-  s.attached = false;
-  s.authed = false;
   s.client_supports_invalidated = false;
   s.local_root.clear();
   s.inbuf.clear();
@@ -869,19 +872,27 @@ void detach_client(bool close_socket) {
   s.source_refs.clear();
   s.ref_sources.clear();
   s.next_source_ref = 1;
-  if (s.stopped) {
-    // Never leave the mud frozen because the client went away.
-    s.resume = true;
-  }
-  update_flags();
+  // Never leave the mud frozen because the client went away: exit any active stop loop
+  // cleanly without preserving an armed pause.
+  s.run_state = s.in_stop_loop() ? RunState::kResuming : RunState::kRunning;
   if (close_socket && s.client) {
     transport_kill_client(true);
+    update_flags();
+    return;
   }
+  if (!s.client) {
+    s.conn_state = ClientConnState::kDisconnected;
+    s.was_authed_session = false;
+  } else if (s.is_attached()) {
+    s.conn_state = ClientConnState::kAuthenticating;
+    s.was_authed_session = false;
+  }
+  update_flags();
 }
 
 void release_displaced(bool force) {
   auto& s = g_session;
-  if (!force && (s.stopped || s.in_hook || csp >= &control_stack[0])) {
+  if (!force && (s.in_stop_loop() || s.in_hook || csp >= &control_stack[0])) {
     return;  // VM stack may hold in-flight lvalues into these containers
   }
   for (auto& v : s.displaced) {
@@ -905,14 +916,15 @@ void clear_eval_temps() noexcept {
 
 void debugger_tick() {
   auto& s = g_session;
-  if (s.client && s.pending_close) {
+  if (s.client && s.is_closing()) {
     if (monotonic_ms() - s.pending_close_since_ms > kPendingCloseTimeoutMs) {
       debug_message("Debugger: closing unresponsive client after drain timeout.\n");
       transport_kill_client(false);
     }
     return;
   }
-  if (s.client && !s.authed && monotonic_ms() - s.connect_time_ms > kAuthTimeoutSecs * 1000LL) {
+  if (s.client && s.conn_state == ClientConnState::kAuthenticating &&
+      monotonic_ms() - s.connect_time_ms > kAuthTimeoutSecs * 1000LL) {
     record_bad_token_ip(s.client_addr);
     debug_message("Debugger: closing client that failed to attach within %ds.\n",
                   kAuthTimeoutSecs);
@@ -926,16 +938,13 @@ __attribute__((noinline))
 void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const char* desc,
                    const char* text) {
   auto& s = g_session;
-  if (s.stopped || !s.attached || !s.client || s.pending_close || s.in_transport_callback) {
+  if (s.in_stop_loop() || !s.is_attached() || !s.client || s.is_closing() ||
+      s.in_transport_callback) {
     return;
   }
-  s.step_mode = StepMode::kNone;
-  s.step_await_coro = 0;
-  s.step_file.clear();
-  s.step_instruction = false;
-  invalidate_step_run_cache();
-  invalidate_step_depth_cache();
-  s.pause_pending = false;
+  clear_step_state();
+  s.pause_reason = nullptr;
+  s.pause_desc = nullptr;
   update_flags();
 
   // Pause and snapshot the eval timer / outoftime / hook state while stopped.
@@ -957,12 +966,11 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
     Session& sess;
     EvalLimitSnapshot& eval_snap;
     StoppedGuard(Session& target, EvalLimitSnapshot& ev) : sess(target), eval_snap(ev) {
-      sess.stopped = true;
-      sess.resume = false;
+      sess.run_state = RunState::kStopped;
     }
     ~StoppedGuard() {
-      sess.stopped = false;
-      sess.resume = false;
+      sess.run_state = (sess.run_state == RunState::kResumingPauseArmed) ? RunState::kPauseArmed
+                                                                         : RunState::kRunning;
       clear_eval_temps();
       sess.handles.clear();
       sess.handle_dedup.clear();
@@ -975,7 +983,7 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
       update_flags();
     }
   } stopped_guard(s, saved_eval);
-  while (!s.resume && s.client && !s.pending_close) {
+  while (s.run_state == RunState::kStopped && s.client && !s.is_closing()) {
     if (!transport_wait()) {
       break;
     }
@@ -1042,7 +1050,7 @@ void lpc_debugger_shutdown() {
   if (!s.enabled) {
     return;
   }
-  if (s.attached && s.client) {
+  if (s.is_attached() && s.client) {
     dbg::send_event("terminated", dbg::djson::object());
     if (!s.in_transport_callback) {
       dbg::transport_pump();
@@ -1061,7 +1069,7 @@ void lpc_debugger_shutdown() {
 
 void lpc_debugger_instruction_hook() {
   auto& s = dbg::g_session;
-  if (s.in_hook || s.stopped) {
+  if (s.in_hook || s.in_stop_loop()) {
     return;
   }
   s.in_hook = true;
@@ -1118,7 +1126,7 @@ void lpc_debugger_instruction_hook() {
 
 void lpc_debugger_on_error(const char* err, int caught) {
   auto& s = dbg::g_session;
-  if (!s.attached || s.stopped || s.in_error_hook || s.in_hook) {
+  if (!s.is_attached() || s.in_stop_loop() || s.in_error_hook || s.in_hook) {
     return;
   }
   if (!(s.break_all || (s.break_uncaught && !caught))) {
@@ -1148,19 +1156,11 @@ void lpc_debugger_on_eval_exit() noexcept {
     dbg::invalidate_step_depth_cache();
     if ((g_lpc_debug_flags & LPC_DEBUG_STEPPING) && s.step_mode != dbg::StepMode::kNone &&
         s.step_await_coro == 0 && dbg::logical_depth_at(csp) < 0) {
-      s.step_mode = dbg::StepMode::kNone;
-      s.step_instruction = false;
-      s.step_file.clear();
-      s.step_line = 0;
-      dbg::invalidate_step_run_cache();
+      dbg::clear_step_state();
       dbg::update_flags();
     }
   } catch (...) {
-    dbg::g_session.step_mode = dbg::StepMode::kNone;
-    dbg::g_session.step_instruction = false;
-    dbg::g_session.step_file.clear();
-    dbg::g_session.step_line = 0;
-    dbg::invalidate_step_run_cache();
+    dbg::clear_step_state();
     dbg::update_flags();
   }
 }
@@ -1254,7 +1254,7 @@ lpc_local_names_t** lpc_debugger_local_names(const program_t* prog) {
   return it == dbg::g_local_names.end() ? nullptr : it->second;
 }
 
-int lpc_debugger_attached() { return dbg::g_session.attached ? 1 : 0; }
+int lpc_debugger_attached() { return dbg::g_session.is_attached() ? 1 : 0; }
 
 void lpc_debugger_on_coroutine_parked(uint64_t id, intptr_t async_depth) {
   auto& s = dbg::g_session;
@@ -1294,7 +1294,8 @@ void lpc_debugger_on_coroutine_freed(uint64_t id) noexcept {
   if (s.step_await_coro == 0 || s.step_await_coro != id) {
     return;
   }
-  s.step_await_coro = 0;
+  dbg::clear_step_state();
+  dbg::update_flags();
   try {
     dbg::send_event("output",
                     {{"category", "console"},
@@ -1302,7 +1303,6 @@ void lpc_debugger_on_coroutine_freed(uint64_t id) noexcept {
                       "The async function being stepped will not resume (cancelled, or its object "
                       "was destructed or recompiled); continuing.\n"}});
   } catch (...) {
-    s.step_await_mode = dbg::StepMode::kNone;
   }
 }
 
@@ -1322,11 +1322,8 @@ int lpc_debugger_wants_local_names() { return CONFIG_INT(__RC_DEBUGGER_PORT__) >
 
 void lpc_debugger_break() {
   auto& s = dbg::g_session;
-  if (!s.attached) {
+  if (!s.is_attached() || s.in_stop_loop()) {
     return;  // hard requirement: exact no-op when no debugger is attached
   }
-  s.pause_pending = true;
-  s.pause_reason = "breakpoint";
-  s.pause_desc = "debug_break()";
-  dbg::update_flags();
+  dbg::arm_pause("breakpoint", "debug_break()");
 }

@@ -1946,7 +1946,7 @@ djson evaluate_request(const djson& args, std::string& err, bool allow_frame) {
 
   svalue_t& sv = result_val.mut_sv();
   void* const compound_ptr = compound_handle_ptr(&sv);
-  bool const can_try_pin = (g_session.stopped && allow_frame && compound_ptr != nullptr);
+  bool const can_try_pin = (g_session.is_stopped() && allow_frame && compound_ptr != nullptr);
   bool const already_pinned = can_try_pin && (g_session.eval_temp_ptrs.count(compound_ptr) > 0);
   size_t const est_bytes =
       (can_try_pin && !already_pinned && g_session.eval_temps.size() < kMaxEvalTemps)
