@@ -26,6 +26,7 @@ Mudlib Museum (285+ English & Chinese games in browser): https://mudlibs.fluffos
 - https://www.fluffos.info/mudlib-agents/
 - https://www.fluffos.info/start/
 - https://www.fluffos.info/lpmud/
+- https://www.fluffos.info/mudos-migration/
 - https://www.fluffos.info/lpc/dev-environment/
 - https://www.fluffos.info/ecosystem/
 - https://www.fluffos.info/build/
