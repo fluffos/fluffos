@@ -116,6 +116,60 @@ function freePort() {
   });
 }
 
+function freePorts(count) {
+  const servers = [];
+  const ports = [];
+  return new Promise((resolve, reject) => {
+    const closeAll = () => {
+      let left = servers.length;
+      if (left === 0) return resolve(ports);
+      for (const s of servers) {
+        try {
+          s.close(() => { if (--left === 0) resolve(ports); });
+        } catch (_) {
+          if (--left === 0) resolve(ports);
+        }
+      }
+    };
+    const next = () => {
+      if (ports.length === count) return closeAll();
+      const srv = net.createServer();
+      servers.push(srv);
+      srv.on('error', (err) => {
+        for (const s of servers) { try { s.close(); } catch (_) {} }
+        reject(err);
+      });
+      srv.listen(0, '127.0.0.1', () => {
+        ports.push(srv.address().port);
+        next();
+      });
+    };
+    next();
+  });
+}
+
+async function writeChunked(conn, data, chunkSize = 65536) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
+  for (let off = 0; off < buf.length; off += chunkSize) {
+    const slice = buf.subarray(off, Math.min(off + chunkSize, buf.length));
+    if (!conn.sock.write(slice)) {
+      await new Promise((resolve, reject) => {
+        const cleanup = () => {
+          conn.sock.removeListener('drain', onDrain);
+          conn.sock.removeListener('error', onErr);
+          conn.sock.removeListener('close', onClose);
+        };
+        const onDrain = () => { cleanup(); resolve(); };
+        const onErr = (err) => { cleanup(); reject(err); };
+        const onClose = () => { cleanup(); resolve(); };
+        conn.sock.on('drain', onDrain);
+        conn.sock.on('error', onErr);
+        conn.sock.on('close', onClose);
+      });
+    }
+  }
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const tempPaths = new Set();
@@ -183,9 +237,20 @@ async function spawnDriverWithOverrides(overrides) {
   });
   extraDrivers.add(proc);
   let dlog = '';
+  let exited = false;
+  let exitInfo = '';
   proc.stdout.on('data', (d) => { dlog += d; });
   proc.stderr.on('data', (d) => { dlog += d; });
-  await waitFor(() => dlog.includes('Initializations complete'), 60000, 'secondary driver boot');
+  proc.once('exit', (code, sig) => {
+    exited = true;
+    exitInfo = `code=${code} sig=${sig}`;
+  });
+  await waitFor(() => {
+    if (exited) {
+      throw new Error('secondary driver exited early (' + exitInfo + '):\n' + dlog.slice(-500));
+    }
+    return dlog.includes('Initializations complete');
+  }, 60000, 'secondary driver boot');
   return {
     stop() {
       extraDrivers.delete(proc);
@@ -397,7 +462,6 @@ async function testCommInputCharmodeNoEcho(wsPort, tPort) {
     '',
   ].join('\n'));
 
-  const clones = [];
   const t1 = await connectTcp(tPort);
   const t2 = await connectTcp(tPort);
   try {
@@ -509,7 +573,6 @@ async function testCommInputCharmodeNoEcho(wsPort, tPort) {
       'write("|DEL|"); return 0',
       '|DEL|', 15000).catch(() => {});
     removeTempFile(probeFile);
-    void clones;
   }
 }
 
@@ -574,21 +637,41 @@ async function testCommSnoopAndBufferFraming(wsPort, tPort) {
     t4.write('eval write("|L1|"); return 0\r\n\x7f\x7f\x7f\x7feval write("|L2|"); return 0\r\n');
     await waitFor(() => t4.buf.includes('|L1|') && t4.buf.includes('|L2|'), 10000, 'backspace floor L1+L2');
 
-    // Overlong telnet line with split \r / \n discards cleanly without corrupting next line.
+    // Overlong telnet line (> MAX_TEXT = 1 MiB) with split \r / \n discards cleanly
+    // without executing the prefix or corrupting the next line.
     t4.clear();
-    t4.write('a'.repeat(2500) + '\r');
-    await sleep(60);
+    await writeChunked(
+      t4, 'eval write("|SHOULD_NOT_RUN|"); return 0;' + 'a'.repeat(1024 * 1024 + 4096) + '\r');
+    await sleep(100);
     t4.write('\neval write("|AFTER_LONG|"); return 0\r\n');
-    await waitFor(() => t4.buf.includes('|AFTER_LONG|'), 10000, 'AFTER_LONG');
+    await waitFor(() => t4.buf.includes('|AFTER_LONG|'), 15000, 'AFTER_LONG');
+    if (t4.buf.includes('|SHOULD_NOT_RUN|')) {
+      return record(name, false, 'overlong telnet prefix was executed instead of discarded');
+    }
 
-    // Overlong chunk while SINGLE_CHAR (get_char) active delivers single char cleanly.
+    // Overlong chunk (> MAX_TEXT) while SINGLE_CHAR (get_char) active never delivers
+    // discarded 'z' bytes and recovers cleanly on the next line.
     t4.clear();
-    t4.write('eval get_char("cb"); write("|GC_LONG|"); return 0\r\n');
+    t4.write('eval get_char((: write("|GC=" + $1 + "|") :)); write("|GC_LONG|"); return 0\r\n');
     await waitFor(() => t4.buf.includes('|GC_LONG|'), 10000, 'GC_LONG');
     t4.clear();
-    t4.write('q' + 'z'.repeat(2500));
+    await writeChunked(t4, 'q' + 'z'.repeat(1024 * 1024 + 4096) + '\r\n');
     await sleep(80);
-    t4.write('\r\neval write("|AFTER_GC_LONG|"); return 0\r\n');
+    const inInpOut = await evalWs(
+      wsPort,
+      'eval int any_inp = 0; foreach (object u in users()) if (in_input(u)) any_inp = 1; ' +
+      'write(sprintf("|INP=%d|", any_inp)); return 0',
+      '|INP=', 15000);
+    if (inInpOut.includes('|INP=1|')) {
+      t4.write('k');
+      await waitFor(() => t4.buf.includes('|GC=k|'), 10000, 'GC=k after overflow');
+    } else {
+      await waitFor(() => t4.buf.includes('|GC=q|'), 10000, 'GC=q before overflow');
+    }
+    if (t4.buf.includes('|GC=z|')) {
+      return record(name, false, 'discarded overlong byte delivered to get_char');
+    }
+    t4.write('eval write("|AFTER_GC_LONG|"); return 0\r\n');
     await waitFor(() => t4.buf.includes('|AFTER_GC_LONG|'), 10000, 'AFTER_GC_LONG');
 
     record(name, true);
@@ -636,11 +719,13 @@ async function testCommApplyCacheAndAsciiPort(wsPort) {
 
   const recompFile = writeTempMudlibFile(recompRel, [
     'void arm_exec(object u) { exec(this_object(), u); }',
+    'void write_prompt() { receive("|PR|"); }',
     '',
   ].join('\n'));
 
   const baseFile = writeTempMudlibFile(baseRel, [
     'void arm_exec(object u) { exec(this_object(), u); }',
+    'void write_prompt() { receive("|PR|"); }',
     '',
   ].join('\n'));
 
@@ -673,11 +758,25 @@ async function testCommApplyCacheAndAsciiPort(wsPort) {
     t1.clear();
     t1.write('eval load_object("/data/e2e_comm_cache")->arm_exec(this_player()); write("|CE|"); return 0\r\n');
     await waitFor(() => t1.buf.includes('|CE|'), 10000, 'CE exec');
-    await sleep(50);
     t1.write('cmd1\r\n');
-    await sleep(80);
+    let csReady = false;
+    const csDeadline = Date.now() + 10000;
+    while (Date.now() < csDeadline) {
+      const st = await evalWs(
+        wsPort,
+        'eval write("|CS=" + load_object("/data/e2e_comm_cache")->query_state() + "|"); return 0',
+        '|CS=', 15000);
+      if (st.includes('|CS=1:1:|')) {
+        csReady = true;
+        break;
+      }
+      await sleep(20);
+    }
+    if (!csReady) {
+      return record(name, false, 'timed out waiting for CS=1:1: after cmd1');
+    }
     t1.write('cmd2\r\n');
-    await waitFor(() => t1.buf.includes('|WP=2|'), 5000, 'WP=2 after cmd2');
+    await waitFor(() => t1.buf.includes('|WP=2|'), 10000, 'WP=2 after cmd2');
     const cstate = await evalWs(
       wsPort,
       'eval write("|CS=" + load_object("/data/e2e_comm_cache")->query_state() + "|"); return 0',
@@ -687,14 +786,17 @@ async function testCommApplyCacheAndAsciiPort(wsPort) {
     }
 
     // 2. recompile_object() re-arms cleared apply cache.
+    t2.clear();
     t2.write('eval load_object("/data/e2e_comm_recomp")->arm_exec(this_player()); write("|RE|"); return 0\r\n');
-    await waitFor(() => t2.buf.includes('|RE|'), 10000, 'RE exec');
+    await waitFor(() => t2.buf.includes('|RE|') && t2.buf.includes('Result = 0'), 10000, 'RE exec');
+    t2.clear();
     t2.write('clear_cache_cmd\r\n');
-    await sleep(60);
+    await waitFor(() => t2.buf.includes('|PR|'), 10000, 'clear_cache_cmd t2');
     writeTempMudlibFile(recompRel, [
       'string *seen = ({});',
       'void arm_exec(object u) { exec(this_object(), u); }',
-      'int process_input(string s) { seen += ({ s }); return 1; }',
+      'void write_prompt() { receive("|PR|"); }',
+      'int process_input(string s) { seen += ({ s }); receive("|R_PI|"); return 1; }',
       'string query_seen() { return implode(seen, ","); }',
       '',
     ].join('\n'));
@@ -705,8 +807,9 @@ async function testCommApplyCacheAndAsciiPort(wsPort) {
     if (!rc.includes('|RC=1|')) {
       return record(name, false, 'recompile_object failed: ' + rc.slice(-200));
     }
+    t2.clear();
     t2.write('after_recomp\r\n');
-    await sleep(60);
+    await waitFor(() => t2.buf.includes('|R_PI|'), 10000, 'R_PI after_recomp');
     const seenOut = await evalWs(
       wsPort,
       'eval write("|RS=" + load_object("/data/e2e_comm_recomp")->query_seen() + "|"); return 0',
@@ -716,16 +819,19 @@ async function testCommApplyCacheAndAsciiPort(wsPort) {
     }
 
     // 3. shadow() re-arms cleared apply cache.
+    t3.clear();
     t3.write('eval load_object("/data/e2e_comm_base")->arm_exec(this_player()); write("|SE|"); return 0\r\n');
-    await waitFor(() => t3.buf.includes('|SE|'), 10000, 'SE exec');
+    await waitFor(() => t3.buf.includes('|SE|') && t3.buf.includes('Result = 0'), 10000, 'SE exec');
+    t3.clear();
     t3.write('clear_cache_cmd\r\n');
-    await sleep(60);
+    await waitFor(() => t3.buf.includes('|PR|'), 10000, 'clear_cache_cmd t3');
     await evalWs(
       wsPort,
       'eval load_object("/data/e2e_comm_shadow")->go(find_object("/data/e2e_comm_base")); write("|SH_ON|"); return 0',
       '|SH_ON|', 15000);
+    t3.clear();
     t3.write('after_shadow\r\n');
-    await sleep(60);
+    await waitFor(() => t3.buf.includes('|PR|'), 10000, 'PR after_shadow');
     const shOut = await evalWs(
       wsPort,
       'eval write("|SS=" + load_object("/data/e2e_comm_base")->query_sh() + "|"); return 0',
@@ -734,10 +840,8 @@ async function testCommApplyCacheAndAsciiPort(wsPort) {
       return record(name, false, 'shadow() did not re-arm apply cache: ' + shOut.slice(-200));
     }
 
-    // 4. PORT_TYPE_ASCII multi-line CRLF + overlong (> 3000 B) skip on secondary driver.
-    const ctrlPort = await freePort();
-    const secWsPort = await freePort();
-    const asciiPort = await freePort();
+    // 4. PORT_TYPE_ASCII multi-line CRLF + overlong (> MAX_TEXT = 1 MiB) skip on secondary driver.
+    const [ctrlPort, secWsPort, asciiPort] = await freePorts(3);
     asciiSec = await spawnDriverWithOverrides({
       'port number': ctrlPort,
       'external_port_2': `websocket ${secWsPort}`,
@@ -755,8 +859,14 @@ async function testCommApplyCacheAndAsciiPort(wsPort) {
       () => asciiSock.buf.includes('|PI=line1|') && asciiSock.buf.includes('|PI=line2|'),
       10000, 'ASCII multi-line PI line1+line2');
     asciiSock.clear();
-    asciiSock.write('x'.repeat(3000) + '\r\nline3\r\n');
-    await waitFor(() => asciiSock.buf.includes('|PI=line3|'), 10000, 'ASCII overlong skip PI line3');
+    await writeChunked(
+      asciiSock, 'OVERLONG_PREFIX_' + 'x'.repeat(1024 * 1024 + 4096) + '\r');
+    await sleep(100);
+    asciiSock.write('\nline3\r\n');
+    await waitFor(() => asciiSock.buf.includes('|PI=line3|'), 15000, 'ASCII overlong skip PI line3');
+    if (asciiSock.buf.includes('OVERLONG_PREFIX_') || asciiSock.buf.includes('|PI=xxxx')) {
+      return record(name, false, 'ASCII overlong prefix was delivered instead of discarded');
+    }
 
     record(name, true);
   } finally {
@@ -791,7 +901,10 @@ async function main() {
   let log = '';
   driver.stdout.on('data', (d) => { log += d; });
   driver.stderr.on('data', (d) => { log += d; });
+  let cleaned = false;
   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     try { driver.kill('SIGKILL'); } catch (_) {}
     for (const p of extraDrivers) {
       try { p.kill('SIGKILL'); } catch (_) {}
@@ -804,6 +917,8 @@ async function main() {
     try { fs.rmSync(path.join(suiteDir, 'tmp_eval_file.c'), { force: true }); } catch (_) {}
   };
   process.on('exit', cleanup);
+  process.on('SIGINT', () => { cleanup(); process.exit(1); });
+  process.on('SIGTERM', () => { cleanup(); process.exit(1); });
 
   const t0 = Date.now();
   while (!log.includes('Initializations complete')) {

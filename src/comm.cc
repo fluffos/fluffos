@@ -480,7 +480,7 @@ void comm_ascii_received(interactive_t* ip, const char* data, size_t len) {
     ip->text_end += static_cast<int>(chunk);
     off += chunk;
 
-    if (ip->input_buf_state != InputBufState::Accumulating) {
+    if (input_buf_skipping(ip)) {
       auto* nl = reinterpret_cast<char*>(
           memchr(ip->text + ip->text_start, '\n', ip->text_end - ip->text_start));
       if (!nl) {
@@ -509,7 +509,7 @@ void comm_ascii_received(interactive_t* ip, const char* data, size_t len) {
         *--nl = 0;
       }
 
-      if (!(ip->ob->flags & O_DESTRUCTED)) {
+      if (ip->ob && !(ip->ob->flags & O_DESTRUCTED)) {
         char* str = new_string(nl - p, "PORT_ASCII");
         memcpy(str, p, nl - p + 1);
         push_malloced_string(str);
@@ -785,7 +785,9 @@ static int escape_command(interactive_t* ip, const char* user_command) {
   }
 #endif
 #if defined(F_INPUT_TO) || defined(F_GET_CHAR)
-  if (ip->input_to && !(ip->iflags & I_SINGLE_CHAR)) {
+  DEBUG_CHECK((ip->input_owner != InputOwner::None) != (ip->input_to != nullptr),
+              "input_owner out of sync with input_to");
+  if (ip->input_owner == InputOwner::InputTo && !(ip->iflags & I_SINGLE_CHAR)) {
     return 1;
   }
 #endif
@@ -916,8 +918,12 @@ exit:
   /*
    * Print a prompt if user is still here.
    */
-  if (IP_VALID(ip, command_giver) && ip->input_to == nullptr) {
-    print_prompt(ip);
+  if (IP_VALID(ip, command_giver)) {
+    DEBUG_CHECK((ip->input_owner != InputOwner::None) != (ip->input_to != nullptr),
+                "input_owner out of sync with input_to");
+    if (ip->input_owner == InputOwner::None) {
+      print_prompt(ip);
+    }
   }
   /* write_prompt() is LPC: check again. */
   if (IP_VALID(ip, command_giver)) {
@@ -1207,7 +1213,9 @@ int comm_cancel_input_to(interactive_t* ip) {
     return -2;
   }
 #if defined(F_INPUT_TO) || defined(F_GET_CHAR)
-  if (!ip->input_to) {
+  DEBUG_CHECK((ip->input_owner != InputOwner::None) != (ip->input_to != nullptr),
+              "input_owner out of sync with input_to");
+  if (ip->input_owner == InputOwner::None || !ip->input_to) {
     return -1;
   }
   release_input_to_sentence(ip, "remove_get_char");
@@ -1237,7 +1245,9 @@ static int call_function_interactive(interactive_t* i, char* str) {
 
   InteractiveScope const scope;
 
-  if (!(sent = i->input_to)) {
+  DEBUG_CHECK((i->input_owner != InputOwner::None) != (i->input_to != nullptr),
+              "input_owner out of sync with input_to");
+  if (i->input_owner == InputOwner::None || !(sent = i->input_to)) {
     return 0;
   }
   i->iflags &= ~NOESC;
@@ -1360,7 +1370,12 @@ int set_call(object_t* ob, sentence_t* sent, int flags) {
     return (0);
   }
   auto* ip = ob->interactive;
-  if (ip == nullptr || conn_closing(ip) || ip->input_to) {
+  if (ip == nullptr || conn_closing(ip)) {
+    return (0);
+  }
+  DEBUG_CHECK((ip->input_owner != InputOwner::None) != (ip->input_to != nullptr),
+              "input_owner out of sync with input_to");
+  if (ip->input_owner != InputOwner::None || ip->input_to) {
     return (0);
   }
   ip->input_to = sent;
