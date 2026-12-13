@@ -1,9 +1,13 @@
 ---
-title: MudOS, LPMUD, and LPC
+title: MudOS (Now FluffOS) — LPMUD Driver, Download & LPC Guide
+sidebar_label: MudOS, LPMUD, LPC
 slug: /lpmud
-description: FluffOS is the actively maintained MudOS successor — an LPMUD driver that compiles and runs LPC. What MudOS, LPMUD, and LPC are, and how to start.
+description: Looking for MudOS? FluffOS is the actively maintained MudOS successor — get the driver, read LPC & efun docs, or play 285+ classic LPMUDs in your browser.
 keywords:
   - MudOS
+  - MudOS download
+  - what is MudOS
+  - MudOS successor
   - LPMUD
   - LPMud
   - LPC
