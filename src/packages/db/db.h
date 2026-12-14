@@ -1,6 +1,8 @@
 #ifndef PACKAGES_DB_H
 #define PACKAGES_DB_H
 
+#include <cstdint>
+
 #ifdef USE_POSTGRES
 #include <libpq-fe.h>
 #endif
@@ -18,6 +20,7 @@
 union dbconn_t {
 #ifdef USE_POSTGRES
   struct tmp_postgres {
+    char errormsg[256];
     PGconn* conn;
     PGresult* res;
   } postgres;
@@ -58,13 +61,13 @@ struct db_defn_t {
   char* (*error)(dbconn_t*);
 };
 
-#define DB_FLAG_EMPTY 0x1
+enum class DbSlotState : uint8_t { Free = 0, Open };
 
 struct db_t {
-  int flags;
+  DbSlotState state;
   db_defn_t* type;
   union dbconn_t c;
-  /* Changes every time the slot is handed out (create_db_conn()). A handle
+  /* Changes every time the slot is handed out (install_db_conn()). A handle
    * is just the slot number, reused after db_close(); work that outlives the
    * call that named the handle (an async_db_exec() query queued for a
    * worker) records this to tell its connection from a later one. */

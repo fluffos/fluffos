@@ -1,0 +1,116 @@
+// Regression tests for packages/db explicit DbSlotState state machine,
+// connect-before-allocate slot safety, and SQLite3 error-path lock safety.
+
+#if defined(__PACKAGE_DB__) && defined(__USE_SQLITE3__)
+#define DB_DIR "/data/db_sm"
+
+int *nested_handles = ({});
+
+void assert_db_check_memory(string label) {
+#if efun_defined(check_memory)
+  string rep = check_memory();
+  ASSERT2(stringp(rep), label + ": check_memory returned string");
+  ASSERT2(strsrch(rep, "Bad ref") == -1, label + ": unexpected Bad ref: " + rep);
+  foreach (string line in explode(rep, "\n")) {
+    if (!strlen(line)) {
+      continue;
+    }
+    if (strsrch(line, " is dangling.") != -1) {
+      if (strsrch(line, "data/db_sm") != -1) {
+        ASSERT2(0, label + ": own object dangling: " + line);
+      }
+      continue;
+    }
+    if (strsrch(line, "Bad ref") != -1 || strsrch(line, "WARNING:") != -1 ||
+      strsrch(line, "unaccounted") != -1 || strsrch(line, "orphan") != -1 ||
+      strsrch(line, "Found allocated") != -1) {
+      ASSERT2(0, label + ": check_memory warning: " + line);
+    }
+  }
+#endif
+}
+
+void cleanup_db_dir() {
+  mixed *entries = get_dir(DB_DIR + "/");
+  if (arrayp(entries)) {
+    foreach (string f in entries) {
+      if (f == "." || f == "..") {
+        continue;
+      }
+      rm(DB_DIR + "/" + f);
+    }
+  }
+  rmdir(DB_DIR);
+}
+
+void do_tests() {
+  mixed res;
+  int h1;
+  string before_status;
+
+  cleanup_db_dir();
+  mkdir(DB_DIR);
+  before_status = db_status();
+
+  // 1. Denied valid_write during SQLite3 db_connect() must return "Permission denied"
+  // cleanly (must not pass nullptr to sqlite3_errmsg() or allocate/leak a DB slot).
+  master()->set_valid_write_probe(function(string file, mixed ob, string func) {
+    if (func == "sqlite3_connect" && strsrch(file, "db_sm/denied.sqlite") != -1) {
+      return 0;
+    }
+    return 1;
+  });
+  res = db_connect("", DB_DIR + "/denied.sqlite", "", __USE_SQLITE3__);
+  master()->set_valid_write_probe(0);
+  ASSERT_EQ("Permission denied", res);
+  ASSERT_EQ(before_status, db_status());
+
+  // 2. Failed sqlite3_open() (missing parent dir) must return error string and NOT leak a DB slot.
+  res = db_connect("", DB_DIR + "/no_such_subdir/fail.sqlite", "", __USE_SQLITE3__);
+  ASSERT2(stringp(res) && strlen(res) > 0, "sqlite3_open failure returns error string");
+  ASSERT_EQ(before_status, db_status());
+
+  // 2b. Unknown DB type returns an explicit error string rather than silent 0.
+  res = db_connect("", "", "", 99999);
+  ASSERT2(stringp(res) && strlen(res) > 0, "unknown DB type returns error string");
+  ASSERT_EQ(before_status, db_status());
+
+  // 3. Re-entrant db_connect() burst inside valid_write forcing RESIZE(db_conn_list)
+  // used to trigger ASan heap-use-after-free in f_db_connect() because it passed
+  // &(db->c) into db->type->connect() before growing db_conn_list!
+  nested_handles = ({});
+  master()->set_valid_write_probe(function(string file, mixed ob, string func) {
+    if (func == "sqlite3_connect" && strsrch(file, "db_sm/outer.sqlite") != -1) {
+      master()->set_valid_write_probe(0);
+      for (int i = 0; i < 14; i++) {
+        int nh = db_connect("", sprintf("%s/inner_%d.sqlite", DB_DIR, i), "", __USE_SQLITE3__);
+        ASSERT2(intp(nh) && nh > 0, "inner nested db_connect handle");
+        nested_handles += ({ nh });
+      }
+    }
+    return 1;
+  });
+  h1 = db_connect("", DB_DIR + "/outer.sqlite", "", __USE_SQLITE3__);
+  master()->set_valid_write_probe(0);
+  ASSERT2(intp(h1) && h1 > 0, "outer db_connect succeeded after resize: " + sprintf("%O", h1));
+  ASSERT_EQ(14, sizeof(nested_handles));
+
+  // Verify outer and all inner handles execute SQL and close cleanly without deadlocking.
+  ASSERT_EQ(0, db_exec(h1, "CREATE TABLE t (x INT)"));
+  res = db_exec(h1, "NOT VALID SQL SYNTAX");
+  ASSERT2(stringp(res), "invalid SQL returns error string");
+  ASSERT_EQ(0, db_exec(h1, "INSERT INTO t VALUES (42)"));
+  ASSERT_EQ(1, db_exec(h1, "SELECT x FROM t"));
+  ASSERT_EQ(({ 42 }), db_fetch(h1, 1));
+  ASSERT_EQ(1, db_close(h1));
+
+  foreach (int nh in nested_handles) {
+    ASSERT_EQ(1, db_close(nh));
+  }
+  ASSERT_EQ(before_status, db_status());
+  cleanup_db_dir();
+  assert_db_check_memory("packages_db_state_machines");
+}
+#else
+void do_tests() { ASSERT(1); }
+#endif

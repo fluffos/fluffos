@@ -78,6 +78,10 @@
 #include "packages/core/ed.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
+#include <string>
+#include <utility>
 
 #include "packages/core/file.h"
 #include "packages/core/regexp.h"
@@ -114,14 +118,14 @@ static int dolst(int /*line1*/, int /*line2*/);
 static int esc (char **);
 */
 
-static void do_output(char* /*str*/);
+static int do_output(char* /*str*/);
 static int doprnt(int /*from*/, int /*to*/);
 static int prntln(char* /*str*/, char* /*outstr*/, int /*vflg*/, int /*lineno*/);
 static int egets(char* /*str*/, int /*size*/, FILE* /*stream*/);
 static int doread(int /*lin*/, const char* /*fname*/);
 static int dowrite(int /*from*/, int /*to*/, const char* /*fname*/, int /*apflg*/);
 static int find(regexp* /*pat*/, int /*dir*/);
-static char* getfn(int /*writeflg*/);
+static int getfn(int /*writeflg*/, std::string* /*out_file*/);
 static int getnum(int /*first*/);
 static int getone();
 static int getlst();
@@ -145,12 +149,12 @@ static void report_status(int /*status*/);
 
 #ifndef OLD_ED
 static char* object_ed_results(void);
-static ed_buffer_t* add_ed_buffer(object_t*);
 static void object_free_ed_buffer(void);
 #endif
 
-static void print_help(int arg);
+static int print_help(int arg);
 static void print_help2();
+static void free_helpout(ed_buffer_t* buf);
 static void count_blanks(int line);
 static void _count_blanks(char* str, int blanks);
 
@@ -202,14 +206,125 @@ outbuffer_t current_ed_results;
 #define P_VERBOSE (P_FLAGS & VERBOSE_MASK)
 #define SHIFTWIDTH_MASK 0x000f
 #define ALL_FLAGS_MASK 0x0ff0
-#define P_APPENDING (ED_BUFFER->appending)
-#define P_MORE (ED_BUFFER->moring)
 #define P_LEADBLANKS (ED_BUFFER->leading_blanks)
 #define P_CUR_AUTOIND (ED_BUFFER->cur_autoindent)
 #define P_RESTRICT (ED_BUFFER->restricted)
 
 static char inlin[ED_MAXLINE];
 static char* inptr; /* tty input buffer */
+
+namespace {
+
+bool ed_session_alive(object_t* owner, ed_buffer_t* buf, bool allow_closing) {
+  if (!owner || !buf) {
+    return false;
+  }
+  if (allow_closing && buf->state == EdSessionState::Closing) {
+    return true;
+  }
+  if (owner->flags & O_DESTRUCTED) {
+    return false;
+  }
+#ifdef OLD_ED
+  return owner->interactive && owner->interactive->ed_buffer == buf &&
+         buf->state == EdSessionState::Active;
+#else
+  return (owner->flags & O_IN_EDIT) && find_ed_buffer(owner) == buf &&
+         buf->state == EdSessionState::Active;
+#endif
+}
+
+struct EdEntryGuard {
+  ed_buffer_t* prev_buf;
+  object_t* prev_editor;
+  unsigned char prev_regexp_user;
+#ifndef OLD_ED
+  outbuffer_t prev_results;
+#endif
+  EdEntryGuard()
+      : prev_buf(current_ed_buffer),
+        prev_editor(current_editor),
+        prev_regexp_user(regexp_user)
+#ifndef OLD_ED
+        ,
+        prev_results(std::move(current_ed_results))
+#endif
+  {
+  }
+  ~EdEntryGuard() noexcept {
+    current_ed_buffer = prev_buf;
+    current_editor = prev_editor;
+    regexp_user = prev_regexp_user;
+#ifndef OLD_ED
+    current_ed_results = std::move(prev_results);
+#endif
+  }
+  EdEntryGuard(const EdEntryGuard&) = delete;
+  EdEntryGuard& operator=(const EdEntryGuard&) = delete;
+};
+
+struct EdApplyGuard {
+  ed_buffer_t* saved_buf;
+  object_t* saved_editor;
+  unsigned char saved_regexp_user;
+  char saved_inlin[ED_MAXLINE];
+  ptrdiff_t saved_inptr_off;
+  vm::Value owner_guard;
+
+  EdApplyGuard()
+      : saved_buf(current_ed_buffer),
+        saved_editor(current_editor),
+        saved_regexp_user(regexp_user),
+        saved_inptr_off(inptr ? (inptr - inlin) : -1),
+        owner_guard(current_editor ? vm::Value::addref(current_editor) : vm::Value()) {
+    std::memcpy(saved_inlin, inlin, sizeof(saved_inlin));
+  }
+  ~EdApplyGuard() noexcept {
+    current_ed_buffer = saved_buf;
+    current_editor = saved_editor;
+    regexp_user = saved_regexp_user;
+    std::memcpy(inlin, saved_inlin, sizeof(inlin));
+    inptr = (saved_inptr_off >= 0 && saved_inptr_off < ED_MAXLINE)
+                ? (inlin + saved_inptr_off)
+                : nullptr;
+  }
+  bool check_alive(bool allow_closing = false) {
+    if (!ed_session_alive(saved_editor, saved_buf, allow_closing)) {
+      saved_buf = nullptr;
+      return false;
+    }
+    return true;
+  }
+  EdApplyGuard(const EdApplyGuard&) = delete;
+  EdApplyGuard& operator=(const EdApplyGuard&) = delete;
+};
+
+struct EdStartGuard {
+  ed_buffer_t* buf = nullptr;
+  explicit EdStartGuard(ed_buffer_t* b) : buf(b) {}
+  void dismiss() noexcept { buf = nullptr; }
+  ~EdStartGuard() noexcept {
+    if (buf) {
+      ed_buffer_t* const prev = current_ed_buffer;
+      current_ed_buffer = buf;
+      try {
+        del(1, P_LASTLN);
+        free_helpout(buf);
+        if (P_OLDPAT) {
+          FREE(reinterpret_cast<char*>(P_OLDPAT));
+        }
+      } catch (...) {
+      }
+      FREE(reinterpret_cast<char*>(buf));
+      current_ed_buffer = prev;
+      buf = nullptr;
+    }
+  }
+  EdStartGuard(const EdStartGuard&) = delete;
+  EdStartGuard& operator=(const EdStartGuard&) = delete;
+};
+
+}  // namespace
 
 static struct Tbl {
   const char* t_str;
@@ -271,7 +386,7 @@ static int append(int line, int glob) {
     return SYNTAX_ERROR;
   }
   setCurLn(line);
-  P_APPENDING = 1;
+  ED_BUFFER->mode = EdMode::Appending;
   if (P_NFLG) {
     ED_OUTPUTV(ED_DEST, "%6d. ", P_CURLN + 1);
   }
@@ -286,7 +401,7 @@ static int append(int line, int glob) {
 
 static int more_append(const char* str) {
   if (str[0] == '.' && str[1] == '\0') {
-    P_APPENDING = 0;
+    ED_BUFFER->mode = EdMode::Command;
 #ifdef OLD_ED
     set_prompt(":");
 #endif
@@ -452,6 +567,9 @@ static int dolst(int line1, int line2) {
 
   P_FLAGS |= LFLG_MASK;
   p = doprnt(line1, line2);
+  if (p == ED_SESSION_CLOSED) {
+    return ED_SESSION_CLOSED;
+  }
   P_FLAGS = oldflags;
   return p;
 }
@@ -525,7 +643,9 @@ static int doprnt(int from, int to) {
 #else
       if ((pos + count + 1) >= (outbf + ED_MAXLINE)) {
 #endif
-        do_output(outbf);
+        if (do_output(outbf) == ED_SESSION_CLOSED) {
+          return ED_SESSION_CLOSED;
+        }
         pos = outbf;
       }
 
@@ -536,7 +656,9 @@ static int doprnt(int from, int to) {
       pos += count;
 
       if (P_CURLN == to) {
-        do_output(outbf);
+        if (do_output(outbf) == ED_SESSION_CLOSED) {
+          return ED_SESSION_CLOSED;
+        }
         break;
       }
 
@@ -546,13 +668,17 @@ static int doprnt(int from, int to) {
   return (0);
 }
 
-static void do_output(char* str) {
+static int do_output(char* str) {
 #ifdef RECEIVE_ED
   // One could argue that this should be safe_apply()
   // Pro: ed continues to work with a runtiming receive_ed()
   // Con: "I wrote a receive_ed()!  Why does the driver ignore it??"
+  EdApplyGuard apply_guard;
   vm::CallResult ret = vm::Call(vm::Value::str_copy(str), vm::Value::str_copy(P_FNAME))
                            .apply(APPLY_RECEIVE_ED, ED_DEST, ORIGIN_DRIVER);
+  if (!apply_guard.check_alive(false)) {
+    return ED_SESSION_CLOSED;
+  }
   if (!ret) {
     ED_OUTPUTV(ED_DEST, "%s\n", str);
   } else if (ret->type == T_NUMBER) {
@@ -566,10 +692,29 @@ static void do_output(char* str) {
 #else
   ED_OUTPUTV(ED_DEST, "%s\n", str);
 #endif
+  return 0;
+}
+
+static void free_helpout(ed_buffer_t* buf) {
+  struct strlst* curp = buf->helpout;
+  while (curp) {
+    struct strlst* next = curp->next;
+    if (curp->screen) {
+      FREE(curp->screen);
+    }
+    FREE(curp);
+    curp = next;
+  }
+  buf->helpout = nullptr;
+  if (buf->mode == EdMode::HelpMore) {
+    buf->mode = EdMode::Command;
+  }
 }
 
 static void free_ed_buffer(object_t* who) {
+  ED_BUFFER->state = EdSessionState::Closing;
   clrbuf();
+  free_helpout(ED_BUFFER);
 #ifdef OLD_ED
   if (ED_BUFFER->write_fn) {
     object_t* exit_ob = ED_BUFFER->exit_ob;
@@ -775,14 +920,20 @@ static int dowrite(int from, int to, const char* fname, int apflg) {
 
   err = 0;
   lines = bytes = 0;
+  std::string const fname_copy(fname ? fname : "");
+  bool const is_closing = (ED_BUFFER->state == EdSessionState::Closing);
 
 #ifdef OLD_ED
   if (ED_BUFFER->write_fn) {
+    EdApplyGuard apply_guard;
     vm::Call call;
-    call.push(vm::Value::str_malloced(add_slash(fname)));
+    call.push(vm::Value::str_malloced(add_slash(fname_copy.c_str())));
     call.push(0);
     set_eval(max_eval_cost);
     vm::CallResult res = call.safe_apply(ED_BUFFER->write_fn, ED_BUFFER->exit_ob, ORIGIN_INTERNAL);
+    if (!apply_guard.check_alive(is_closing)) {
+      return ED_SESSION_CLOSED;
+    }
     if (IS_ZERO(res)) {
       return (EDERR);
     }
@@ -790,11 +941,11 @@ static int dowrite(int from, int to, const char* fname, int apflg) {
 #endif
 
   if (!P_RESTRICT) {
-    ED_OUTPUTV(ED_DEST, "\"/%s\" ", fname);
+    ED_OUTPUTV(ED_DEST, "\"/%s\" ", fname_copy.c_str());
   }
-  if ((fp = fopen(fname, (apflg ? "a" : "w"))) == nullptr) {
+  if ((fp = fopen(fname_copy.c_str(), (apflg ? "a" : "w"))) == nullptr) {
     if (!P_RESTRICT) {
-      ED_OUTPUTV(ED_DEST, "%s can't be opened for writing!\n", fname);
+      ED_OUTPUTV(ED_DEST, "%s can't be opened for writing!\n", fname_copy.c_str());
     } else {
       ED_OUTPUT(ED_DEST, "Couldn't open file for writing!\n");
     }
@@ -828,14 +979,19 @@ static int dowrite(int from, int to, const char* fname, int apflg) {
 
 #ifdef OLD_ED
   if (ED_BUFFER->write_fn) {
+    EdApplyGuard apply_guard;
     vm::Call call;
-    call.push(vm::Value::str_malloced(add_slash(fname)));
+    call.push(vm::Value::str_malloced(add_slash(fname_copy.c_str())));
     call.push(1);
     set_eval(max_eval_cost);
     call.safe_apply(ED_BUFFER->write_fn, ED_BUFFER->exit_ob, ORIGIN_INTERNAL);
+    if (!apply_guard.check_alive(is_closing)) {
+      return ED_SESSION_CLOSED;
+    }
   }
 #endif
 
+  (void)is_closing;
   return (err);
 } /* dowrite */
 
@@ -872,11 +1028,12 @@ static int find(regexp* pat, int dir) {
 
 /*      getfn.c */
 
-static char* getfn(int writeflg) {
-  static char file[MAXFNAME];
+static int getfn(int writeflg, std::string* out_file) {
+  char file[MAXFNAME];
   char* cp;
   const char* file2;
 
+  out_file->clear();
   if (*inptr == NL) {
     P_NOFNAME = TRUE;
     file[0] = '/';
@@ -899,14 +1056,21 @@ static char* getfn(int writeflg) {
   }
   if (strlen(file) == 0) {
     ED_OUTPUT(ED_DEST, "Bad file name.\n");
-    return (nullptr);
+    return FILE_NAME_ERROR;
   }
 
   if (file[0] != '/') {
     /* no master, no such apply, or not a string: give up */
-    vm::CallResult ret = vm::Call(vm::Value::str_copy(file)).apply_master(APPLY_MAKE_PATH_ABSOLUTE);
+    vm::CallResult ret(vm::CallResult::kNotFound);
+    {
+      EdApplyGuard apply_guard;
+      ret = vm::Call(vm::Value::str_copy(file)).apply_master(APPLY_MAKE_PATH_ABSOLUTE);
+      if (!apply_guard.check_alive(false)) {
+        return ED_SESSION_CLOSED;
+      }
+    }
     if (!ret.is(T_STRING)) {
-      return nullptr;
+      return FILE_NAME_ERROR;
     }
     size_t n = strnlen(ret->u.string, MAXFNAME - 1);
     memcpy(file, ret->u.string, n);
@@ -914,9 +1078,16 @@ static char* getfn(int writeflg) {
   }
 
   /* valid_read/valid_write done here */
-  vm::Value file2v = check_valid_path(file, current_editor, "ed_start", writeflg);
+  vm::Value file2v;
+  {
+    EdApplyGuard apply_guard;
+    file2v = check_valid_path(file, current_editor, "ed_start", writeflg);
+    if (!apply_guard.check_alive(false)) {
+      return ED_SESSION_CLOSED;
+    }
+  }
   if (!file2v.is(T_STRING)) {
-    return (nullptr);
+    return FILE_NAME_ERROR;
   }
   file2 = file2v->u.string;
   {
@@ -927,9 +1098,10 @@ static char* getfn(int writeflg) {
 
   if (*file == 0) {
     ED_OUTPUT(ED_DEST, "no file name\n");
-    return (nullptr);
+    return FILE_NAME_ERROR;
   }
-  return (file);
+  *out_file = file;
+  return 0;
 } /* getfn */
 
 static int getnum(int first) {
@@ -1349,8 +1521,15 @@ static int set() {
     if (P_RESTRICT) {
       return (SET_FAIL);
     }
-    vm::CallResult ret = vm::Call(vm::Value::object(current_editor), P_SHIFTWIDTH | P_FLAGS)
-                             .apply_master(APPLY_SAVE_ED_SETUP);
+    vm::CallResult ret(vm::CallResult::kNotFound);
+    {
+      EdApplyGuard apply_guard;
+      ret = vm::Call(vm::Value::object(current_editor), P_SHIFTWIDTH | P_FLAGS)
+                .apply_master(APPLY_SAVE_ED_SETUP);
+      if (!apply_guard.check_alive(false)) {
+        return ED_SESSION_CLOSED;
+      }
+    }
     if (master_approved(ret, "save_ed_setup")) {
       return 0;
     }
@@ -1446,7 +1625,9 @@ static int subst(regexp* pat, char* sub, int gflg, int pflag) {
       }
       nchngd++;
       if (pflag) {
-        doprnt(P_CURLN, P_CURLN);
+        if (doprnt(P_CURLN, P_CURLN) == ED_SESSION_CLOSED) {
+          return ED_SESSION_CLOSED;
+        }
       }
     }
   }
@@ -1948,7 +2129,7 @@ static int docmd(int glob) {
   int c, err, line3;
   int apflg, pflag, gflag;
   int nchng;
-  char* fptr;
+  std::string file_buf;
   int st;
   int scr;
 
@@ -2035,7 +2216,9 @@ static int docmd(int glob) {
         nextCurLn();
       }
       if (P_DPRINT) {
-        doprnt(P_CURLN, P_CURLN);
+        if ((st = doprnt(P_CURLN, P_CURLN)) < 0) {
+          return st;
+        }
       }
       P_FCHANGED = TRUE;
       break;
@@ -2051,7 +2234,7 @@ static int docmd(int glob) {
         return CHANGED;
       }
     /* FALL THROUGH */
-    case 'E':
+    case 'E': {
       if (P_RESTRICT) {
         return IS_RESTRICTED;
       }
@@ -2063,18 +2246,21 @@ static int docmd(int glob) {
         return SYNTAX_ERROR;
       }
 
-      if ((fptr = getfn(0)) == nullptr) {
-        return FILE_NAME_ERROR;
+      if ((st = getfn(0, &file_buf)) < 0) {
+        return st;
       }
 
       clrbuf();
-      (void)doread(0, fptr);
+      (void)doread(0, file_buf.c_str());
 
-      strcpy(P_FNAME, fptr);
+      size_t const n = std::min(file_buf.size(), static_cast<size_t>(MAXFNAME - 1));
+      memcpy(P_FNAME, file_buf.data(), n);
+      P_FNAME[n] = '\0';
       P_FCHANGED = FALSE;
       break;
+    }
 
-    case 'f':
+    case 'f': {
       if (P_RESTRICT) {
         return IS_RESTRICTED;
       }
@@ -2086,17 +2272,23 @@ static int docmd(int glob) {
         return SYNTAX_ERROR;
       }
 
-      fptr = getfn(0);
+      st = getfn(0, &file_buf);
+      if (st == ED_SESSION_CLOSED) {
+        return st;
+      }
 
       if (P_NOFNAME) {
         ED_OUTPUTV(ED_DEST, "/%s\n", P_FNAME);
       } else {
-        if (fptr == nullptr) {
-          return FILE_NAME_ERROR;
+        if (st < 0) {
+          return st;
         }
-        strcpy(P_FNAME, fptr);
+        size_t const n = std::min(file_buf.size(), static_cast<size_t>(MAXFNAME - 1));
+        memcpy(P_FNAME, file_buf.data(), n);
+        P_FNAME[n] = '\0';
       }
       break;
+    }
 
     case 'O':
     case 'i':
@@ -2196,7 +2388,13 @@ static int docmd(int glob) {
 
     case 'H':
     case 'h':
-      print_help(*(inptr++));
+#ifdef RECEIVE_ED
+      if ((st = print_help(*(inptr++))) < 0) {
+        return st;
+      }
+#else
+      (void)print_help(*(inptr++));
+#endif
       break;
 
     case 'P':
@@ -2247,11 +2445,11 @@ static int docmd(int glob) {
         return SYNTAX_ERROR;
       }
 
-      if ((fptr = getfn(0)) == nullptr) {
-        return FILE_NAME_ERROR;
+      if ((st = getfn(0, &file_buf)) < 0) {
+        return st;
       }
 
-      if ((err = doread(P_LINE2, fptr)) < 0) {
+      if ((err = doread(P_LINE2, file_buf.c_str())) < 0) {
         return (err);
       }
       P_FCHANGED = TRUE;
@@ -2311,14 +2509,14 @@ static int docmd(int glob) {
         return SYNTAX_ERROR;
       }
 
-      if ((fptr = getfn(1)) == nullptr) {
-        return FILE_NAME_ERROR;
+      if ((st = getfn(1, &file_buf)) < 0) {
+        return st;
       }
 
       if (deflt(1, P_LASTLN) < 0) {
         return BAD_LINE_RANGE;
       }
-      if ((st = dowrite(P_LINE1, P_LINE2, fptr, apflg)) < 0) {
+      if ((st = dowrite(P_LINE1, P_LINE2, file_buf.c_str(), apflg)) < 0) {
         return st;
       }
       P_FCHANGED = FALSE;
@@ -2326,12 +2524,16 @@ static int docmd(int glob) {
 
     case 'x':
       if (*inptr == NL && P_NLINES == 0 && !glob) {
-        if ((fptr = getfn(1)) == nullptr) {
-          return FILE_NAME_ERROR;
+        if ((st = getfn(1, &file_buf)) < 0) {
+          return st;
         }
-        if (dowrite(1, P_LASTLN, fptr, 0) >= 0) {
+        st = dowrite(1, P_LASTLN, file_buf.c_str(), 0);
+        if (st >= 0) {
           clrbuf();
           return (EOF);
+        }
+        if (st == ED_SESSION_CLOSED) {
+          return st;
         }
       }
       if (P_NLINES) {
@@ -2481,8 +2683,9 @@ static int doglob() {
 #ifdef OLD_ED
 void ed_start(const char* file_arg, const char* write_fn, const char* exit_fn, int restricted,
               object_t* exit_ob, int scroll_lines) {
+  EdEntryGuard entry_guard;
   regexp_user = ED_REGEXP;
-  if (!command_giver) {
+  if (!command_giver || (command_giver->flags & O_DESTRUCTED)) {
     error("No current user for ed().\n");
   }
   if (!command_giver->interactive) {
@@ -2492,24 +2695,43 @@ void ed_start(const char* file_arg, const char* write_fn, const char* exit_fn, i
     error("Tried to start an ed session, when already active.\n");
   }
 
-  current_ed_buffer = command_giver->interactive->ed_buffer =
-      reinterpret_cast<ed_buffer_t*>(DMALLOC(sizeof(ed_buffer_t), TAG_ED, "ed_start: ED_BUFFER"));
-  memset(reinterpret_cast<char*> ED_BUFFER, '\0', sizeof(ed_buffer_t));
+  object_t* const editor = command_giver;
+  vm::Value editor_guard = vm::Value::addref(editor);
+  vm::Value exit_ob_guard = exit_ob ? vm::Value::addref(exit_ob) : vm::Value();
 
-  current_editor = command_giver;
+  auto* buf = reinterpret_cast<ed_buffer_t*>(
+      DMALLOC(sizeof(ed_buffer_t), TAG_ED, "ed_start: ED_BUFFER"));
+  std::memset(buf, 0, sizeof(ed_buffer_t));
+  buf->state = EdSessionState::Initializing;
+  buf->mode = EdMode::Command;
+  EdStartGuard start_guard(buf);
+
+  current_ed_buffer = buf;
+  current_editor = editor;
 
   ED_BUFFER->flags |= EIGHTBIT_MASK;
   ED_BUFFER->shiftwidth = ED_INDENT_SPACES;
+  ED_BUFFER->CurPtr = &ED_BUFFER->Line0;
+  set_ed_buf();
+
   vm::CallResult setup =
-      vm::Call(vm::Value::object(current_editor)).apply_master(APPLY_RETRIEVE_ED_SETUP);
+      vm::Call(vm::Value::object(editor)).apply_master(APPLY_RETRIEVE_ED_SETUP);
+  current_ed_buffer = buf;
+  current_editor = editor;
+  regexp_user = ED_REGEXP;
+  if ((editor->flags & O_DESTRUCTED) || !editor->interactive) {
+    return;
+  }
+  if (editor->interactive->ed_buffer) {
+    error("Tried to start an ed session, when already active.\n");
+  }
   if (setup.is(T_NUMBER) && setup->u.number) {
     ED_BUFFER->flags = setup->u.number & ALL_FLAGS_MASK;
     ED_BUFFER->shiftwidth = setup->u.number & SHIFTWIDTH_MASK;
   }
-  ED_BUFFER->CurPtr = &ED_BUFFER->Line0;
 
 #if defined(RESTRICTED_ED) && !defined(NO_WIZARDS)
-  if (current_editor->flags & O_IS_WIZARD) {
+  if (editor->flags & O_IS_WIZARD) {
     P_RESTRICT = 0;
   } else {
     P_RESTRICT = 1;
@@ -2518,6 +2740,40 @@ void ed_start(const char* file_arg, const char* write_fn, const char* exit_fn, i
   if (restricted) {
     P_RESTRICT = 1;
   }
+  if (scroll_lines) {
+    ED_BUFFER->scroll_lines = scroll_lines;
+  } else {
+    ED_BUFFER->scroll_lines = 22;
+  }
+
+  /*
+   * Check for read on startup, since the buffer is read in. But don't
+   * check for write, since we may want to change the file name.
+   */
+  vm::Value file_argv;
+  if (file_arg) {
+    file_argv = check_valid_path(file_arg, editor, "ed_start", 0);
+    current_ed_buffer = buf;
+    current_editor = editor;
+    regexp_user = ED_REGEXP;
+    if ((editor->flags & O_DESTRUCTED) || !editor->interactive) {
+      return;
+    }
+    if (editor->interactive->ed_buffer) {
+      error("Tried to start an ed session, when already active.\n");
+    }
+    if (file_argv.is(T_STRING) && !doread(0, file_argv->u.string)) {
+      setCurLn(1);
+    }
+  }
+  if (file_argv.is(T_STRING)) {
+    size_t n = strnlen(file_argv->u.string, MAXFNAME - 1);
+    memcpy(P_FNAME, file_argv->u.string, n);
+    P_FNAME[n] = '\0';
+  } else {
+    ED_OUTPUT(ED_DEST, "No file.\n");
+  }
+
   if (write_fn) {
     ED_BUFFER->write_fn = alloc_cstring(write_fn, "ed_start");
     exit_ob->ref++;
@@ -2531,49 +2787,31 @@ void ed_start(const char* file_arg, const char* write_fn, const char* exit_fn, i
     ED_BUFFER->exit_fn = nullptr;
   }
   ED_BUFFER->exit_ob = exit_ob;
-  if (scroll_lines) {
-    ED_BUFFER->scroll_lines = scroll_lines;
-  } else {
-    ED_BUFFER->scroll_lines = 22;
-  }
-
-  set_ed_buf();
-
-  /*
-   * Check for read on startup, since the buffer is read in. But don't
-   * check for write, since we may want to change the file name.
-   */
-  vm::Value file_argv;
-  if (file_arg) {
-    file_argv = check_valid_path(file_arg, current_editor, "ed_start", 0);
-    if (file_argv.is(T_STRING) && !doread(0, file_argv->u.string)) {
-      setCurLn(1);
-    }
-  }
-  if (file_argv.is(T_STRING)) {
-    size_t n = strnlen(file_argv->u.string, MAXFNAME - 1);
-    memcpy(P_FNAME, file_argv->u.string, n);
-    P_FNAME[n] = '\0';
-  } else {
-    ED_OUTPUT(ED_DEST, "No file.\n");
-  }
+  buf->state = EdSessionState::Active;
+  editor->interactive->ed_buffer = buf;
+  start_guard.dismiss();
   set_prompt(":");
 }
 #endif
 
 #ifdef OLD_ED
 void ed_cmd(char* str) {
+  EdEntryGuard entry_guard;
   int status = 0;
+
+  if (!command_giver || !command_giver->interactive || !command_giver->interactive->ed_buffer) {
+    return;
+  }
 
   regexp_user = ED_REGEXP;
   current_ed_buffer = command_giver->interactive->ed_buffer;
   current_editor = command_giver;
 
-  if (P_MORE) {
+  if (ED_BUFFER->mode == EdMode::HelpMore) {
     print_help2();
     return;
   }
-  if (P_APPENDING) {
+  if (ED_BUFFER->mode == EdMode::Appending) {
     more_append(str);
     return;
   }
@@ -2604,6 +2842,8 @@ void ed_cmd(char* str) {
 
 static void report_status(int status) {
   switch (status) {
+    case ED_SESSION_CLOSED:
+      return;
     case EOF:
       ED_OUTPUT(ED_DEST, "Exit from ed.\n");
       free_ed_buffer(current_editor);
@@ -2679,10 +2919,15 @@ static void report_status(int status) {
  * this function's own pointer, not the globals.
  */
 void save_ed_buffer(object_t* who) {
+  EdEntryGuard entry_guard;
   const char* fname;
   ed_buffer_t* const buf = who->interactive->ed_buffer;
+  if (!buf) {
+    return;
+  }
 
-  who->interactive->ed_buffer = nullptr;  // Active -> Saving
+  who->interactive->ed_buffer = nullptr;  // Active -> Closing
+  buf->state = EdSessionState::Closing;
   regexp_user = ED_REGEXP;
   current_ed_buffer = buf;
   current_editor = who;
@@ -2701,14 +2946,14 @@ void save_ed_buffer(object_t* who) {
       if (*fname == '/') {
         fname++;
       }
-      dowrite(1, P_LASTLN, fname, 0);
+      (void)dowrite(1, P_LASTLN, fname, 0);
     }
   }
   free_ed_buffer(who);
 }
 #endif
 
-static void print_help(int arg) {
+static int print_help(int arg) {
   char edout[8192];
   char* brkpt;
   char* pos = edout;
@@ -3054,8 +3299,15 @@ that help is desired for. \n",
 #ifdef RECEIVE_ED
       /* outstr may point into ret's string below: ret lives to the end of
        * the switch */
-      vm::CallResult ret = vm::Call(vm::Value::str_copy(edout), vm::Value::undefined())
-                               .apply(APPLY_RECEIVE_ED, ED_DEST, ORIGIN_DRIVER);
+      vm::CallResult ret;
+      {
+        EdApplyGuard apply_guard;
+        ret = vm::Call(vm::Value::str_copy(edout), vm::Value::undefined())
+                  .apply(APPLY_RECEIVE_ED, ED_DEST, ORIGIN_DRIVER);
+        if (!apply_guard.check_alive(false)) {
+          return ED_SESSION_CLOSED;
+        }
+      }
       if (!ret) {
         outstr = edout;
       } else if (ret->type == T_NUMBER) {
@@ -3070,6 +3322,7 @@ that help is desired for. \n",
       } else if (ret->type == T_ARRAY) {
         outstr = (char*)0;
 
+        free_helpout(ED_BUFFER);
         curp = P_HELPOUT =
             (struct strlst*)DMALLOC(sizeof(struct strlst), TAG_TEMPORARY, "ed: help");
         curp->screen = 0;
@@ -3102,12 +3355,17 @@ that help is desired for. \n",
       outstr = edout;
 #endif
 
-      if (outstr) {  // We need to figure out the paging
-        char tmpc;
+#ifdef RECEIVE_ED
+      if (outstr != nullptr && *outstr != '\0') {  // We need to figure out the paging
+#else
+      if (*outstr != '\0') {  // We need to figure out the paging
+#endif
+        free_helpout(ED_BUFFER);
         int lines = 0;
 
         curp = P_HELPOUT = reinterpret_cast<struct strlst*>(
             DMALLOC(sizeof(struct strlst), TAG_TEMPORARY, "ed: help"));
+        curp->screen = nullptr;
         curp->next = nullptr;
 
         brkpt = outstr;
@@ -3120,32 +3378,26 @@ that help is desired for. \n",
             lines++;
 
             if ((lines == (ED_BUFFER->scroll_lines - 1)) || (*brkpt == '\0')) {
-              if (*brkpt == '\0') {
-                tmpc = '\0';
-              } else {
-                tmpc = *(brkpt + 1);  // the one past the newline
-                *(brkpt + 1) = '\0';
+              size_t const slice_len = (*brkpt == '\0')
+                                           ? static_cast<size_t>(brkpt - outstr)
+                                           : static_cast<size_t>((brkpt + 1) - outstr);
+              if (slice_len > 0) {
+                curp->next = reinterpret_cast<struct strlst*>(
+                    DMALLOC(sizeof(struct strlst), TAG_TEMPORARY, "ed: help"));
+                curp = curp->next;
+                curp->screen = reinterpret_cast<char*>(
+                    DMALLOC(slice_len + 1, TAG_TEMPORARY, "ed: help"));
+                memcpy(curp->screen, outstr, slice_len);
+                curp->screen[slice_len] = '\0';
+                curp->next = nullptr;
               }
-
-              curp->next = reinterpret_cast<struct strlst*>(
-                  DMALLOC(sizeof(struct strlst), TAG_TEMPORARY, "ed: help"));
-              curp = curp->next;
-              curp->screen = reinterpret_cast<char*>(
-                  DMALLOC(sizeof(char) * (strlen(outstr) + 1), TAG_TEMPORARY, "ed: help"));
-              strcpy(curp->screen, outstr);
-
-              curp->next = nullptr;
-
-              if (tmpc != '\0') {
-                *(brkpt + 1) = tmpc;
+              if (*brkpt != '\0') {
                 outstr = brkpt + 1;
               }
               lines = 0;
             }
           }
-          // else
-          //  brkpt++;
-        };
+        }
 
         /* free the dead head */
         curp = P_HELPOUT;
@@ -3157,10 +3409,16 @@ that help is desired for. \n",
         print_help2();
       }
   }
+  return 0;
 }
 
 static void print_help2() {
   struct strlst* curp;
+
+  if (!P_HELPOUT) {
+    ED_BUFFER->mode = EdMode::Command;
+    return;
+  }
 
   ED_OUTPUT(ED_DEST, P_HELPOUT->screen);
 
@@ -3171,9 +3429,9 @@ static void print_help2() {
 
   if (P_HELPOUT) {
     ED_OUTPUT(ED_DEST, "--Return to continue--");
-    P_MORE = 1;
+    ED_BUFFER->mode = EdMode::HelpMore;
   } else {
-    P_MORE = 0;
+    ED_BUFFER->mode = EdMode::Command;
   }
 }
 #endif /* ED */
@@ -3193,21 +3451,6 @@ static char* object_ed_results() {
 
 static ed_buffer_t* ed_buffer_list;
 
-static ed_buffer_t* add_ed_buffer(object_t* ob) {
-  ed_buffer_t* ret;
-
-  ret = (ed_buffer_t*)DMALLOC(sizeof(ed_buffer_t), TAG_ED, "ed_start: ED_BUFFER");
-  memset((char*)ret, '\0', sizeof(ed_buffer_t));
-
-  ob->flags |= O_IN_EDIT;
-
-  ret->owner = ob;
-  ret->next_ed_buf = ed_buffer_list;
-  ed_buffer_list = ret;
-  current_editor = ob;
-  return ret;
-}
-
 ed_buffer_t* find_ed_buffer(object_t* ob) {
   ed_buffer_t* p;
 
@@ -3218,38 +3461,72 @@ ed_buffer_t* find_ed_buffer(object_t* ob) {
 }
 
 static void object_free_ed_buffer() {
+  ed_buffer_t* const buf = ED_BUFFER;
   ed_buffer_t** p = &ed_buffer_list;
-  ed_buffer_t* tmp;
 
-  while ((*p)->owner != current_editor) {
+  while (*p && *p != buf) {
     p = &((*p)->next_ed_buf);
   }
+  if (*p == buf) {
+    *p = buf->next_ed_buf;
+    buf->next_ed_buf = nullptr;
+  }
+  if (buf->owner) {
+    buf->owner->flags &= ~O_IN_EDIT;
+  }
 
-  tmp = *p;
-  *p = (*p)->next_ed_buf;
-  FREE(tmp);
-
-  current_editor->flags &= ~O_IN_EDIT;
+  FREE(buf);
+  current_ed_buffer = nullptr;
 }
 
 char* object_ed_start(object_t* ob, const char* fname, int restricted, int scroll_lines) {
+  EdEntryGuard entry_guard;
   /* drop anything left by a command that errored before its results were
    * collected */
   current_ed_results.clear();
 
+  if (!ob || (ob->flags & O_DESTRUCTED)) {
+    return object_ed_results();
+  }
+  if (ob->flags & O_IN_EDIT) {
+    error("ed_start() called while an ed session is already started.\n");
+  }
+
+  vm::Value ob_guard = vm::Value::addref(ob);
+  auto* buf = reinterpret_cast<ed_buffer_t*>(
+      DMALLOC(sizeof(ed_buffer_t), TAG_ED, "ed_start: ED_BUFFER"));
+  std::memset(buf, 0, sizeof(ed_buffer_t));
+  buf->state = EdSessionState::Initializing;
+  buf->mode = EdMode::Command;
+  buf->owner = ob;
+  EdStartGuard start_guard(buf);
+
   regexp_user = ED_REGEXP;
-  current_ed_buffer = add_ed_buffer(ob);
+  current_ed_buffer = buf;
+  current_editor = ob;
 
   ED_BUFFER->flags |= EIGHTBIT_MASK;
   ED_BUFFER->shiftwidth = ED_INDENT_SPACES;
+  ED_BUFFER->CurPtr = &ED_BUFFER->Line0;
+  set_ed_buf();
 
   vm::CallResult setup =
-      vm::Call(vm::Value::object(current_editor)).apply_master(APPLY_RETRIEVE_ED_SETUP);
+      vm::Call(vm::Value::object(ob)).apply_master(APPLY_RETRIEVE_ED_SETUP);
+  current_ed_buffer = buf;
+  current_editor = ob;
+  regexp_user = ED_REGEXP;
+  if (ob->flags & O_DESTRUCTED) {
+    current_ed_results.clear();
+    return nullptr;
+  }
+  if (ob->flags & O_IN_EDIT) {
+    current_ed_results.clear();
+    error("ed_start() called while an ed session is already started.\n");
+  }
   if (setup.is(T_NUMBER) && setup->u.number) {
     ED_BUFFER->flags = setup->u.number & ALL_FLAGS_MASK;
     ED_BUFFER->shiftwidth = setup->u.number & SHIFTWIDTH_MASK;
   }
-  ED_BUFFER->CurPtr = &ED_BUFFER->Line0;
 
   if (restricted) {
     P_RESTRICT = 1;
@@ -3261,15 +3538,24 @@ char* object_ed_start(object_t* ob, const char* fname, int restricted, int scrol
     ED_BUFFER->scroll_lines = 20;
   }
 
-  set_ed_buf();
-
   /*
    * Check for read on startup, since the buffer is read in. But don't
    * check for write, since we may want to change the file name.
    */
   vm::Value fnamev;
   if (fname) {
-    fnamev = check_valid_path(fname, current_editor, "ed_start", 0);
+    fnamev = check_valid_path(fname, ob, "ed_start", 0);
+    current_ed_buffer = buf;
+    current_editor = ob;
+    regexp_user = ED_REGEXP;
+    if (ob->flags & O_DESTRUCTED) {
+      current_ed_results.clear();
+      return nullptr;
+    }
+    if (ob->flags & O_IN_EDIT) {
+      current_ed_results.clear();
+      error("ed_start() called while an ed session is already started.\n");
+    }
     if (fnamev.is(T_STRING) && !doread(0, fnamev->u.string)) {
       setCurLn(1);
     }
@@ -3281,40 +3567,69 @@ char* object_ed_start(object_t* ob, const char* fname, int restricted, int scrol
   } else {
     ED_OUTPUT(ED_DEST, "No file.\n");
   }
+
+  ob->flags |= O_IN_EDIT;
+  buf->next_ed_buf = ed_buffer_list;
+  ed_buffer_list = buf;
+  buf->state = EdSessionState::Active;
+  start_guard.dismiss();
   return object_ed_results();
 }
 
 void object_save_ed_buffer(object_t* ob) {
-  const char* fname;
+  EdEntryGuard entry_guard;
+  ed_buffer_t* const buf = find_ed_buffer(ob);
+  if (!buf) {
+    ob->flags &= ~O_IN_EDIT;
+    return;
+  }
+
+  ed_buffer_t** p = &ed_buffer_list;
+  while (*p && *p != buf) {
+    p = &((*p)->next_ed_buf);
+  }
+  if (*p == buf) {
+    *p = buf->next_ed_buf;
+    buf->next_ed_buf = nullptr;
+  }
+  ob->flags &= ~O_IN_EDIT;
+  buf->state = EdSessionState::Closing;
 
   regexp_user = ED_REGEXP;
-  current_ed_buffer = find_ed_buffer(ob);
+  current_ed_buffer = buf;
   current_editor = ob;
 
   vm::CallResult stmp =
-      vm::Call(vm::Value::str_copy(P_FNAME)).apply_master(APPLY_GET_ED_BUFFER_SAVE_FILE_NAME);
-  if (stmp) {
-    if (stmp->type == T_STRING) {
-      fname = stmp->u.string;
-      if (*fname == '/') {
-        fname++;
-      }
-      dowrite(1, P_LASTLN, fname, 0);
+      vm::Call(vm::Value::str_copy(P_FNAME)).safe_apply_master(APPLY_GET_ED_BUFFER_SAVE_FILE_NAME);
+  current_ed_buffer = buf;
+  current_editor = ob;
+  regexp_user = ED_REGEXP;
+  if (stmp.is(T_STRING)) {
+    const char* fname = stmp->u.string;
+    if (*fname == '/') {
+      fname++;
     }
+    (void)dowrite(1, P_LASTLN, fname, 0);
   }
-  free_ed_buffer(current_editor);
+  current_ed_buffer = buf;
+  current_editor = ob;
+  free_ed_buffer(ob);
   current_ed_results.clear();
 }
 
 int object_ed_mode(object_t* ob) {
+  EdEntryGuard entry_guard;
   regexp_user = ED_REGEXP;
   current_ed_buffer = find_ed_buffer(ob);
   current_editor = ob;
+  if (!ED_BUFFER) {
+    return 0;
+  }
 
-  if (P_MORE) {
+  if (ED_BUFFER->mode == EdMode::HelpMore) {
     return -2;
   }
-  if (P_APPENDING) {
+  if (ED_BUFFER->mode == EdMode::Appending) {
     return P_CURLN + 1;
   }
 
@@ -3322,17 +3637,21 @@ int object_ed_mode(object_t* ob) {
 }
 
 char* object_ed_cmd(object_t* ob, const char* str) {
+  EdEntryGuard entry_guard;
   int status = 0;
 
-  regexp_user = ED_REGEXP;
   current_ed_buffer = find_ed_buffer(ob);
   current_editor = ob;
+  if (!ED_BUFFER) {
+    return object_ed_results();
+  }
+  regexp_user = ED_REGEXP;
 
-  if (P_MORE) {
+  if (ED_BUFFER->mode == EdMode::HelpMore) {
     print_help2();
     return object_ed_results();
   }
-  if (P_APPENDING) {
+  if (ED_BUFFER->mode == EdMode::Appending) {
     more_append(str);
     return object_ed_results();
   }

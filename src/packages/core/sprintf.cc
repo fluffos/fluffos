@@ -1114,7 +1114,12 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
         nelemno = 1; /* next element number */
       }
       while (true) {
-        if ((finfo & INFO_T) == INFO_T_LPC) {
+        format_info elem_finfo = finfo;
+        int elem_fs = fs;
+        int elem_pres = pres;
+        bool elem_has_pres = has_pres;
+
+        if ((elem_finfo & INFO_T) == INFO_T_LPC) {
           outbuffer_t outbuf;
 
           svalue_to_string(carg, &outbuf, 0, 0, 0);
@@ -1124,18 +1129,18 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
           sprintf_state->clean.subtype = STRING_MALLOC;
           sprintf_state->clean.u.string = text ? text : string_copy("", "sprintf %O");
           carg = &(sprintf_state->clean);
-          finfo ^= INFO_T_LPC;
-          finfo |= INFO_T_STRING;
+          elem_finfo ^= INFO_T_LPC;
+          elem_finfo |= INFO_T_STRING;
         }
-        if ((finfo & INFO_T) == INFO_T_ERROR) {
+        if ((elem_finfo & INFO_T) == INFO_T_ERROR) {
           SPRINTF_ERROR(ERR_INVALID_FORMAT_STR);
 #ifdef DEBUG
-        } else if ((finfo & INFO_T) == INFO_T_NULL) {
+        } else if ((elem_finfo & INFO_T) == INFO_T_NULL) {
           /* never reached... */
           debug_message("/%s: (s)printf: INFO_T_NULL.... found.\n", current_object->obname);
           ADD_CHAR('%');
 #endif
-        } else if ((finfo & INFO_T) == INFO_T_STRING) {
+        } else if ((elem_finfo & INFO_T) == INFO_T_STRING) {
           /*
            * %s null handling added 930709 by Luke Mewburn
            * <zak@rmit.oz.au>
@@ -1148,10 +1153,10 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
           } else if (carg->type != T_STRING) {
             SPRINTF_ERROR(ERR_INCORRECT_ARG_S);
           }
-          if ((finfo & INFO_COLS) || (finfo & INFO_TABLE)) {
+          if ((elem_finfo & INFO_COLS) || (elem_finfo & INFO_TABLE)) {
             cst** temp;
 
-            if (!fs) {
+            if (!elem_fs) {
               SPRINTF_ERROR(ERR_CST_REQUIRES_FS);
             }
 
@@ -1159,10 +1164,10 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
             while (*temp) {
               temp = &((*temp)->next);
             }
-            if (finfo & INFO_COLS) {
+            if (elem_finfo & INFO_COLS) {
               int tmp;
-              if (pres > fs) {
-                fs = pres;
+              if (elem_pres > elem_fs) {
+                elem_fs = elem_pres;
               }
               *temp =
                   reinterpret_cast<cst*>(DMALLOC(sizeof(cst), TAG_TEMPORARY, "string_print: 3"));
@@ -1172,9 +1177,9 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
               (*temp)->owned = string_copy(carg->u.string, "string_print: col");
               (*temp)->d.col = (*temp)->owned;
               (*temp)->pad = make_pad(&pad);
-              (*temp)->size = fs;
-              (*temp)->pres = (pres) ? pres : fs;
-              (*temp)->info = finfo;
+              (*temp)->size = elem_fs;
+              (*temp)->pres = (elem_pres) ? elem_pres : elem_fs;
+              (*temp)->info = elem_finfo;
               (*temp)->start = get_curpos();
 
               tmp = ((format_str[fpos] != '\n') && (format_str[fpos] != '\0')) ||
@@ -1184,7 +1189,7 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
               if (tmp == 2 && !format_str[fpos]) {
                 ADD_CHAR('\n');
               }
-            } else { /* (finfo & INFO_TABLE) */
+            } else { /* (elem_finfo & INFO_TABLE) */
               unsigned int n, items_per_column, max_width;
               const char *p1, *p2;
 
@@ -1197,18 +1202,17 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
 #define TABLE ((*temp)->owned)
               (*temp)->d.tab = nullptr;
               (*temp)->pad = make_pad(&pad);
-              (*temp)->info = finfo;
+              (*temp)->info = elem_finfo;
               (*temp)->start = get_curpos();
               (*temp)->next = nullptr;
               max_width = 0;
               n = 1;
 
-              int tab_pres = pres;
               p2 = p1 = TABLE;
               // calculate number of items, also find out max width for each column.
               while (*p1) {
                 if (*p1 == '\n') {
-                  if (!tab_pres) {
+                  if (!elem_pres) {
                     auto new_max_width = u8_width(p2, p1 - p2);
                     if (new_max_width > max_width) {
                       max_width = new_max_width;
@@ -1223,17 +1227,17 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
                 }
               }
               /* the null terminated word */
-              if (!tab_pres) {
+              if (!elem_pres) {
                 auto new_max_width = u8_width(p2, p1 - p2);
                 if (new_max_width > max_width) {
                   max_width = new_max_width;
                 }
               }
-              if (!tab_pres) {
-                tab_pres = fs / (max_width + 2); /* at least two
-                                                  * separating spaces */
-                if (!tab_pres) {
-                  tab_pres = 1;
+              if (!elem_pres) {
+                elem_pres = elem_fs / (max_width + 2); /* at least two
+                                                        * separating spaces */
+                if (!elem_pres) {
+                  elem_pres = 1;
                 }
 
                 /* This moves some entries from the right side
@@ -1246,29 +1250,29 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
                  * X               X X X X
                  *
                  */
-                items_per_column = (n - 1) / tab_pres + 1;
-                if (n > tab_pres && n % tab_pres) {
-                  tab_pres -= (tab_pres - n % tab_pres) / items_per_column;
+                items_per_column = (n - 1) / elem_pres + 1;
+                if (n > elem_pres && n % elem_pres) {
+                  elem_pres -= (elem_pres - n % elem_pres) / items_per_column;
                 }
               } else {
-                items_per_column = (n - 1) / tab_pres + 1;
+                items_per_column = (n - 1) / elem_pres + 1;
               }
-              (*temp)->size = fs / tab_pres;
-              (*temp)->remainder = fs % tab_pres;
-              if (n < tab_pres) {
+              (*temp)->size = elem_fs / elem_pres;
+              (*temp)->remainder = elem_fs % elem_pres;
+              if (n < elem_pres) {
                 /* If we have fewer elements than columns,
                  * pretend we are dealing with a smaller
                  * table.
                  */
-                (*temp)->remainder += (tab_pres - n) * ((*temp)->size);
-                tab_pres = n;
+                (*temp)->remainder += (elem_pres - n) * ((*temp)->size);
+                elem_pres = n;
               }
 
               (*temp)->d.tab = reinterpret_cast<tab_data_t*>(
-                  DCALLOC(tab_pres + 1, sizeof(tab_data_t), TAG_TEMPORARY, "string_print: 5"));
-              (*temp)->nocols = tab_pres; /* heavy sigh */
+                  DCALLOC(elem_pres + 1, sizeof(tab_data_t), TAG_TEMPORARY, "string_print: 5"));
+              (*temp)->nocols = elem_pres; /* heavy sigh */
               (*temp)->d.tab[0].start = TABLE;
-              if (tab_pres == 1) {
+              if (elem_pres == 1) {
                 (*temp)->d.tab[1].start = TABLE + SVALUE_STRLEN(carg) + 1;
               } else {
                 i = 1; /* the next column number */
@@ -1282,11 +1286,11 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
                     n = 0;
                   }
                 }
-                for (; i <= tab_pres; i++) {
+                for (; i <= elem_pres; i++) {
                   (*temp)->d.tab[i].start = ++p1;
                 }
               }
-              for (i = 0; i < tab_pres; i++) {
+              for (i = 0; i < elem_pres; i++) {
                 (*temp)->d.tab[i].cur = (*temp)->d.tab[i].start;
               }
 
@@ -1295,22 +1299,23 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
           } else { /* not column or table */
             size_t slen = SVALUE_STRLEN(carg);
             size_t swidth;
-            if (has_pres) {
-              if (pres == 0) {
+            if (elem_has_pres) {
+              if (elem_pres == 0) {
                 slen = 0;
                 swidth = 0;
               } else {
-                u8_truncate_below_width(carg->u.string, slen, pres, false, false, &slen, &swidth);
+                u8_truncate_below_width(carg->u.string, slen, elem_pres, false, false, &slen,
+                                        &swidth);
               }
             } else {
               swidth = u8_width(carg->u.string, -1);
             }
-            add_justified(carg->u.string, swidth, slen, &pad, fs, finfo,
+            add_justified(carg->u.string, swidth, slen, &pad, elem_fs, elem_finfo,
                           (true || ((finfo & INFO_ARRAY) &&
                                     (nelemno < (argv + sprintf_state->cur_arg)->u.arr->size))) ||
                               slen == 0 || (slen && carg->u.string[slen - 1] != '\n'));
           }
-        } else if ((finfo & INFO_T) == INFO_T_CHAR) {
+        } else if ((elem_finfo & INFO_T) == INFO_T_CHAR) {
           if (carg->type != T_NUMBER) {
             SPRINTF_ERROR(ERR_INVALID_ARG_C);
           }
@@ -1332,10 +1337,10 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
 
           int const tmpl = strlen(temp);
           int const swidth = u8_width(temp, -1);
-          add_justified(temp, swidth, tmpl, &pad, fs, finfo,
+          add_justified(temp, swidth, tmpl, &pad, elem_fs, elem_finfo,
                         (true || ((finfo & INFO_ARRAY) &&
                                   (nelemno < (argv + sprintf_state->cur_arg)->u.arr->size))));
-        } else if (finfo & INFO_T_INT) {
+        } else if (elem_finfo & INFO_T_INT) {
           /* one of the integer types */
           static char cheat[40];
           // https://stackoverflow.com/questions/1701055/what-is-the-maximum-length-in-chars-needed-to-represent-any-double-value
@@ -1343,7 +1348,7 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
 
           *cheat = '%';
           i = 1;
-          switch (finfo & INFO_PP) {
+          switch (elem_finfo & INFO_PP) {
             case INFO_PP_SPACE:
               cheat[i++] = ' ';
               break;
@@ -1351,18 +1356,18 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
               cheat[i++] = '+';
               break;
           }
-          if (has_pres) {
+          if (elem_has_pres) {
             cheat[i++] = '.';
-            if (pres >= sizeof(temp)) {
+            if (static_cast<size_t>(elem_pres) >= sizeof(temp)) {
               sprintf(cheat + i, "%zu", sizeof(temp) - 1);
             } else {
-              sprintf(cheat + i, "%d", pres);
+              sprintf(cheat + i, "%d", elem_pres);
             }
 
             i += strlen(cheat + i);
           }
 
-          switch (finfo & INFO_T) {
+          switch (elem_finfo & INFO_T) {
             case INFO_T_INT:
               /* make sure to print out at least 64bits. */
               cheat[i++] = 'l';
@@ -1395,23 +1400,26 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
             default:
               SPRINTF_ERROR(ERR_BAD_INT_TYPE);
           }
-          const bool is_float_fmt = (cheat[i - 1] == 'f' || cheat[i - 1] == 'g');
-          const bool is_int_fmt = (cheat[i - 1] == 'd');
-          bool use_float = false;
+          bool use_real = false;
           LPC_FLOAT fval = 0.0;
           LPC_INT ival = 0;
-          if (is_float_fmt && carg->type == T_NUMBER) {
-            fval = carg->u.number;
-            use_float = true;
-          } else if (is_int_fmt && carg->type == T_REAL) {
-            ival = static_cast<LPC_INT>(floor(carg->u.real));
-          } else if (is_float_fmt && carg->type == T_REAL) {
-            fval = carg->u.real;
-            use_float = true;
-          } else if (!is_float_fmt && carg->type == T_NUMBER) {
-            ival = carg->u.number;
+          if (cheat[i - 1] == 'f' || cheat[i - 1] == 'g') {
+            if (carg->type == T_REAL) {
+              fval = carg->u.real;
+            } else if (carg->type == T_NUMBER) {
+              fval = static_cast<LPC_FLOAT>(carg->u.number);
+            } else {
+              error("ERROR: (s)printf(): Incorrect argument type to %%%c.\n", cheat[i - 1]);
+            }
+            use_real = true;
           } else {
-            error("ERROR: (s)printf(): Incorrect argument type to %%%c.\n", cheat[i - 1]);
+            if (carg->type == T_NUMBER) {
+              ival = carg->u.number;
+            } else if (cheat[i - 1] == 'd' && carg->type == T_REAL) {
+              ival = static_cast<LPC_INT>(floor(carg->u.real));
+            } else {
+              error("ERROR: (s)printf(): Incorrect argument type to %%%c.\n", cheat[i - 1]);
+            }
           }
           cheat[i] = '\0';
 
@@ -1419,7 +1427,7 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
           // integer part or sign, so a large-magnitude value with a big
           // precision (e.g. sprintf("%.1077f", 1e300)) would overrun the fixed
           // temp buffer. snprintf truncates instead of overflowing.
-          if (use_float) {
+          if (use_real) {
             snprintf(temp, sizeof(temp), cheat, fval);
           } else {
             snprintf(temp, sizeof(temp), cheat, ival);
@@ -1428,7 +1436,7 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
             int const tmpl = strlen(temp);
             int const swidth = u8_width(temp, tmpl);
 
-            add_justified(temp, swidth, tmpl, &pad, fs, finfo,
+            add_justified(temp, swidth, tmpl, &pad, elem_fs, elem_finfo,
                           (true || ((finfo & INFO_ARRAY) &&
                                     (nelemno < (argv + sprintf_state->cur_arg)->u.arr->size))));
           }
