@@ -2,10 +2,12 @@
 
 #include "packages/core/call_out.h"
 
+#include <algorithm>
 #include <chrono>
-#include <functional>
 #include <cmath>
+#include <functional>
 #include <unordered_map>
+#include <vector>
 
 #include "packages/core/sprintf.h"
 
@@ -24,6 +26,21 @@ static CalloutHandleMapType g_callout_handle_map;
 // references and only get pruned during reclaim_callouts();
 using CalloutObjectMapType = std::unordered_multimap<object_t*, LPC_INT>;
 static CalloutObjectMapType g_callout_object_handle_map;
+
+// Callouts currently executing their LPC callback: erased from
+// g_callout_handle_map on fire, tracked here for check_memory() until freed.
+static std::vector<pending_call_t*> g_running_call_outs;
+
+static object_t* callout_owner(const pending_call_t* cop) {
+  switch (cop->kind) {
+    case CallOutKind::Funptr:
+      return cop->function.f ? cop->function.f->hdr.owner : nullptr;
+    case CallOutKind::StringApply:
+    case CallOutKind::TimerPromise:
+      return cop->ob;
+  }
+  return nullptr;
+}
 
 // TODO: It maybe possible to change to a per-object counter.
 
@@ -86,16 +103,30 @@ static void settle_call_out_promise(pending_call_t* cop, svalue_t* value, int re
 
 static void free_called_call(pending_call_t* cop) {
   settle_call_out_promise(cop, nullptr, 1);
-  if (cop->ob) {
-    if (cop->function.s) { /* null for a timer-only entry */
-      free_string(cop->function.s);
-    }
-    free_object(&cop->ob, "free_call");
-  } else {
-    free_funp(cop->function.f);
+  switch (cop->kind) {
+    case CallOutKind::StringApply:
+      if (cop->function.s) {
+        free_string(cop->function.s);
+        cop->function.s = nullptr;
+      }
+      if (cop->ob) {
+        free_object(&cop->ob, "free_call");
+      }
+      break;
+    case CallOutKind::TimerPromise:
+      cop->function.s = nullptr;
+      if (cop->ob) {
+        free_object(&cop->ob, "free_call");
+      }
+      break;
+    case CallOutKind::Funptr:
+      if (cop->function.f) {
+        free_funp(cop->function.f);
+        cop->function.f = nullptr;
+      }
+      cop->ob = nullptr;
+      break;
   }
-  cop->ob = nullptr;
-  cop->function.s = nullptr;
   if (CONFIG_INT(__RC_THIS_PLAYER_IN_CALL_OUT__)) {
     if (cop->command_giver) {
       free_object(&cop->command_giver, "free_call");
@@ -106,6 +137,7 @@ static void free_called_call(pending_call_t* cop) {
     cop->tick_event->valid = false;  // Will be freed by tick loop itself.
     cop->tick_event = nullptr;
   }
+  cop->state = CallOutState::Freed;
   FREE(cop);
 }
 
@@ -141,8 +173,29 @@ LPC_INT new_call_out(object_t* ob, svalue_t* fun, std::chrono::milliseconds dela
     }
   }
 
+  /* Allocate argument storage BEFORE touching `cop` or claiming `arg` so an
+   * over-cap max_array_size throws cleanly without leaving EfunArgs or maps
+   * out of sync. Keep `args_arr` zeroed until all throwing steps succeed. */
+  array_t* args_arr = (num_args > 0) ? allocate_empty_array(num_args) : nullptr;
+  DEFER {
+    if (args_arr) {
+      free_array(args_arr);
+    }
+  };
+
   auto* cop = reinterpret_cast<pending_call_t*>(
       DCALLOC(1, sizeof(pending_call_t), TAG_CALL_OUT, "new_call_out"));
+  cop->state = CallOutState::Allocating;
+  bool committed = false;
+  bool in_handle_map = false;
+  DEFER {
+    if (!committed) {
+      if (in_handle_map) {
+        g_callout_handle_map.erase(cop->handle);
+      }
+      free_call(cop);
+    }
+  };
 
   cop->is_walltime = walltime;
   auto delay_ticks = delay_msecs.count() == 0 ? 0 : time_to_next_gametick(delay_msecs);
@@ -161,34 +214,25 @@ LPC_INT new_call_out(object_t* ob, svalue_t* fun, std::chrono::milliseconds dela
 
   if (fun->type == T_STRING) {
     DBG_CALLOUT("  function: %s\n", fun->u.string);
+    cop->kind = CallOutKind::StringApply;
     cop->function.s = make_shared_string(fun->u.string);
     cop->ob = ob;
     add_ref(ob, "call_out");
   } else if (fun->type == T_FUNCTION) {
     DBG_CALLOUT("  function: <function>\n");
+    cop->kind = CallOutKind::Funptr;
     cop->function.f = fun->u.fp;
     fun->u.fp->hdr.ref++;
     cop->ob = nullptr;
   } else {
     /* Timer-only (call_out(delay) with no callback, issue #1319): nothing
-     * to call at fire time -- the entry exists to settle its promise. The
-     * representation is ob set + function.s null; every function.s
-     * consumer in this file checks for it explicitly. */
+     * to call at fire time -- the entry exists to settle its promise. */
     DBG_CALLOUT("  function: <timer>\n");
+    cop->kind = CallOutKind::TimerPromise;
     cop->function.s = nullptr;
     cop->ob = ob;
     add_ref(ob, "call_out");
   }
-
-  cop->handle = g_current_gametick + (++unique);
-  if (unique > 0xffffffff) {
-    unique = 1;  // force wrapping around.
-  }
-  DBG_CALLOUT("  handle: %" LPC_INT_FMTSTR_P "\n", cop->handle);
-
-  g_callout_handle_map.insert(std::make_pair(cop->handle, cop));
-  g_callout_object_handle_map.insert(
-      std::make_pair(cop->ob ? cop->ob : fun->u.fp->hdr.owner, cop->handle));
 
   if (CONFIG_INT(__RC_THIS_PLAYER_IN_CALL_OUT__)) {
     cop->command_giver = command_giver; /* save current user context */
@@ -196,12 +240,20 @@ LPC_INT new_call_out(object_t* ob, svalue_t* fun, std::chrono::milliseconds dela
       add_ref(command_giver, "new_call_out"); /* Bump its ref */
     }
   }
-  if (num_args > 0) {
-    cop->vs = allocate_empty_array(num_args);
-    memcpy(cop->vs->item, arg, sizeof(svalue_t) * num_args);
-  } else {
-    cop->vs = nullptr;
-  }
+  cop->vs = args_arr;
+  args_arr = nullptr;
+
+  do {
+    cop->handle = g_current_gametick + (++unique);
+    if (unique > 0xffffffff) {
+      unique = 1;  // force wrapping around.
+    }
+  } while (cop->handle == 0 || g_callout_handle_map.count(cop->handle) > 0);
+  DBG_CALLOUT("  handle: %" LPC_INT_FMTSTR_P "\n", cop->handle);
+
+  g_callout_handle_map.insert(std::make_pair(cop->handle, cop));
+  in_handle_map = true;
+  g_callout_object_handle_map.insert(std::make_pair(callout_owner(cop), cop->handle));
 
   auto callback = [=] { return call_out(cop); };
   if (walltime) {
@@ -209,6 +261,11 @@ LPC_INT new_call_out(object_t* ob, svalue_t* fun, std::chrono::milliseconds dela
   } else {
     cop->tick_event = add_gametick_event(delay_ticks, TickEvent::callback_type(callback));
   }
+  if (num_args > 0) {
+    memcpy(cop->vs->item, arg, sizeof(svalue_t) * num_args);
+  }
+  cop->state = CallOutState::Scheduled;
+  committed = true;
   return cop->handle;
 }
 
@@ -221,7 +278,7 @@ void call_out(pending_call_t* cop) {
   current_interactive = nullptr;
 
   object_t *ob, *new_command_giver;
-  ob = (cop->ob ? cop->ob : cop->function.f->hdr.owner);
+  ob = callout_owner(cop);
 
   DBG_CALLOUT("Executing callout: %s\n", ob ? ob->obname : "(null)");
 
@@ -234,22 +291,30 @@ void call_out(pending_call_t* cop) {
                                      .count()
                                : g_current_gametick);
 
-  // Remove self from callout map
+  // Remove self from callout map and track in g_running_call_outs for GC.
   {
     int const found = g_callout_handle_map.erase(cop->handle);
     DEBUG_CHECK(!found, "BUG: Rogue callout, not found in map.\n");
   }
+  cop->state = CallOutState::Running;
+  g_running_call_outs.push_back(cop);
+  DEFER {
+    auto it = std::find(g_running_call_outs.begin(), g_running_call_outs.end(), cop);
+    if (it != g_running_call_outs.end()) {
+      g_running_call_outs.erase(it);
+    }
+    free_call(cop);
+  };
 
   if (!ob || (ob->flags & O_DESTRUCTED)) {
     DBG_CALLOUT("  ob destructed, ignored.\n");
-    free_call(cop);
     return;
   }
 
   // FIXME: Figure out why this is useful. Maybe a security thing.
-  if (cop->ob && cop->function.s && cop->function.s[0] == APPLY___INIT_SPECIAL_CHAR) {
+  if (cop->kind == CallOutKind::StringApply && cop->function.s &&
+      cop->function.s[0] == APPLY___INIT_SPECIAL_CHAR) {
     DBG_CALLOUT("  Trying to call illegal function, ignored.\n");
-    free_call(cop);
     return;
   }
 
@@ -301,20 +366,26 @@ void call_out(pending_call_t* cop) {
   /* current object no longer set */
   /* timer-only: nothing to call; the delay elapsing IS the result */
   vm::CallResult ret{vm::Value(0)};
-  if (cop->ob && !cop->function.s) {
-    DBG_CALLOUT("  func: <timer>\n");
-  } else if (cop->ob) {
-    DBG_CALLOUT("  func: %s\n", cop->function.s);
-    ret = call.safe_apply(cop->function.s, cop->ob, ORIGIN_INTERNAL);
-  } else {
-    DBG_CALLOUT("  func: <function>\n");
-    ret = call.safe_call(cop->function.f);
+  switch (cop->kind) {
+    case CallOutKind::TimerPromise:
+      DBG_CALLOUT("  func: <timer>\n");
+      break;
+    case CallOutKind::StringApply:
+      if (cop->function.s) {
+        DBG_CALLOUT("  func: %s\n", cop->function.s);
+        ret = call.safe_apply(cop->function.s, cop->ob, ORIGIN_INTERNAL);
+      }
+      break;
+    case CallOutKind::Funptr:
+      DBG_CALLOUT("  func: <function>\n");
+      ret = call.safe_call(cop->function.f);
+      break;
   }
   restore_command_giver();
 
   /* Promise delivery: fulfil with the callback's value, or reject if it
-   * errored or was not found. Must run before free_called_call, whose own
-   * settle call is the "never ran" rejection path. */
+   * errored or was not found. Must run before DEFER's free_call(cop), whose
+   * own settle call is the "never ran" rejection path. */
   if (cop->promise) {
     if (ret) {
       settle_call_out_promise(cop, ret.get(), 0);
@@ -326,8 +397,6 @@ void call_out(pending_call_t* cop) {
       settle_call_out_promise(cop, &err, 1);
     }
   }
-
-  free_called_call(cop);
 }
 
 static int time_left(pending_call_t* cop) {
@@ -364,11 +433,12 @@ int remove_call_out(object_t* ob, const char* fun) {
     }
     auto* cop = iter_handle->second;
 
-    if (cop->ob == ob && cop->function.s && strcmp(cop->function.s, fun) == 0) {
+    if (cop->kind == CallOutKind::StringApply && cop->ob == ob && cop->function.s &&
+        strcmp(cop->function.s, fun) == 0) {
       auto remaining_time = time_left(cop);
-      free_call(cop);
       g_callout_handle_map.erase(iter_handle);
       g_callout_object_handle_map.erase(iter);
+      free_call(cop);
 
       DBG_CALLOUT("  found: remaining time %d.\n", remaining_time);
       return remaining_time;
@@ -399,10 +469,13 @@ int remove_call_out_by_handle(object_t* ob, LPC_INT handle) {
   auto iter = g_callout_handle_map.find(handle);
   if (iter != g_callout_handle_map.end()) {
     auto* cop = iter->second;
+    if (callout_owner(cop) != ob) {
+      DBG_CALLOUT("  wrong owner, ignored.\n");
+      return -1;
+    }
     auto remaining_time = time_left(cop);
-    free_call(cop);
-
     g_callout_handle_map.erase(iter);
+    free_call(cop);
 
     DBG_CALLOUT("  found: remaining time %d.\n", remaining_time);
     return remaining_time;
@@ -440,10 +513,7 @@ int find_call_out_by_handle(object_t* ob, LPC_INT handle) {
   auto iter = g_callout_handle_map.find(handle);
   if (iter != g_callout_handle_map.end()) {
     auto* cop = iter->second;
-    // function is a union: function.f is only valid when ob is null
-    // (string-named callouts store function.s).
-    object_t* owner = cop->ob ? cop->ob : cop->function.f->hdr.owner;
-    if (owner == ob) {
+    if (callout_owner(cop) == ob) {
       auto remaining_time = time_left(cop);
       DBG_CALLOUT("  found: remaining time %d.\n", remaining_time);
       return remaining_time;
@@ -469,7 +539,8 @@ int find_call_out(object_t* ob, const char* fun) {
       continue;
     }
     auto* cop = iter_handle->second;
-    if (cop->ob == ob && cop->function.s && strcmp(cop->function.s, fun) == 0) {
+    if (cop->kind == CallOutKind::StringApply && cop->ob == ob && cop->function.s &&
+        strcmp(cop->function.s, fun) == 0) {
       auto remaining_time = time_left(cop);
       DBG_CALLOUT("  found: remaining time %d.\n", remaining_time);
       return remaining_time;
@@ -508,31 +579,51 @@ int print_call_out_usage(outbuffer_t* ob, int verbose) {
 }
 
 // only used in checkmemory
-int total_callout_size() { return g_callout_handle_map.size() * sizeof(pending_call_t); }
+int total_callout_size() {
+  return (g_callout_handle_map.size() + g_running_call_outs.size()) * sizeof(pending_call_t);
+}
 
 #ifdef DEBUGMALLOC_EXTENSIONS
-void mark_call_outs() {
-  for (auto& iter : g_callout_handle_map) {
-    auto* cop = iter.second;
-    if (cop->vs) {
-      cop->vs->extra_ref++;
-    }
-    if (cop->ob) {
-      cop->ob->extra_ref++;
-      if (cop->function.s) { /* null for a timer-only entry */
+static void mark_one_call_out(pending_call_t* cop) {
+  if (cop->vs) {
+    cop->vs->extra_ref++;
+  }
+  switch (cop->kind) {
+    case CallOutKind::StringApply:
+      if (cop->ob) {
+        cop->ob->extra_ref++;
+      }
+      if (cop->function.s) {
         EXTRA_REF(BLOCK(cop->function.s))++;
       }
-    } else {
-      cop->function.f->hdr.extra_ref++;
-    }
-    if (CONFIG_INT(__RC_THIS_PLAYER_IN_CALL_OUT__)) {
-      if (cop->command_giver) {
-        cop->command_giver->extra_ref++;
+      break;
+    case CallOutKind::TimerPromise:
+      if (cop->ob) {
+        cop->ob->extra_ref++;
       }
+      break;
+    case CallOutKind::Funptr:
+      if (cop->function.f) {
+        cop->function.f->hdr.extra_ref++;
+      }
+      break;
+  }
+  if (CONFIG_INT(__RC_THIS_PLAYER_IN_CALL_OUT__)) {
+    if (cop->command_giver) {
+      cop->command_giver->extra_ref++;
     }
-    if (cop->promise) {
-      cop->promise->extra_ref++;
-    }
+  }
+  if (cop->promise) {
+    cop->promise->extra_ref++;
+  }
+}
+
+void mark_call_outs() {
+  for (auto& iter : g_callout_handle_map) {
+    mark_one_call_out(iter.second);
+  }
+  for (auto* cop : g_running_call_outs) {
+    mark_one_call_out(cop);
   }
 }
 #endif
@@ -547,7 +638,7 @@ array_t* get_all_call_outs() {
   int i = 0;
   for (auto& iter : g_callout_handle_map) {
     auto* cop = iter.second;
-    object_t* ob = (cop->ob ? cop->ob : cop->function.f->hdr.owner);
+    object_t* ob = callout_owner(cop);
     if (ob && !(ob->flags & O_DESTRUCTED)) {
       i++;
     }
@@ -559,37 +650,40 @@ array_t* get_all_call_outs() {
   for (auto& iter : g_callout_handle_map) {
     auto* cop = iter.second;
     array_t* vv;
-    object_t* ob;
-    ob = (cop->ob ? cop->ob : cop->function.f->hdr.owner);
+    object_t* ob = callout_owner(cop);
     if (!ob || (ob->flags & O_DESTRUCTED)) {
       continue;
     }
     vv = allocate_empty_array(3);
-    if (cop->ob) {
-      vv->item[0].type = T_OBJECT;
-      vv->item[0].u.ob = cop->ob;
-      add_ref(cop->ob, "get_all_call_outs");
-      vv->item[1].type = T_STRING;
-      vv->item[1].subtype = STRING_SHARED;
-      /* "<timer>" is cosmetic only: find/remove-by-name compare against
-       * function.s itself (null here), so the placeholder cannot match */
-      vv->item[1].u.string = make_shared_string(cop->function.s ? cop->function.s : "<timer>");
-    } else {
-      outbuffer_t tmpbuf;
-      svalue_t tmpval;
+    switch (cop->kind) {
+      case CallOutKind::StringApply:
+      case CallOutKind::TimerPromise:
+        vv->item[0].type = T_OBJECT;
+        vv->item[0].u.ob = cop->ob;
+        add_ref(cop->ob, "get_all_call_outs");
+        vv->item[1].type = T_STRING;
+        vv->item[1].subtype = STRING_SHARED;
+        /* "<timer>" is cosmetic only: find/remove-by-name compare against
+         * function.s itself (null here), so the placeholder cannot match */
+        vv->item[1].u.string = make_shared_string(cop->function.s ? cop->function.s : "<timer>");
+        break;
+      case CallOutKind::Funptr: {
+        outbuffer_t tmpbuf;
+        svalue_t tmpval;
 
+        tmpval.type = T_FUNCTION;
+        tmpval.u.fp = cop->function.f;
 
-      tmpval.type = T_FUNCTION;
-      tmpval.u.fp = cop->function.f;
+        svalue_to_string(&tmpval, &tmpbuf, 0, 0, 0);
 
-      svalue_to_string(&tmpval, &tmpbuf, 0, 0, 0);
-
-      vv->item[0].type = T_OBJECT;
-      vv->item[0].u.ob = cop->function.f->hdr.owner;
-      add_ref(cop->function.f->hdr.owner, "get_all_call_outs");
-      vv->item[1].type = T_STRING;
-      vv->item[1].subtype = STRING_SHARED;
-      vv->item[1].u.string = make_shared_string(tmpbuf.c_str());
+        vv->item[0].type = T_OBJECT;
+        vv->item[0].u.ob = cop->function.f->hdr.owner;
+        add_ref(cop->function.f->hdr.owner, "get_all_call_outs");
+        vv->item[1].type = T_STRING;
+        vv->item[1].subtype = STRING_SHARED;
+        vv->item[1].u.string = make_shared_string(tmpbuf.c_str());
+        break;
+      }
     }
     vv->item[2].type = T_NUMBER;
     vv->item[2].u.number = time_left(cop);
@@ -614,12 +708,11 @@ void remove_all_call_out(object_t* obj) {
       continue;
     }
     auto* cop = iter_handle->second;
-    if ((cop->ob && ((cop->ob == obj) || (cop->ob->flags & O_DESTRUCTED))) ||
-        (!(cop->ob) && (cop->function.f->hdr.owner == obj || !cop->function.f->hdr.owner ||
-                        (cop->function.f->hdr.owner->flags & O_DESTRUCTED)))) {
-      free_call(cop);
+    object_t* owner = callout_owner(cop);
+    if (owner == obj || !owner || (owner->flags & O_DESTRUCTED)) {
       g_callout_handle_map.erase(iter_handle);
       iter = g_callout_object_handle_map.erase(iter);
+      free_call(cop);
       i++;
     } else {
       iter++;
@@ -643,7 +736,7 @@ void reject_call_out_promises(object_t* obj) {
       continue; /* stale entry; the lazy sweeps clean these */
     }
     auto* cop = iter_handle->second;
-    if (cop->promise && cop->ob == obj) {
+    if (cop->promise && callout_owner(cop) == obj) {
       svalue_t err;
       err.type = T_STRING;
       err.subtype = STRING_CONSTANT;
@@ -658,10 +751,11 @@ void clear_call_outs() {
   auto iter = g_callout_handle_map.begin();
   while (iter != g_callout_handle_map.end()) {
     auto* cop = iter->second;
-    free_call(cop);
     iter = g_callout_handle_map.erase(iter);
+    free_call(cop);
     i++;
   }
+  g_callout_object_handle_map.clear();
   debug_message("clear_call_outs: %d leftover callouts cleared.\n", i);
 }
 
@@ -674,11 +768,10 @@ void reclaim_call_outs() {
     auto iter = g_callout_handle_map.begin();
     while (iter != g_callout_handle_map.end()) {
       auto* cop = iter->second;
-      if ((cop->ob && (cop->ob->flags & O_DESTRUCTED)) ||
-          (!cop->ob && (!cop->function.f->hdr.owner ||
-                        (cop->function.f->hdr.owner->flags & O_DESTRUCTED)))) {
-        free_call(cop);
+      object_t* owner = callout_owner(cop);
+      if (!owner || (owner->flags & O_DESTRUCTED)) {
         iter = g_callout_handle_map.erase(iter);
+        free_call(cop);
         i++;
       } else {
         iter++;

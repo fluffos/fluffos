@@ -31,6 +31,7 @@ typedef void* gzFile;  // dead parameter slot; compressed-save paths compile out
 #include "vm/internal/otable.h"  // FIXME:
 #include "vm/internal/master.h"
 #include "vm/internal/simulate.h"
+#include "packages/core/replace_program.h"
 #include "ghc/filesystem.hpp"
 namespace fs = ghc::filesystem;
 
@@ -2115,6 +2116,7 @@ void dealloc_object(object_t* ob, const char* from) {
     free_string(ob->privs);
   }
 #endif
+  cancel_pending_replace_program(ob);
   if (ob->obname) {
     debug(d_flag, "Free object /%s\n", ob->obname);
 
@@ -2324,6 +2326,7 @@ void reload_object(object_t* obj) {
   remove_living_name(obj);
   set_heart_beat(obj, 0);
   remove_all_call_out(obj);
+  cancel_pending_replace_program(obj);
 #ifndef NO_LIGHT
   add_light(obj, -(obj->total_light));
 #endif
@@ -2373,14 +2376,14 @@ void get_objects(object_t*** list, int* size, get_objectsfn_t callback, void* da
   }
 }
 
-static object_t* command_giver_stack[CFG_MAX_CALL_DEPTH];
+static object_t* command_giver_stack[CFG_MAX_CALL_DEPTH + 1];
 object_t** cgsp = command_giver_stack;
 
 #ifdef DEBUGMALLOC_EXTENSIONS
 void mark_command_giver_stack(void) {
   object_t** ob;
 
-  for (ob = &command_giver_stack[0]; ob < cgsp; ob++) {
+  for (ob = &command_giver_stack[1]; ob <= cgsp; ob++) {
     if (*ob) {
       (*ob)->extra_ref++;
     }

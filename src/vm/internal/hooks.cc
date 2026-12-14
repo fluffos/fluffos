@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -336,10 +337,82 @@ struct Attachment {
   std::vector<CountRow> rows;
 };
 
-/* Active AROUND: set while the highest-priority AROUND handler runs. */
-struct AroundState {
-  bool active = false;
-  bool proceeded = false;
+/* Parked call arguments while a BEFORE/DECIDE handler executes; kept in a
+ * doubly-linked list so mark_hooks() walks them if a handler calls check_memory(). */
+class ParkedArgs;
+ParkedArgs* g_parked_arg_frames = nullptr;
+
+class ParkedArgs {
+ public:
+  ParkedArgs* prev = nullptr;
+  ParkedArgs* next = nullptr;
+  std::vector<svalue_t> items_;
+
+  explicit ParkedArgs(int num_arg) {
+    if (num_arg > 0) {
+      items_.resize(num_arg);
+      svalue_t* base = sp - num_arg + 1;
+      for (int i = 0; i < num_arg; i++) {
+        items_[i] = base[i];
+      }
+      sp -= num_arg;
+    }
+    next = g_parked_arg_frames;
+    if (next) {
+      next->prev = this;
+    }
+    g_parked_arg_frames = this;
+  }
+
+  ~ParkedArgs() {
+    if (prev) {
+      prev->next = next;
+    } else if (g_parked_arg_frames == this) {
+      g_parked_arg_frames = next;
+    }
+    if (next) {
+      next->prev = prev;
+    }
+    try {
+      for (svalue_t& sv : items_) {
+        free_svalue(&sv, "ParkedArgs");
+      }
+    } catch (...) {
+    }
+  }
+
+  ParkedArgs(const ParkedArgs&) = delete;
+  ParkedArgs& operator=(const ParkedArgs&) = delete;
+
+  svalue_t* data() { return items_.empty() ? nullptr : items_.data(); }
+
+  svalue_t* restore(const char* tag) {
+    int const n = static_cast<int>(items_.size());
+    if (n == 0) {
+      return nullptr;
+    }
+    CHECK_STACK_OVERFLOW(n);
+    for (int i = 0; i < n; i++) {
+      svalue_t sv = items_[i];
+      items_[i] = const0;
+      if (sv.type == T_OBJECT && sv.u.ob && (sv.u.ob->flags & O_DESTRUCTED)) {
+        free_object(&sv.u.ob, tag);
+        sv = const0;
+      }
+      *++sp = sv;
+    }
+    items_.clear();
+    return sp - n + 1;
+  }
+};
+
+/* Active AROUND frame: stack-allocated per dispatch and linked via g_around_top
+ * so nested AROUND hooks and proceeding bodies have explicit phase transitions. */
+enum class AroundPhase : uint8_t { BeforeProceed, Proceeding, Returned, Raised };
+
+struct AroundFrame {
+  AroundFrame* prev = nullptr;
+  AroundPhase phase = AroundPhase::BeforeProceed;
   object_t* target = nullptr;
   const char* fn = nullptr;
   const char* origin = nullptr;
@@ -349,22 +422,40 @@ struct AroundState {
   function_t* funp = nullptr;
   int function_index_offset = 0;
   int variable_index_offset = 0;
-  /* The definition's FUNC_* flags, and target->prog_generation at dispatch:
-   * prog/funp/address are only valid while it is unchanged. */
   int function_flags = 0;
   uint32_t prog_generation = 0;
   /* Original call args parked while the handler runs (moved, not copied). */
   std::vector<svalue_t> saved_args;
   /* What hook_proceed() made of the body: raised (with its error message),
-   * or returned (with a copy of its result). */
-  bool body_raised = false;
+   * or returned (with a copy of its result), and measured body time. */
   std::string body_error;
   vm::Value body_result;
+  int64_t body_us = 0;
 };
-AroundState g_around;
+AroundFrame* g_around_top = nullptr;
+
+struct AroundFrameScope {
+  AroundFrame* frame;
+  explicit AroundFrameScope(AroundFrame* f) : frame(f) {
+    f->prev = g_around_top;
+    g_around_top = f;
+  }
+  ~AroundFrameScope() {
+    g_around_top = frame->prev;
+    try {
+      for (auto& sv : frame->saved_args) {
+        free_svalue(&sv, "hook around saved");
+      }
+    } catch (...) {
+    }
+  }
+  AroundFrameScope(const AroundFrameScope&) = delete;
+  AroundFrameScope& operator=(const AroundFrameScope&) = delete;
+};
 
 /* Entry timestamps for FRAME_HOOKED frames ("time" action on AFTER). */
 std::chrono::steady_clock::time_point g_hook_frame_t0[CFG_MAX_CALL_DEPTH + 8];
+std::chrono::steady_clock::time_point g_hook_alt_frame_t0[kHookDepth + 8];
 
 std::unordered_map<LPC_INT, Attachment*> g_attachments;
 std::vector<Attachment*> g_by_point[static_cast<int>(PointId::Count)];
@@ -1061,16 +1152,10 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
 
   auto const t0 = std::chrono::steady_clock::now();
   bool const outermost = !g_hook_depth++;
-  object_t* ci = current_interactive;
-  object_t* hb = g_current_heartbeat_obj;
-  if (ci) {
-    add_ref(ci, "hook");
-  }
-  if (hb) {
-    add_ref(hb, "hook");
-  }
+  vm::Value ci_guard = vm::Value::addref(current_interactive);
+  vm::Value hb_guard = vm::Value::addref(g_current_heartbeat_obj);
   auto sim = save_simulate();
-  f->hdr.ref++;
+  vm::Value fp_guard = vm::Value::addref(f);
 
   SuspendedStack ss{};
   if (outermost) {
@@ -1112,14 +1197,12 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
   }
 
   restore_command_giver();
+  object_t* ci = ci_guard.is(T_OBJECT) ? ci_guard.get()->u.ob : nullptr;
+  object_t* hb = hb_guard.is(T_OBJECT) ? hb_guard.get()->u.ob : nullptr;
   current_interactive = (ci && !(ci->flags & O_DESTRUCTED)) ? ci : nullptr;
   g_current_heartbeat_obj = (hb && !(hb->flags & O_DESTRUCTED)) ? hb : nullptr;
-  if (ci) {
-    free_object(&ci, "hook");
-  }
-  if (hb) {
-    free_object(&hb, "hook");
-  }
+  ci_guard = vm::Value();
+  hb_guard = vm::Value();
   restore_simulate(sim);
 
   /* A handler's error stops at the boundary that owns the budget it ran on:
@@ -1175,7 +1258,7 @@ HookRun hook_call(Attachment* a, int n_args_on_stack, svalue_t* out) {
   }
 
   g_hook_depth--;
-  free_funp(f);
+  fp_guard = vm::Value();
 
   if (!ret) {
     a->errors++;
@@ -1633,6 +1716,16 @@ void mark_hooks() {
       }
     }
   }
+  for (ParkedArgs* p = g_parked_arg_frames; p; p = p->next) {
+    for (svalue_t& sv : p->items_) {
+      mark_svalue(&sv);
+    }
+  }
+  for (AroundFrame* af = g_around_top; af; af = af->prev) {
+    for (svalue_t& sv : af->saved_args) {
+      mark_svalue(&sv);
+    }
+  }
   /* Suspended stacks are marked via mark_stack()'s walk. */
 }
 #endif
@@ -1678,20 +1771,12 @@ HookMissResult dispatch_miss(PointId p, object_t* named_target, const char* fn, 
       continue;
     }
     /* Move call args aside, push handler args, call, restore call args. */
-    std::vector<svalue_t> saved(num_arg);
-    for (int i = 0; i < num_arg; i++) {
-      saved[i] = call_args[i];
-    }
-    sp -= num_arg;
-    int n = push_miss_args(a, named_target, fn, saved.data(), num_arg, reason, origin);
+    ParkedArgs parked(num_arg);
+    int n = push_miss_args(a, named_target, fn, parked.data(), num_arg, reason, origin);
     svalue_t tmp{};
     (void)hook_call(a, n, &tmp);
     free_svalue(&tmp, "hook before");
-    for (int i = 0; i < num_arg; i++) {
-      push_svalue(&saved[i]);
-      free_svalue(&saved[i], "hook before restore");
-    }
-    call_args = sp - num_arg + 1;
+    call_args = parked.restore("hook before restore");
   }
 
   for (Attachment* a : list) {
@@ -1707,38 +1792,32 @@ HookMissResult dispatch_miss(PointId p, object_t* named_target, const char* fn, 
     }
     /* Latch before hook_call: detach may delete `a` before we return. */
     int const flags = a->flags;
-    std::vector<svalue_t> saved(num_arg);
-    for (int i = 0; i < num_arg; i++) {
-      saved[i] = call_args[i];
+    vm::Value result;
+    HookRun run = HookRun::Skipped;
+    {
+      ParkedArgs parked(num_arg);
+      int n = push_miss_args(a, named_target, fn, parked.data(), num_arg, reason, origin);
+      svalue_t raw{};
+      run = hook_call(a, n, &raw);
+      result = vm::Value::owned(raw);
+      /* apply_low() always pop_n_elems(num_arg) after dispatch — restore. */
+      call_args = parked.restore("hook decide restore");
     }
-    sp -= num_arg;
-    int n = push_miss_args(a, named_target, fn, saved.data(), num_arg, reason, origin);
-    svalue_t result{};
-    HookRun run = hook_call(a, n, &result);
-    /* apply_low() always pop_n_elems(num_arg) after dispatch — restore. */
-    for (int i = 0; i < num_arg; i++) {
-      push_svalue(&saved[i]);
-      free_svalue(&saved[i], "hook decide restore");
-    }
-    call_args = sp - num_arg + 1;
     if (run == HookRun::Skipped && (flags & HOOK_FAIL_CLOSED)) {
       /* miss point: FAIL_CLOSED refused at attach time; treat as no opinion */
-      free_svalue(&result, "hook decide skip");
       continue;
     }
     if (run != HookRun::Ran) {
-      free_svalue(&result, "hook decide");
       continue;
     }
     /* answer: ({ value }) */
-    if (result.type == T_ARRAY && result.u.arr->size == 1) {
-      assign_svalue_no_free(out, &result.u.arr->item[0]);
-      free_svalue(&result, "hook decide answer");
+    if (result.type() == T_ARRAY && result.get()->u.arr->size == 1) {
+      assign_svalue_no_free(out, &result.get()->u.arr->item[0]);
       return HookMissResult::Answered;
     }
     /* refuse (string or 1) is not defined as changing a miss — no-opinion */
-    free_svalue(&result, "hook decide");
   }
+  (void)call_args;
   return HookMissResult::NoOpinion;
 }
 
@@ -1833,20 +1912,14 @@ HookGateResult hook_dispatch_function_before(object_t* target, const char* fn, c
       bump_count(a, caller_prog, target_prog, fn);
       continue;
     }
-    std::vector<svalue_t> saved(num_arg);
-    for (int i = 0; i < num_arg; i++) {
-      saved[i] = call_args[i];
+    {
+      ParkedArgs parked(num_arg);
+      int n = push_call_args(a, target, fn, parked.data(), num_arg);
+      svalue_t tmp{};
+      (void)hook_call(a, n, &tmp);
+      free_svalue(&tmp, "hook function before");
+      call_args = parked.restore("hook function before restore");
     }
-    sp -= num_arg;
-    int n = push_call_args(a, target, fn, saved.data(), num_arg);
-    svalue_t tmp{};
-    (void)hook_call(a, n, &tmp);
-    free_svalue(&tmp, "hook function before");
-    for (int i = 0; i < num_arg; i++) {
-      push_svalue(&saved[i]);
-      free_svalue(&saved[i], "hook function before restore");
-    }
-    call_args = num_arg > 0 ? sp - num_arg + 1 : nullptr;
   }
 
   for (Attachment* a : list) {
@@ -1857,50 +1930,53 @@ HookGateResult hook_dispatch_function_before(object_t* target, const char* fn, c
       continue;
     }
     int const flags = a->flags;
-    std::vector<svalue_t> saved(num_arg);
-    for (int i = 0; i < num_arg; i++) {
-      saved[i] = call_args[i];
+    vm::Value result;
+    HookRun run = HookRun::Skipped;
+    {
+      ParkedArgs parked(num_arg);
+      int n = push_call_args(a, target, fn, parked.data(), num_arg);
+      svalue_t raw{};
+      run = hook_call(a, n, &raw);
+      result = vm::Value::owned(raw);
+      call_args = parked.restore("hook function decide restore");
     }
-    sp -= num_arg;
-    int n = push_call_args(a, target, fn, saved.data(), num_arg);
-    svalue_t result{};
-    HookRun run = hook_call(a, n, &result);
-    for (int i = 0; i < num_arg; i++) {
-      push_svalue(&saved[i]);
-      free_svalue(&saved[i], "hook function decide restore");
-    }
-    call_args = num_arg > 0 ? sp - num_arg + 1 : nullptr;
-    HookGateResult gr = decide_result(&result, run, flags, out, true);
-    free_svalue(&result, "hook function decide");
+    HookGateResult gr = decide_result(result.get(), run, flags, out, true);
     if (gr != HookGateResult::NoOpinion) {
       return gr;
     }
   }
+  (void)call_args;
   return HookGateResult::NoOpinion;
 }
 
-void hook_dispatch_function_after(object_t* target, const char* fn, const char* origin,
-                                  int num_arg) {
+static void dispatch_function_after_impl(object_t* target, const char* fn, const char* origin,
+                                         std::optional<int64_t> body_us_override) {
   if (!(g_hook_mask & HOOK_MASK_LPC_FUNC) || !sp) {
     return;
   }
   if (pin_index_rejects(PointId::Function, target)) {
     return;
   }
-  (void)num_arg;
   auto list = snapshot_point(PointId::Function);
   /* Return value is on the stack; snapshot it for handlers. */
-  svalue_t ret{};
-  assign_svalue_no_free(&ret, sp);
-  DEFER { free_svalue(&ret, "hook function after ret"); };
+  vm::Value target_guard = vm::Value::addref(target);
+  vm::Value ret = vm::Value::copy(sp);
 
   const char* caller_prog =
       (current_object && current_object->prog) ? current_object->prog->filename : nullptr;
-  const char* target_prog = (target && target->prog) ? target->prog->filename : nullptr;
+  const char* target_prog =
+      (target && !(target->flags & O_DESTRUCTED) && target->prog) ? target->prog->filename
+                                                                  : nullptr;
   int64_t body_us = 0;
-  {
+  if (body_us_override) {
+    body_us = *body_us_override;
+  } else {
     ptrdiff_t depth = csp - control_stack;
-    if (depth >= 0 && depth < CFG_MAX_CALL_DEPTH) {
+    if (g_on_hook_stack) {
+      if (depth >= 0 && depth < kHookDepth + 8) {
+        body_us = us_since(g_hook_alt_frame_t0[depth]);
+      }
+    } else if (depth >= 0 && depth < CFG_MAX_CALL_DEPTH + 8) {
       body_us = us_since(g_hook_frame_t0[depth]);
     }
   }
@@ -1940,11 +2016,17 @@ void hook_dispatch_function_after(object_t* target, const char* fn, const char* 
     }
     copy_and_push_string(fn ? fn : "");
     push_refed_array(empty);
-    push_svalue(&ret);
+    push_svalue(ret.get());
     svalue_t tmp{};
     (void)hook_call(a, 7, &tmp);
     free_svalue(&tmp, "hook function after");
   }
+}
+
+void hook_dispatch_function_after(object_t* target, const char* fn, const char* origin,
+                                  int num_arg) {
+  (void)num_arg;
+  dispatch_function_after_impl(target, fn, origin, std::nullopt);
 }
 
 HookTargetState hook_call_target_state(object_t* ob, uint32_t generation, int num_arg) {
@@ -1996,73 +2078,79 @@ bool hook_dispatch_function_around(object_t* target, const char* fn, const char*
     return false;
   }
 
-  /* Park call args, invoke AROUND handler. Result of handler (or proceed) becomes
-   * the call result on the stack. */
-  std::vector<svalue_t> saved(num_arg);
-  for (int i = 0; i < num_arg; i++) {
-    saved[i] = *(sp - num_arg + 1 + i);
-  }
-  sp -= num_arg;
-
-  /* AROUND dispatches nest: the handler, or the body it proceeds into, may
-   * call another AROUND-hooked function. Keep the enclosing one's state (its
-   * parked args, whether it proceeded) and put it back when this one ends. */
-  AroundState enclosing = std::move(g_around);
-  g_around = AroundState{};
-  g_around.active = true;
-  g_around.proceeded = false;
-  g_around.target = target;
-  g_around.fn = fn;
-  g_around.origin = origin;
-  g_around.num_arg = num_arg;
-  g_around.prog = prog;
-  g_around.address = address;
-  g_around.funp = funp;
-  g_around.function_index_offset = fio;
-  g_around.variable_index_offset = vio;
-  g_around.function_flags = function_flags;
-  g_around.prog_generation = target->prog_generation;
-  g_around.saved_args = std::move(saved);
-  DEFER {
-    for (auto& sv : g_around.saved_args) {
-      free_svalue(&sv, "hook around saved");
-    }
-    g_around = std::move(enclosing);
-  };
-
-  int n = push_call_args(around, target, fn, g_around.saved_args.data(), num_arg);
-  svalue_t result{};
-  HookRun run = hook_call(around, n, &result);
-  if (run != HookRun::Ran) {
-    free_svalue(&result, "hook around fail");
-    if (g_around.proceeded) {
-      /* The body already ran through hook_proceed(); running it again would
-       * repeat its side effects. End the call as it ended unhooked: with the
-       * body's error if it raised one, otherwise with its result. */
-      if (g_around.body_raised) {
-        std::string const msg = g_around.body_error;
-        error("%s", msg.empty() ? "hook_proceed: the hooked function raised an error.\n"
-                                : msg.c_str() + (msg[0] == '*' ? 1 : 0));
+  /* Keep target allocated across both AROUND and AFTER even if the body
+   * or AROUND handler destructs it. */
+  vm::Value target_guard = vm::Value::addref(target);
+  int64_t body_us = 0;
+  {
+    /* Park call args, invoke AROUND handler. Result of handler (or proceed)
+     * becomes the call result on the stack. Stack-allocate the AroundFrame so
+     * nested AROUND dispatches simply push/pop g_around_top before AFTER runs. */
+    AroundFrame frame;
+    frame.phase = AroundPhase::BeforeProceed;
+    frame.target = target;
+    frame.fn = fn;
+    frame.origin = origin;
+    frame.num_arg = num_arg;
+    frame.prog = prog;
+    frame.address = address;
+    frame.funp = funp;
+    frame.function_index_offset = fio;
+    frame.variable_index_offset = vio;
+    frame.function_flags = function_flags;
+    frame.prog_generation = target ? target->prog_generation : 0;
+    if (num_arg > 0) {
+      frame.saved_args.resize(num_arg);
+      svalue_t* base = sp - num_arg + 1;
+      for (int i = 0; i < num_arg; i++) {
+        frame.saved_args[i] = base[i];
       }
-      push_svalue(g_around.body_result.get());
-      hook_dispatch_function_after(target, fn, origin, 0);
-      return true;
+      sp -= num_arg;
     }
-    /* Error / skip / promise before proceeding: restore args and let the
-     * real body run. */
-    for (auto& sv : g_around.saved_args) {
-      push_svalue(&sv);
+    AroundFrameScope const around_scope(&frame);
+
+    int n = push_call_args(around, target, fn,
+                           frame.saved_args.empty() ? nullptr : frame.saved_args.data(), num_arg);
+    vm::Value result;
+    HookRun run = HookRun::Skipped;
+    {
+      svalue_t raw{};
+      run = hook_call(around, n, &raw);
+      result = vm::Value::owned(raw);
     }
-    return false;
+    if (run != HookRun::Ran) {
+      result = vm::Value();
+      if (frame.phase == AroundPhase::Returned || frame.phase == AroundPhase::Raised) {
+        /* The body already ran through hook_proceed(); running it again would
+         * repeat its side effects. End the call as it ended unhooked: with the
+         * body's error if it raised one, otherwise with its result. */
+        if (frame.phase == AroundPhase::Raised) {
+          std::string const msg = std::move(frame.body_error);
+          error("%s", msg.empty() ? "hook_proceed: the hooked function raised an error.\n"
+                                  : msg.c_str() + (msg[0] == '*' ? 1 : 0));
+        }
+        push_svalue(frame.body_result.get());
+        body_us = frame.body_us;
+      } else {
+        /* Error / skip / promise before proceeding: restore args and let the
+         * real body run. */
+        for (size_t i = 0; i < frame.saved_args.size(); i++) {
+          svalue_t sv = frame.saved_args[i];
+          frame.saved_args[i] = const0;
+          DEFER { free_svalue(&sv, "hook around restore"); };
+          push_svalue(&sv);
+        }
+        frame.saved_args.clear();
+        return false;
+      }
+    } else {
+      push_svalue(result.get());
+      result = vm::Value();
+      body_us = frame.body_us;
+    }
   }
-  if (!g_around.proceeded) {
-    /* Handler returned without proceed — its return value is the call result
-     * (refuse-with-value). */
-  }
-  push_svalue(&result);
-  free_svalue(&result, "hook around result");
   /* AFTER after AROUND */
-  hook_dispatch_function_after(target, fn, origin, 0);
+  dispatch_function_after_impl(target, fn, origin, body_us);
   return true;
 }
 
@@ -2094,20 +2182,14 @@ HookGateResult hook_dispatch_efun_before(const char* efun_name, int num_arg, sva
       bump_count(a, caller_prog, nullptr, efun_name);
       continue;
     }
-    std::vector<svalue_t> saved(num_arg);
-    for (int i = 0; i < num_arg; i++) {
-      saved[i] = call_args[i];
+    {
+      ParkedArgs parked(num_arg);
+      int n = push_call_args(a, first_ob, efun_name, parked.data(), num_arg);
+      svalue_t tmp{};
+      (void)hook_call(a, n, &tmp);
+      free_svalue(&tmp, "hook efun before");
+      call_args = parked.restore("hook efun before restore");
     }
-    sp -= num_arg;
-    int n = push_call_args(a, first_ob, efun_name, saved.data(), num_arg);
-    svalue_t tmp{};
-    (void)hook_call(a, n, &tmp);
-    free_svalue(&tmp, "hook efun before");
-    for (int i = 0; i < num_arg; i++) {
-      push_svalue(&saved[i]);
-      free_svalue(&saved[i], "hook efun before restore");
-    }
-    call_args = num_arg > 0 ? sp - num_arg + 1 : nullptr;
     first_ob = first_object_arg(call_args, num_arg);
   }
   if (filter_ob_out) {
@@ -2122,30 +2204,27 @@ HookGateResult hook_dispatch_efun_before(const char* efun_name, int num_arg, sva
       continue;
     }
     int const flags = a->flags;
-    std::vector<svalue_t> saved(num_arg);
-    for (int i = 0; i < num_arg; i++) {
-      saved[i] = call_args[i];
+    vm::Value result;
+    HookRun run = HookRun::Skipped;
+    {
+      ParkedArgs parked(num_arg);
+      int n = push_call_args(a, first_ob, efun_name, parked.data(), num_arg);
+      svalue_t raw{};
+      run = hook_call(a, n, &raw);
+      result = vm::Value::owned(raw);
+      call_args = parked.restore("hook efun decide restore");
     }
-    sp -= num_arg;
-    int n = push_call_args(a, first_ob, efun_name, saved.data(), num_arg);
-    svalue_t result{};
-    HookRun run = hook_call(a, n, &result);
-    for (int i = 0; i < num_arg; i++) {
-      push_svalue(&saved[i]);
-      free_svalue(&saved[i], "hook efun decide restore");
-    }
-    call_args = num_arg > 0 ? sp - num_arg + 1 : nullptr;
     first_ob = first_object_arg(call_args, num_arg);
     if (filter_ob_out) {
       *filter_ob_out = first_ob;
     }
     /* efun DECIDE: refuse only (no answer) */
-    HookGateResult gr = decide_result(&result, run, flags, out, false);
-    free_svalue(&result, "hook efun decide");
+    HookGateResult gr = decide_result(result.get(), run, flags, out, false);
     if (gr == HookGateResult::Refuse) {
       return HookGateResult::Refuse;
     }
   }
+  (void)call_args;
   return HookGateResult::NoOpinion;
 }
 
@@ -2154,13 +2233,7 @@ void hook_dispatch_efun_after(const char* efun_name, object_t* filter_ob, svalue
     return;
   }
   auto list = snapshot_point(PointId::Efun);
-  svalue_t ret{};
-  if (result) {
-    assign_svalue_no_free(&ret, result);
-  } else {
-    ret = const0;
-  }
-  DEFER { free_svalue(&ret, "hook efun after ret"); };
+  vm::Value ret = result ? vm::Value::copy(result) : vm::Value(0);
   const char* caller_prog =
       (current_object && current_object->prog) ? current_object->prog->filename : nullptr;
 
@@ -2195,7 +2268,7 @@ void hook_dispatch_efun_after(const char* efun_name, object_t* filter_ob, svalue
     }
     copy_and_push_string(efun_name ? efun_name : "");
     push_refed_array(empty);
-    push_svalue(&ret);
+    push_svalue(ret.get());
     svalue_t tmp{};
     (void)hook_call(a, 7, &tmp);
     free_svalue(&tmp, "hook efun after");
@@ -2514,7 +2587,9 @@ bool hook_dispatch_net_ws_upgrade(const char* addr) {
   return true;
 }
 
-bool hooks_around_active() { return g_around.active; }
+bool hooks_around_active() {
+  return g_around_top != nullptr && g_around_top->phase != AroundPhase::Proceeding;
+}
 
 void hooks_mark_frame_for_after(object_t* filter_target) {
   /* Caller already tested HOOK_MASK_LPC_FUNC_AFTER. */
@@ -2522,28 +2597,33 @@ void hooks_mark_frame_for_after(object_t* filter_target) {
   csp->hook_target = filter_target;
   if (g_hook_mask & HOOK_MASK_TIME) {
     ptrdiff_t depth = csp - control_stack;
-    if (depth >= 0 && depth < CFG_MAX_CALL_DEPTH) {
+    if (g_on_hook_stack) {
+      if (depth >= 0 && depth < kHookDepth + 8) {
+        g_hook_alt_frame_t0[depth] = std::chrono::steady_clock::now();
+      }
+    } else if (depth >= 0 && depth < CFG_MAX_CALL_DEPTH + 8) {
       g_hook_frame_t0[depth] = std::chrono::steady_clock::now();
     }
   }
 }
 
 vm::Value f_hook_proceed(vm::EfunArgs& f, std::optional<array_t*> replacement_args) {
-  if (!g_around.active) {
+  if (!g_around_top || g_around_top->phase == AroundPhase::Proceeding) {
     error("hook_proceed: no active HOOK_AROUND handler.\n");
   }
-  if (g_around.proceeded) {
+  if (g_around_top->phase != AroundPhase::BeforeProceed) {
     error("hook_proceed: already called.\n");
   }
-  if (!g_around.prog || !g_around.funp || !g_around.target) {
+  AroundFrame* frame = g_around_top;
+  if (!frame->prog || !frame->funp || !frame->target) {
     error("hook_proceed: around context incomplete.\n");
   }
-  if (g_around.target->flags & O_DESTRUCTED) {
+  if (frame->target->flags & O_DESTRUCTED) {
     error("hook_proceed: target object is destructed.\n");
   }
-  if (g_around.target->prog_generation != g_around.prog_generation) {
+  if (frame->target->prog_generation != frame->prog_generation) {
     /* prog/funp/address point into the program the target had before. */
-    error("hook_proceed: /%s was recompiled.\n", g_around.target->obname);
+    error("hook_proceed: /%s was recompiled.\n", frame->target->obname);
   }
 
   /* Optional replacement args: hook_proceed(mixed *args) */
@@ -2556,23 +2636,26 @@ vm::Value f_hook_proceed(vm::EfunArgs& f, std::optional<array_t*> replacement_ar
     }
     f.pop_back();
   } else {
-    use_args.reserve(g_around.saved_args.size());
-    for (auto& sv : g_around.saved_args) {
+    use_args.reserve(frame->saved_args.size());
+    for (auto& sv : frame->saved_args) {
       use_args.push_back(vm::Value::copy(&sv));
     }
   }
   /* The real body runs on the raw stack above the (now empty) argument
    * window; the result it leaves there is the efun's. */
-  g_around.proceeded = true;
+  frame->phase = AroundPhase::Proceeding;
+  bool const measure_time = (g_hook_mask & HOOK_MASK_TIME) != 0;
+  std::chrono::steady_clock::time_point const body_t0 =
+      measure_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-  object_t* target = g_around.target;
-  program_t* prog = g_around.prog;
-  function_t* funp = g_around.funp;
-  unsigned short address = g_around.address;
+  object_t* target = frame->target;
+  program_t* prog = frame->prog;
+  function_t* funp = frame->funp;
+  unsigned short address = frame->address;
   int narg = static_cast<int>(use_args.size());
-  int fio = g_around.function_index_offset;
-  int vio = g_around.variable_index_offset;
-  int const function_flags = g_around.function_flags;
+  int fio = frame->function_index_offset;
+  int vio = frame->variable_index_offset;
+  int const function_flags = frame->function_flags;
 
   /* Run the body under a catch marker, like invoke_handler() (promise.cc):
    * an error it raises lands in catch_value instead of being reported as
@@ -2581,8 +2664,9 @@ vm::Value f_hook_proceed(vm::EfunArgs& f, std::optional<array_t*> replacement_ar
    * original caller, which is where an unhooked call would have raised it. */
   error_context_t econ;
   save_context(&econ);
-  push_control_stack(FRAME_CATCH);
+  assign_svalue(&catch_value, &const1);
   try {
+    push_control_stack(FRAME_CATCH);
     for (auto& v : use_args) {
       push_svalue(v.get());
       v = vm::Value();
@@ -2613,21 +2697,31 @@ vm::Value f_hook_proceed(vm::EfunArgs& f, std::optional<array_t*> replacement_ar
     pop_control_stack(); /* the FRAME_CATCH marker */
     pop_context(&econ);
   } catch (const char*) {
+    if (measure_time) {
+      frame->body_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - body_t0)
+                           .count();
+    }
     svalue_t caught = catch_value;
     catch_value = const1;
     restore_context(&econ);
     pop_context(&econ);
     eval_note_caught_error();
-    g_around.body_raised = true;
-    g_around.body_error = caught.type == T_STRING ? caught.u.string : "";
+    frame->phase = AroundPhase::Raised;
+    frame->body_error = caught.type == T_STRING ? caught.u.string : "";
     free_svalue(&caught, "hook_proceed: body error");
-    std::string const& msg = g_around.body_error;
+    std::string const& msg = frame->body_error;
     error("%s", msg.empty() ? "hook_proceed: the hooked function raised an error.\n"
                             : msg.c_str() + (msg[0] == '*' ? 1 : 0));
   }
-  g_around.body_raised = false;
+  if (measure_time) {
+    frame->body_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now() - body_t0)
+                         .count();
+  }
+  frame->phase = AroundPhase::Returned;
   vm::Value r = f.take_pushed();
-  g_around.body_result = vm::Value::copy(r.get());
+  frame->body_result = vm::Value::copy(r.get());
   return r;
 }
 
@@ -2664,7 +2758,8 @@ void hooks_revalidate_all() {
     }
     /* Rebuild a minimal spec and re-ask. For simplicity, re-attach check:
      * if valid_hook is absent or returns < needed tier, detach. */
-    mapping_t* spec = allocate_mapping(4);
+    vm::Value spec_val = vm::Value::refed(allocate_mapping(4));
+    mapping_t* spec = spec_val.get()->u.map;
     if (a->filter_object && !(a->filter_object->flags & O_DESTRUCTED)) {
       add_mapping_object(spec, "object", a->filter_object);
     }
@@ -2682,14 +2777,14 @@ void hooks_revalidate_all() {
     }
     if (a->filter_caller_program) {
       add_mapping_shared_string(spec, "caller_program",
-                               const_cast<char*>(a->filter_caller_program));
+                                const_cast<char*>(a->filter_caller_program));
     }
     if (a->filter_origin) {
       add_mapping_shared_string(spec, "origin", const_cast<char*>(a->filter_origin));
     }
     if (a->exclude_caller_program) {
       add_mapping_shared_string(spec, "exclude_caller_program",
-                               const_cast<char*>(a->exclude_caller_program));
+                                const_cast<char*>(a->exclude_caller_program));
     }
     bool has_scope = a->filter_object || a->filter_caller_object || a->filter_target ||
                      a->filter_caller || a->filter_caller_program || a->filter_function ||
@@ -2712,12 +2807,11 @@ void hooks_revalidate_all() {
       action.u.string = "time";
     }
     int granted = 0;
-    if (master_ob) {
+    if (master_ob && a->owner && !(a->owner->flags & O_DESTRUCTED)) {
       push_object(a->owner);
       copy_and_push_string(a->point_string ? a->point_string : point_name(a->point));
       push_svalue(&action);
-      spec->ref++;
-      push_mapping(spec);
+      push_svalue(spec_val.get());
       push_number(a->flags);
       push_number(needed);
       svalue_t* ret = safe_apply_master_ob(APPLY_VALID_HOOK, 6);
@@ -2725,7 +2819,6 @@ void hooks_revalidate_all() {
         granted = static_cast<int>(ret->u.number);
       }
     }
-    free_mapping(spec);
     if (granted < needed) {
       doomed.push_back(a);
     }
@@ -2739,24 +2832,24 @@ int64_t hook_efun_attach(const char* point, svalue_t* action, mapping_t* spec, i
   if (!CONFIG_INT(__RC_HOOKS_ENABLED__)) {
     error("hook_attach: hooks are disabled (hooks enabled : 0).\n");
   }
+  std::string const point_copy(point ? point : "");
   const char* parsed_efun = nullptr;
-  PointId p = parse_point(point, &parsed_efun);
+  PointId p = parse_point(point_copy.c_str(), &parsed_efun);
   if (p == PointId::Count) {
-    error("hook_attach: unknown join point '%s'.\n", point ? point : "");
+    error("hook_attach: unknown join point '%s'.\n", point_copy.c_str());
   }
-  /* RAII-free the parsed efun name if we error before storing it. */
-  DEFER {
-    if (parsed_efun) {
-      free_string(parsed_efun);
-      parsed_efun = nullptr;
-    }
-  };
+  std::optional<std::string> opt_efun;
+  if (parsed_efun) {
+    opt_efun = parsed_efun;
+    free_string(parsed_efun);
+    parsed_efun = nullptr;
+  }
   int raw_kind = kind_from_flags(flags);
   if (raw_kind < 0) {
     error("hook_attach: flags must set exactly one of HOOK_BEFORE/DECIDE/AFTER/AROUND.\n");
   }
   if (!kind_allowed(p, raw_kind)) {
-    error("hook_attach: kind not allowed for point '%s'.\n", point);
+    error("hook_attach: kind not allowed for point '%s'.\n", point_copy.c_str());
   }
   int kind = normalize_kind(p, flags);
   if ((flags & HOOK_FAIL_CLOSED) &&
@@ -2846,8 +2939,8 @@ int64_t hook_efun_attach(const char* point, svalue_t* action, mapping_t* spec, i
   validate_name_pattern(f_fn, "function");
   validate_name_pattern(f_cprog, "caller_program");
   validate_name_pattern(f_excl_cprog, "exclude_caller_program");
-  if (parsed_efun) {
-    validate_name_pattern(parsed_efun, "efun name");
+  if (opt_efun) {
+    validate_name_pattern(opt_efun->c_str(), "efun name");
   }
 
   /* call_other:miss / apply:miss / function run on hot paths. Require an
@@ -2858,43 +2951,61 @@ int64_t hook_efun_attach(const char* point, svalue_t* action, mapping_t* spec, i
     error("hook_attach: %s requires object or target.\n", point_name(p));
   }
 
-  bool has_scope = f_obj || f_cobj || f_target || f_caller || f_cprog || f_fn || f_origin ||
-                   f_excl_cprog ||
-                   (p == PointId::Efun && parsed_efun && strcmp(parsed_efun, "*") != 0);
+  auto opt_copy = [](const char* s) -> std::optional<std::string> {
+    return s ? std::optional<std::string>(s) : std::nullopt;
+  };
+  std::optional<std::string> opt_fn = opt_copy(f_fn);
+  std::optional<std::string> opt_target = opt_copy(f_target);
+  std::optional<std::string> opt_caller = opt_copy(f_caller);
+  std::optional<std::string> opt_cprog = opt_copy(f_cprog);
+  std::optional<std::string> opt_origin = opt_copy(f_origin);
+  std::optional<std::string> opt_excl_cprog = opt_copy(f_excl_cprog);
+  std::optional<std::string> opt_label = opt_copy(label);
+
+  bool has_scope = f_obj || f_cobj || opt_target || opt_caller || opt_cprog || opt_fn ||
+                   opt_origin || opt_excl_cprog ||
+                   (p == PointId::Efun && opt_efun && *opt_efun != "*");
   int needed = compute_tier(p, kind, flags, who, fp, f_obj, f_cobj, has_scope);
 
-  /* Fresh mapping copy for the master. */
-  mapping_t* for_master = allocate_mapping(8);
+  /* Hold owning guards across valid_hook() (arbitrary LPC may destruct targets,
+   * collect spec strings, or fill g_attachments). */
+  vm::Value who_guard = vm::Value::addref(who);
+  vm::Value f_obj_guard = vm::Value::addref(f_obj);
+  vm::Value f_cobj_guard = vm::Value::addref(f_cobj);
+  vm::Value action_guard = vm::Value::copy(action);
+  vm::Value for_master_val = vm::Value::refed(allocate_mapping(8));
+  mapping_t* for_master = for_master_val.get()->u.map;
+
   if (f_obj) {
     add_mapping_object(for_master, "object", f_obj);
   }
   if (f_cobj) {
     add_mapping_object(for_master, "caller_object", f_cobj);
   }
-  if (f_fn) {
-    add_mapping_string(for_master, "function", f_fn);
+  if (opt_fn) {
+    add_mapping_string(for_master, "function", opt_fn->c_str());
   }
-  if (f_target) {
-    const char* canon = canonicalize_name(f_target);
+  if (opt_target) {
+    const char* canon = canonicalize_name(opt_target->c_str());
     add_mapping_shared_string(for_master, "target", const_cast<char*>(canon));
     free_string(canon);
   }
-  if (f_caller) {
-    const char* canon = canonicalize_name(f_caller);
+  if (opt_caller) {
+    const char* canon = canonicalize_name(opt_caller->c_str());
     add_mapping_shared_string(for_master, "caller", const_cast<char*>(canon));
     free_string(canon);
   }
-  if (f_cprog) {
-    add_mapping_string(for_master, "caller_program", f_cprog);
+  if (opt_cprog) {
+    add_mapping_string(for_master, "caller_program", opt_cprog->c_str());
   }
-  if (f_origin) {
-    add_mapping_string(for_master, "origin", f_origin);
+  if (opt_origin) {
+    add_mapping_string(for_master, "origin", opt_origin->c_str());
   }
-  if (f_excl_cprog) {
-    add_mapping_string(for_master, "exclude_caller_program", f_excl_cprog);
+  if (opt_excl_cprog) {
+    add_mapping_string(for_master, "exclude_caller_program", opt_excl_cprog->c_str());
   }
-  if (label) {
-    add_mapping_string(for_master, "label", label);
+  if (opt_label) {
+    add_mapping_string(for_master, "label", opt_label->c_str());
   }
   add_mapping_pair(for_master, "priority", priority);
   if (expires) {
@@ -2904,27 +3015,41 @@ int64_t hook_efun_attach(const char* point, svalue_t* action, mapping_t* spec, i
   int granted = 0;
   if (master_ob) {
     push_object(who);
-    copy_and_push_string(point);
-    push_svalue(action);
-    push_refed_mapping(for_master);
+    copy_and_push_string(point_copy.c_str());
+    push_svalue(action_guard.get());
+    push_svalue(for_master_val.get());
     push_number(flags);
     push_number(needed);
     svalue_t* ret = safe_apply_master_ob(APPLY_VALID_HOOK, 6);
     if (ret && ret != (svalue_t*)-1 && ret->type == T_NUMBER) {
       granted = static_cast<int>(ret->u.number);
     }
-  } else {
-    free_mapping(for_master);
   }
+  for_master_val = vm::Value();
   if (granted < needed) {
     error("hook_attach: permission denied by valid_hook() (needed tier %d, granted %d).\n", needed,
           granted);
+  }
+  if (static_cast<int>(g_attachments.size()) >= max_att) {
+    error("hook_attach: hook max attachments reached.\n");
+  }
+  if (who->flags & O_DESTRUCTED) {
+    error("hook_attach: owner object was destructed.\n");
+  }
+  if (f_obj && (f_obj->flags & O_DESTRUCTED)) {
+    error("hook_attach: filter object was destructed.\n");
+  }
+  if (f_cobj && (f_cobj->flags & O_DESTRUCTED)) {
+    error("hook_attach: filter caller_object was destructed.\n");
+  }
+  if (fp && fp->hdr.owner && (fp->hdr.owner->flags & O_DESTRUCTED)) {
+    error("hook_attach: action owner object was destructed.\n");
   }
 
   auto* a = new Attachment();
   a->id = g_next_id++;
   a->point = p;
-  a->point_string = make_shared_string(point);
+  a->point_string = make_shared_string(point_copy.c_str());
   a->flags = flags;
   a->kind = kind;
   a->priority = priority;
@@ -2946,36 +3071,30 @@ int64_t hook_efun_attach(const char* point, svalue_t* action, mapping_t* spec, i
     a->filter_caller_object = f_cobj;
     add_ref(f_cobj, "hook filter_caller_object");
   }
-  if (f_fn) {
-    a->filter_function = make_shared_string(f_fn);
+  if (opt_fn) {
+    a->filter_function = make_shared_string(opt_fn->c_str());
   }
-  if (f_target) {
-    a->filter_target = canonicalize_name(f_target);
+  if (opt_target) {
+    a->filter_target = canonicalize_name(opt_target->c_str());
   }
-  if (f_caller) {
-    a->filter_caller = canonicalize_name(f_caller);
+  if (opt_caller) {
+    a->filter_caller = canonicalize_name(opt_caller->c_str());
   }
-  if (f_cprog) {
-    a->filter_caller_program = make_shared_string(f_cprog);
+  if (opt_cprog) {
+    a->filter_caller_program = make_shared_string(opt_cprog->c_str());
   }
-  if (f_origin) {
-    a->filter_origin = make_shared_string(f_origin);
+  if (opt_origin) {
+    a->filter_origin = make_shared_string(opt_origin->c_str());
   }
-  if (f_excl_cprog) {
-    a->exclude_caller_program = make_shared_string(f_excl_cprog);
+  if (opt_excl_cprog) {
+    a->exclude_caller_program = make_shared_string(opt_excl_cprog->c_str());
   }
-  if (parsed_efun) {
-    const char* canon = canonical_efun_name(parsed_efun);
-    if (strcmp(canon, parsed_efun) != 0) {
-      free_string(parsed_efun);
-      a->efun_name = make_shared_string(canon);
-    } else {
-      a->efun_name = parsed_efun;
-    }
-    parsed_efun = nullptr; /* ownership transferred; DEFER no-ops */
+  if (opt_efun) {
+    const char* canon = canonical_efun_name(opt_efun->c_str());
+    a->efun_name = make_shared_string(canon);
   }
-  if (label) {
-    a->label = make_shared_string(label);
+  if (opt_label) {
+    a->label = make_shared_string(opt_label->c_str());
   }
 
   g_attachments[a->id] = a;
