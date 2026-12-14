@@ -2921,15 +2921,25 @@ vm::Value f_users(vm::EfunArgs&) {
   include_hidden = (current_object->flags & O_HIDDEN) || (valid_hide(current_object));
 #endif
 
-  auto total = users_num(include_hidden);
-  array_t* ret = allocate_empty_array(total);
+  int total = 0;
+  for (const auto* user : users()) {
+    if (user->phase != ConnPhase::Attached || !user->ob || (user->ob->flags & O_DESTRUCTED)) {
+      continue;
+    }
+    if (!include_hidden && (user->ob->flags & O_HIDDEN) != 0) {
+      continue;
+    }
+    total++;
+  }
 
+  array_t* ret = allocate_empty_array(total);
   int i = 0;
-  for (auto* user : users()) {
-    if (!include_hidden) {
-      if ((user->ob->flags & O_HIDDEN) != 0) {
-        continue;
-      }
+  for (const auto* user : users()) {
+    if (user->phase != ConnPhase::Attached || !user->ob || (user->ob->flags & O_DESTRUCTED)) {
+      continue;
+    }
+    if (!include_hidden && (user->ob->flags & O_HIDDEN) != 0) {
+      continue;
     }
 
     DEBUG_CHECK(i >= total, "Driver BUG: f_users()");
