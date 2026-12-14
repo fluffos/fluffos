@@ -2659,7 +2659,9 @@ bool eval_object_builtins(std::string_view fn, const std::vector<EvalValue>& arg
     items.reserve(std::min(uvec.size(), max_arr));
     for (interactive_t* u : uvec) {
       if (!ctx.tick(err)) return false;
-      if (!u || !u->ob || (u->ob->flags & O_DESTRUCTED)) continue;
+      if (!u || u->phase != ConnPhase::Attached || !u->ob || (u->ob->flags & O_DESTRUCTED)) {
+        continue;
+      }
       if (items.size() >= max_arr) break;
       items.push_back(EvalValue::from_object(u->ob));
     }
