@@ -1,9 +1,12 @@
 ---
-title: MudOS、LPMUD 与 LPC
+title: MudOS 后继 FluffOS — LPMUD 驱动下载、LPC 文档与在线试玩
+sidebar_label: MudOS、LPMUD、LPC
 slug: /lpmud
-description: FluffOS 是仍在维护的 MudOS 后继——编译并运行 LPC 的 LPMUD 驱动。解释 MudOS、LPMUD、LPC，以及怎么开始。
+description: 寻找 MudOS？FluffOS 是持续维护的 MudOS 后继驱动，兼容原有 mudlib 并支持 UTF-8/WebSocket/TLS。获取源码文档，或免安装浏览器试玩 285+ 经典 LPMUD。
 keywords:
   - MudOS
+  - MudOS 下载
+  - MudOS 后继
   - LPMUD
   - LPMud
   - LPC
