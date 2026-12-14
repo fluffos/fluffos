@@ -2240,6 +2240,11 @@ TEST_F(DriverTest, ReturnFromForeachAndTimeExpressionRestoresTemporaries) {
         "  foreach (string k, int v in m) return m;\n"
         "  return 0;\n"
         "}\n"
+        "mapping ret_map_ref() {\n"
+        "  mapping m = ([ \"k\": 99 ]);\n"
+        "  foreach (string k, int ref v in m) return m;\n"
+        "  return 0;\n"
+        "}\n"
         "int ret_catch() {\n"
         "  foreach (int x in ({ 1, 2 })) { return 10 + catch { return 42; }; }\n"
         "  return -1;\n"
@@ -2272,6 +2277,12 @@ TEST_F(DriverTest, ReturnFromForeachAndTimeExpressionRestoresTemporaries) {
         "  mapping m = ret_map();\n"
         "  m[\"extra\"] = 123;\n"
         "  return m[\"extra\"];\n"
+        "}\n"
+        "int mutate_returned_map_ref() {\n"
+        "  mapping m = ret_map_ref();\n"
+        "  map_delete(m, \"k\");\n"
+        "  m[\"extra\"] = 123;\n"
+        "  return m[\"extra\"];\n"
         "}\n",
         "foreach_return_temps", 0);
   });
@@ -2290,7 +2301,7 @@ TEST_F(DriverTest, ReturnFromForeachAndTimeExpressionRestoresTemporaries) {
   } const cases[] = {
       {"ret_val", 10},      {"ret_ref", 7},     {"ret_catch", 42},
       {"ret_catch_div0", 77}, {"ret_foreach_te", 55}, {"ret_te_only", 88},
-      {"ret_foreach_lam", 42}, {"mutate_returned_map", 123},
+      {"ret_foreach_lam", 42}, {"mutate_returned_map", 123}, {"mutate_returned_map_ref", 123},
   };
 #ifdef DEBUG
   int const before = stack_in_use_as_temporary;
