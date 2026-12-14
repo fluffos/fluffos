@@ -1526,7 +1526,14 @@ std::string dump_stage_str(const char* src, const char* name, bool pp_form) {
     ADD_FAILURE() << "tmpfile() failed";
     return {};
   }
-  bool ok = lpc_dump_stage_tokens(fileno(in), name, pp_form, out);
+  int const in_fd = fileno(in);
+  if (in_fd < 0) {
+    fclose(in);
+    fclose(out);
+    ADD_FAILURE() << "fileno() failed";
+    return {};
+  }
+  bool ok = lpc_dump_stage_tokens(in_fd, name, pp_form, out);
   fclose(in);
   EXPECT_TRUE(ok);
   std::string result;

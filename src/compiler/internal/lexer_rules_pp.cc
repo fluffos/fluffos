@@ -259,6 +259,11 @@ ScratchString paste_tokens(std::string_view temp) {
       i = j;
       continue;
     }
+    if (j > i) {
+      result.append(temp.data() + i, j - i);
+      i = j;
+      continue;
+    }
     tmpl.on_code_char(temp[i]);
     result += temp[i++];
   }

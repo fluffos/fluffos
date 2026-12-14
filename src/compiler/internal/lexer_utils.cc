@@ -28,10 +28,11 @@
 #include <cctype>    // for isspace
 #include <unistd.h>  // for read(), FIXME
 #include <vector>
-#include <algorithm>  // for std::sort
+#include <algorithm>   // for std::sort
+#include <functional>  // for std::less
+#include <map>
 #include <sstream>
 #include <string>
-#include <unordered_map>
 #include <unicode/ustring.h>
 #include <fmt/format.h>
 
@@ -357,7 +358,7 @@ struct InputStack {
   std::vector<IncState> inc_stack;
   std::vector<ExpansionFrame> expansion_frames;
   std::vector<size_t> live_expansion_stack;
-  std::unordered_map<std::string, int> live_guard_counts;
+  std::map<std::string, int, std::less<>> live_guard_counts;
 
   int pushed_depth() const { return static_cast<int>(pushed_kinds.size()); }
 
@@ -386,10 +387,7 @@ struct InputStack {
   }
 
   bool is_guarded(std::string_view name) const {
-    if (live_guard_counts.empty()) return false;
-    static std::string key;
-    key.assign(name.data(), name.size());
-    return live_guard_counts.find(key) != live_guard_counts.end();
+    return live_guard_counts.find(name) != live_guard_counts.end();
   }
 
   void push_expansion(std::string_view name, const PpMacro& m, int invocation_col) {
@@ -400,12 +398,12 @@ struct InputStack {
                                               m.def_line, current_line, invocation_col, true});
   }
 
-  void mark_innermost_expansion_dead() {
+  void mark_innermost_expansion_dead() noexcept {
     if (live_expansion_stack.empty()) return;
     ExpansionFrame& f = expansion_frames[live_expansion_stack.back()];
     live_expansion_stack.pop_back();
     f.live = false;
-    auto it = live_guard_counts.find(std::string(f.name.data(), f.name.size()));
+    auto it = live_guard_counts.find(std::string_view(f.name.data(), f.name.size()));
     if (it != live_guard_counts.end() && --it->second == 0) {
       live_guard_counts.erase(it);
     }
@@ -1060,8 +1058,9 @@ int parseHeredoc(const char* terminator, int is_array, union YYSTYPE* yylval_par
     ScratchString line;
     int c;
     while ((c = lpc_lex_peek(yyscanner, 0)) > 0 && c != '\n') {
-      lpc_lex_getc(yyscanner);
-      line += static_cast<char>(c);
+      int const gc = lpc_lex_getc(yyscanner);
+      if (gc <= 0) break;
+      line += static_cast<char>(gc);
     }
     bool saw_newline = (c == '\n');
     if (!line.empty() && line.back() == '\r') {
@@ -1077,7 +1076,7 @@ int parseHeredoc(const char* terminator, int is_array, union YYSTYPE* yylval_par
       if (line.size() == termlen) {
         // Lone terminator: consume its trailing newline cleanly.
         if (saw_newline) {
-          lpc_lex_getc(yyscanner);
+          (void)lpc_lex_getc(yyscanner);
         }
       } else {
         // Trailing content after the terminator: push it WITHOUT the newline
@@ -1099,7 +1098,7 @@ int parseHeredoc(const char* terminator, int is_array, union YYSTYPE* yylval_par
     }
 
     if (saw_newline) {
-      lpc_lex_getc(yyscanner);
+      (void)lpc_lex_getc(yyscanner);
     }
 
     // Body-line newlines are counted natively at the lpc_lex_getc reads.
@@ -1145,7 +1144,7 @@ int parseHeredoc(const char* terminator, int is_array, union YYSTYPE* yylval_par
       lexerror("Array block exceeded maximum length");
       return YYerror;
     }
-    push_arena_string(splice, 0, yyscanner);
+    push_arena_string(splice, LPC_BUF_PLAIN, yyscanner);
     return LPC_TOKEN_RESCAN;
   }
 

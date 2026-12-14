@@ -982,7 +982,8 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         }
         COPY_SHORT(&sarg, pc);
         if (sarg >= num_simul_efun || !simuls[sarg].func) {
-          sprintf(buff, "<invalid %d> %u", sarg, static_cast<unsigned>(EXTRACT_UCHAR(pc + 2)));
+          snprintf(buff, sizeof(buff), "<invalid %d> %u", sarg,
+                   static_cast<unsigned>(EXTRACT_UCHAR(pc + 2)));
         } else {
           snprintf(buff, sizeof(buff), "\"%s\" args: %u", simuls[sarg].func->funcname,
                    static_cast<unsigned>(EXTRACT_UCHAR(pc + 2)));
@@ -1051,11 +1052,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
               break;
             }
             COPY_SHORT(&sarg, &pc[2]);
-            sprintf(buff,
-                    "<anonymous function, %u args, %u locals, ends at "
-                    "%04tu>\nCode:",
-                    static_cast<unsigned>(EXTRACT_UCHAR(pc)),
-                    static_cast<unsigned>(EXTRACT_UCHAR(pc + 1)), (pc + 4 + sarg - code));
+            snprintf(buff, sizeof(buff),
+                     "<anonymous function, %u args, %u locals, ends at "
+                     "%04tu>\nCode:",
+                     static_cast<unsigned>(EXTRACT_UCHAR(pc)),
+                     static_cast<unsigned>(EXTRACT_UCHAR(pc + 1)), (pc + 4 + sarg - code));
             pc += 4;
             break;
         }

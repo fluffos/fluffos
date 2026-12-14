@@ -1064,15 +1064,6 @@ void rule_primary_expr_functional_1(parse_node_t** result, LPC_INT val) {
     case FP_G_VAR:
       CREATE_OPCODE_1((*result)->l.expr, F_GLOBAL, 0, val >> 8);
       (*result)->v.number = FP_FUNCTIONAL | FP_NOT_BINDABLE;
-      if (VAR_TEMP((*result)->l.expr->l.number)->type & DECL_HIDDEN) {
-        char buf[256];
-        char* end = EndOf(buf);
-        char* p;
-        p = strput(buf, end, "Illegal to use private variable '");
-        p = strput(p, end, VAR_TEMP((*result)->l.expr->l.number)->name);
-        p = strput(p, end, "'");
-        yyerror("%s", buf);
-      }
       break;
     default:
       (*result)->v.number = val;
