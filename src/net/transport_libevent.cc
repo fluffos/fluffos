@@ -442,7 +442,7 @@ void get_user_data(interactive_t* ip) {
       // (which just uses sizeof(buf)) let a client withholding a
       // newline grow ip->text_end near MAX_TEXT and then overflow
       // ip->text on the next read.
-      text_space = comm_reserve_input_space(ip, sizeof(ip->text) / 16);
+      text_space = comm_reserve_input_space(ip, 1);
       break;
 
     case PORT_TYPE_MUD:
@@ -531,44 +531,9 @@ void get_user_data(interactive_t* ip) {
       }
       break;
 
-    case PORT_TYPE_ASCII: {
-      char *nl, *p;
-
-      memcpy(ip->text + ip->text_end, buf, num_bytes);
-      ip->text_end += num_bytes;
-
-      p = ip->text + ip->text_start;
-      while ((nl = reinterpret_cast<char*>(memchr(p, '\n', ip->text_end - ip->text_start)))) {
-        ip->text_start = (nl + 1) - ip->text;
-
-        *nl = 0;
-        // A '\n' as the very first byte of the buffer leaves nl == ip->text,
-        // so the CR check must not step in front of the buffer.
-        if (nl > ip->text && *(nl - 1) == '\r') {
-          *--nl = 0;
-        }
-
-        if (!(ip->ob->flags & O_DESTRUCTED)) {
-          char* str;
-
-          str = new_string(nl - p, "PORT_ASCII");
-          memcpy(str, p, nl - p + 1);
-          push_malloced_string(str);
-          set_eval(max_eval_cost);
-          safe_apply(APPLY_PROCESS_INPUT, ip->ob, 1, ORIGIN_DRIVER);
-          if (conn_closing(ip)) {
-            return;
-          }
-        }
-
-        if (ip->text_start == ip->text_end) {
-          ip->text_start = ip->text_end = 0;
-          break;
-        }
-
-        p = nl + 1;
-      }
-    } break;
+    case PORT_TYPE_ASCII:
+      comm_ascii_received(ip, reinterpret_cast<const char*>(&buf[0]), num_bytes);
+      break;
 
     case PORT_TYPE_BINARY: {
       buffer_t* buffer;
