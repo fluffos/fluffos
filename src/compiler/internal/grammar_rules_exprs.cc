@@ -622,6 +622,9 @@ void rule_primary_expr_defined_name(parse_node_t** result, ident_hash_elem_t* ih
     (*result)->r.expr = 0;
     (*result)->l.expr = 0;
     (*result)->v.number = (ihe->dn.function_num << 8) | FP_LOCAL;
+    if (FUNCTION_FLAGS(ihe->dn.function_num) & DECL_HIDDEN) {
+      yyerror("Illegal to use private function '%s'", ihe->name);
+    }
     if (current_function_context) current_function_context->bindable = FP_NOT_BINDABLE;
   } else if (ihe->dn.simul_num != -1) {
     *result = new_node();
@@ -791,6 +794,9 @@ void rule_primary_expr_range_rr(parse_node_t** result, parse_node_t* expr, parse
 
 void rule_primary_expr_range_nr(parse_node_t** result, parse_node_t* expr, parse_node_t* expr1,
                                 parse_node_t* expr2) {
+  if (!expr1) {
+    CREATE_NUMBER(expr1, 0);
+  }
   if (expr2->kind == NODE_NUMBER && expr2->v.number <= 1)
     *result = make_range_node(F_NE_RANGE, expr, expr1, 0);
   else
@@ -805,16 +811,41 @@ void rule_primary_expr_range_re(parse_node_t** result, parse_node_t* expr, parse
   *result = make_range_node(F_RE_RANGE, expr, expr1, 0);
 }
 
+static bool array_literal_is_pure_constant(const parse_node_t* expr) {
+  if (!IS_NODE(expr, NODE_CALL, F_AGGREGATE)) {
+    return false;
+  }
+  for (const parse_node_t* elem = expr->r.expr; elem; elem = elem->r.expr) {
+    if ((elem->type & 1) || !elem->v.expr) {
+      return false;
+    }
+    switch (elem->v.expr->kind) {
+      case NODE_NUMBER:
+      case NODE_REAL:
+      case NODE_STRING:
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+static parse_node_t* nth_array_literal_element(const parse_node_t* expr, LPC_INT zero_based_idx) {
+  parse_node_t* node = expr->r.expr;
+  while (zero_based_idx--) {
+    node = node->r.expr;
+  }
+  return node->v.expr;
+}
+
 void rule_primary_expr_index_r(parse_node_t** result, parse_node_t* expr, parse_node_t* idx) {
-  if (IS_NODE(expr, NODE_CALL, F_AGGREGATE) && idx->kind == NODE_NUMBER) {
-    int i = idx->v.number;
-    if (i < 1 || i > expr->l.number)
+  if (idx->kind == NODE_NUMBER && array_literal_is_pure_constant(expr)) {
+    LPC_INT i = idx->v.number;
+    if (i < 1 || i > expr->l.number) {
       yyerror("Illegal index to array constant.");
-    else {
-      parse_node_t* node = expr->r.expr;
-      i = expr->l.number - i;
-      while (i--) node = node->r.expr;
-      *result = node->v.expr;
+    } else {
+      *result = nth_array_literal_element(expr, expr->l.number - i);
       return;
     }
   }
@@ -847,14 +878,12 @@ void rule_primary_expr_index_r(parse_node_t** result, parse_node_t* expr, parse_
 }
 
 void rule_primary_expr_index(parse_node_t** result, parse_node_t* expr, parse_node_t* idx) {
-  if (IS_NODE(expr, NODE_CALL, F_AGGREGATE) && idx->kind == NODE_NUMBER) {
-    int i = idx->v.number;
-    if (i < 0 || i >= expr->l.number)
+  if (idx->kind == NODE_NUMBER && array_literal_is_pure_constant(expr)) {
+    LPC_INT i = idx->v.number;
+    if (i < 0 || i >= expr->l.number) {
       yyerror("Illegal index to array constant.");
-    else {
-      parse_node_t* node = expr->r.expr;
-      while (i--) node = node->r.expr;
-      *result = node->v.expr;
+    } else {
+      *result = nth_array_literal_element(expr, i);
       return;
     }
   }
@@ -1001,8 +1030,18 @@ void rule_lambda_scope_close(func_block_t* saved_block) {
 LPC_INT rule_functional_ref(struct ident_hash_elem_t* ihe) {
   int idx;
   if ((idx = ihe->dn.local_num) >= 0) return ((LPC_INT)idx << 8) | FP_L_VAR;
-  if ((idx = ihe->dn.global_num) >= 0) return ((LPC_INT)idx << 8) | FP_G_VAR;
-  if ((idx = ihe->dn.function_num) >= 0) return ((LPC_INT)idx << 8) | FP_LOCAL;
+  if ((idx = ihe->dn.global_num) >= 0) {
+    if (VAR_TEMP(idx)->type & DECL_HIDDEN) {
+      yyerror("Illegal to use private variable '%s'", ihe->name);
+    }
+    return ((LPC_INT)idx << 8) | FP_G_VAR;
+  }
+  if ((idx = ihe->dn.function_num) >= 0) {
+    if (FUNCTION_FLAGS(idx) & DECL_HIDDEN) {
+      yyerror("Illegal to use private function '%s'", ihe->name);
+    }
+    return ((LPC_INT)idx << 8) | FP_LOCAL;
+  }
   if ((idx = ihe->dn.simul_num) >= 0) return ((LPC_INT)idx << 8) | FP_SIMUL;
   if ((idx = ihe->dn.efun_num) >= 0) return ((LPC_INT)idx << 8) | FP_EFUN;
   yyerror("Unknown function '%s' in functional", ihe->name != nullptr ? ihe->name : "?");
@@ -1797,7 +1836,8 @@ void rule_expr_add(struct parse_node_t** result, struct parse_node_t* expr1,
       }
       if (expr2->kind == NODE_NUMBER) {
         *result = expr1;
-        expr1->v.number += expr2->v.number;
+        expr1->v.number = static_cast<LPC_INT>(static_cast<uint64_t>(expr1->v.number) +
+                                               static_cast<uint64_t>(expr2->v.number));
         break;
       }
       if (expr2->kind == NODE_REAL) {
@@ -1931,7 +1971,8 @@ void rule_expr_sub(struct parse_node_t** result, struct parse_node_t* expr1,
         CREATE_UNARY_OP(*result, F_NEGATE, expr2->type, expr2);
       } else if (expr2->kind == NODE_NUMBER) {
         *result = expr1;
-        expr1->v.number -= expr2->v.number;
+        expr1->v.number = static_cast<LPC_INT>(static_cast<uint64_t>(expr1->v.number) -
+                                               static_cast<uint64_t>(expr2->v.number));
       } else if (expr2->kind == NODE_REAL) {
         *result = expr2;
         expr2->v.real = expr1->v.number - expr2->v.real;
@@ -1951,7 +1992,8 @@ void rule_expr_sub(struct parse_node_t** result, struct parse_node_t* expr1,
       }
       break;
     default:
-      if (IS_NODE(expr2, NODE_NUMBER, 0)) {
+      if (IS_NODE(expr2, NODE_NUMBER, 0) &&
+          (expr1->type == TYPE_NUMBER || expr1->type == TYPE_REAL)) {
         *result = expr1;
         return;
       }
@@ -2011,7 +2053,8 @@ void rule_expr_mul(struct parse_node_t** result, struct parse_node_t* expr1,
     case NODE_NUMBER:
       if (expr2->kind == NODE_NUMBER) {
         *result = expr1;
-        (*result)->v.number *= expr2->v.number;
+        (*result)->v.number = static_cast<LPC_INT>(static_cast<uint64_t>(expr1->v.number) *
+                                                   static_cast<uint64_t>(expr2->v.number));
         break;
       }
       if (expr2->kind == NODE_REAL) {
@@ -2187,6 +2230,7 @@ void rule_expr_not(struct parse_node_t** result, struct parse_node_t* expr) {
   if (expr->kind == NODE_NUMBER) {
     *result = expr;
     (*result)->v.number = !((*result)->v.number);
+    (*result)->type = TYPE_NUMBER;
   } else {
     CREATE_UNARY_OP(*result, F_NOT, TYPE_NUMBER, expr);
   }
@@ -2197,6 +2241,7 @@ void rule_expr_compl(struct parse_node_t** result, struct parse_node_t* expr) {
   if (expr->kind == NODE_NUMBER) {
     *result = expr;
     (*result)->v.number = ~(*result)->v.number;
+    (*result)->type = TYPE_NUMBER;
   } else {
     CREATE_UNARY_OP(*result, F_COMPL, TYPE_NUMBER, expr);
   }
@@ -2216,7 +2261,7 @@ void rule_expr_neg(struct parse_node_t** result, struct parse_node_t* expr) {
   switch (expr->kind) {
     case NODE_NUMBER:
       *result = expr;
-      (*result)->v.number = -(*result)->v.number;
+      (*result)->v.number = static_cast<LPC_INT>(0ULL - static_cast<uint64_t>((*result)->v.number));
       break;
     case NODE_REAL:
       *result = expr;

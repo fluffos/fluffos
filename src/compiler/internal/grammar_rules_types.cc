@@ -38,8 +38,13 @@ parse_node_t* rule_modifier_change(LPC_INT modifiers) {
 }
 
 void rule_member_name(LPC_INT star_modifier, const ScratchString* identifier) {
-  if (current_type == TYPE_VOID) {
+  if ((current_type & TYPE_MASK) == TYPE_VOID && !(current_type & TYPE_MOD_CLASS)) {
     yyerror("Illegal to declare class member of type void.");
+  }
+  ident_hash_elem_t* existing = lookup_ident(identifier->c_str());
+  if (existing && existing->dn.local_num != -1) {
+    yyerror("Illegal to redeclare class member '%s'", identifier->c_str());
+    return;
   }
   add_local_name(identifier, current_type | star_modifier);
 }
