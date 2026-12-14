@@ -1,6 +1,8 @@
 #ifndef ED_H
 #define ED_H
 
+#include <cstdint>
+
 /* define this if you don't like the ending dollar signs in ed, in n-mode */
 #undef NO_END_DOLLAR_SIGN
 /*
@@ -71,6 +73,10 @@
 #define END_OF_FILE (EDERR - 18)
 #define SEARCH_FAILED (EDERR - 19)
 #define NO_LINE_RANGE (EDERR - 20)
+#define ED_SESSION_CLOSED (EDERR - 21)
+
+enum class EdSessionState : uint8_t { Initializing = 0, Active, Closing };
+enum class EdMode : uint8_t { Command = 0, Appending, HelpMore };
 
 // This one hopefully holds a screen's data for the 'z' command.
 // Even if bytes per line is actually 80, this is still 50-ish lines.
@@ -110,8 +116,8 @@ typedef struct ed_buffer_s {
   int LastLn;
   int Line1, Line2, nlines;
   int flags;
-  int appending;
-  int moring;             /* used for the wait line of help */
+  EdSessionState state;
+  EdMode mode;
   struct strlst* helpout; /* help output linked list */
 #ifdef OLD_ED
   char* exit_fn;     /* Function to be called when user exits */

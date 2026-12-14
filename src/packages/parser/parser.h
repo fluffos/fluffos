@@ -1,6 +1,8 @@
 #ifndef ZORKPARSE_H
 #define ZORKPARSE_H
 
+#include <cstdint>
+
 /* Token convention:
  * >0 is a token (OBJ, etc).
  * <=0 is a literal.
@@ -74,25 +76,32 @@ typedef struct {
   char *start, *end;
 } word_t;
 
-/* Flags for parse_info structures.  parse_info information is cached inside
- * objects so we don't have to call the relevant LPC functions over and over
- * and over.  parse_refresh() is provided to dump the cached info, for cases
- * where it changes.
+/* Flags and cache state for parse_info structures. parse_info information is
+ * cached inside objects so we don't have to call the relevant LPC functions
+ * over and over.
  *
- * parse_init() allocates the pinfo structure and sets PI_SETUP to zero.
- * The actual info will be filled in when needed, and PI_SETUP will then
- * be set to 1.  parse_refresh() actually just zeros PI_SETUP.
+ * State machine (ParseCacheState):
+ *   Uninitialized --(interrogate_object entry)--> Interrogating
+ *   Interrogating --(all applies finish cleanly)--> Cached
+ *   Cached / Interrogating --(parse_refresh())--> Stale
+ *   Stale --(next interrogate_object())--> Interrogating
  */
-#define PI_SETUP 1
+enum class ParseCacheState : uint8_t {
+  Uninitialized = 0,
+  Interrogating,
+  Cached,
+  Stale,
+};
+
 #define PI_LIVING 2
 #define PI_VERB_HANDLER 4
 #define PI_REMOTE_LIVINGS 8
 #define PI_INV_ACCESSIBLE 16
 #define PI_INV_VISIBLE 32
-#define PI_REFRESH 64
 
 typedef struct parse_info_s {
   int flags;
+  ParseCacheState cache_state;
   struct object_t* ob;
   int num_ids, num_adjs, num_plurals;
   char **ids, **adjs, **plurals;
