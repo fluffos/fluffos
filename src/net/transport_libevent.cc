@@ -57,6 +57,32 @@ namespace {
 
 void get_user_data(interactive_t* ip);
 
+void drain_user_input(interactive_t* ip) {
+  InteractiveScope const scope;
+  while (!conn_closing(ip) && ip->ev_buffer) {
+    auto* input = bufferevent_get_input(ip->ev_buffer);
+    size_t const before = evbuffer_get_length(input);
+    if (before == 0) {
+      break;
+    }
+    get_user_data(ip);
+    if (conn_closing(ip) || !ip->ev_buffer) {
+      break;
+    }
+    if (evbuffer_get_length(bufferevent_get_input(ip->ev_buffer)) >= before) {
+      break;
+    }
+    // Do not overwrite already-queued complete telnet commands waiting for
+    // process_user_command() by triggering SkippingOverlong on a saturated
+    // buffer; overlong lines have CMD_IN_BUF == 0 and keep draining.
+    if (ip->connection_type == PORT_TYPE_TELNET && (ip->iflags & CMD_IN_BUF) &&
+        sizeof(ip->text) - static_cast<size_t>(ip->text_end - ip->text_start) <
+            sizeof(ip->text) / 16) {
+      break;
+    }
+  }
+}
+
 void on_user_command(evutil_socket_t fd, short what, void* arg) {
   debug(event, "User has an full command ready: %d:%s%s%s%s \n", (int)fd,
         (what & EV_TIMEOUT) ? " timeout" : "", (what & EV_READ) ? " read" : "",
@@ -194,20 +220,7 @@ class SocketTransport final : public LibeventTransportBase {
     if (bufferevent_enable(ip->ev_buffer, EV_READ) != 0) {
       debug_message("SocketTransport::on_attached: bufferevent_enable failed.\n");
     }
-    while (!conn_closing(ip) && ip->ev_buffer) {
-      auto* input = bufferevent_get_input(ip->ev_buffer);
-      size_t const before = evbuffer_get_length(input);
-      if (before == 0) {
-        break;
-      }
-      get_user_data(ip);
-      if (conn_closing(ip) || !ip->ev_buffer) {
-        break;
-      }
-      if (evbuffer_get_length(bufferevent_get_input(ip->ev_buffer)) >= before) {
-        break;
-      }
-    }
+    drain_user_input(ip);
   }
 
   void close() override {
@@ -310,7 +323,7 @@ void on_user_read(bufferevent* /*bev*/, void* arg) {
   }
 
   // Read user input
-  get_user_data(user);
+  drain_user_input(user);
 
   // TODO: currently get_user_data() will schedule command execution.
   // should probably move it here.

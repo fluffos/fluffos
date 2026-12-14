@@ -291,7 +291,8 @@ vm::Value f_db_connect(vm::EfunArgs&, vm::StringArg host_arg, vm::StringArg data
   char* errormsg = nullptr;
   const char *user = "", *database, *host;
   array_t* info;
-  int ret = 0, type;
+  int ret = 0;
+  LPC_INT type;
 
 #ifdef DEFAULT_DB
   type = DEFAULT_DB;
@@ -1012,6 +1013,7 @@ static void SQLite3_cleanup(dbconn_t* c) {
     c->SQLite3.last_row = 0;
     c->SQLite3.step_res = 0;
   }
+  c->SQLite3.errormsg[0] = 0;
 }
 
 static int SQLite3_execute(dbconn_t* c, const char* s) {
@@ -1185,10 +1187,10 @@ static array_t* SQLite3_fetch(dbconn_t* c, int row) {
 
 static char* SQLite3_errormsg(dbconn_t* c) {
   if (*(c->SQLite3.errormsg)) {
-    return string_copy((char*)c->SQLite3.errormsg, "SQLite3_errormsg:1");
+    return string_copy(c->SQLite3.errormsg, "SQLite3_errormsg:1");
   }
   if (c->SQLite3.handle) {
-    return string_copy((char*)sqlite3_errmsg(c->SQLite3.handle), "SQLite3_errormsg:2");
+    return string_copy(sqlite3_errmsg(c->SQLite3.handle), "SQLite3_errormsg:2");
   }
   return string_copy("Unknown error", "SQLite3_errormsg:3");
 }

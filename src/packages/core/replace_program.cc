@@ -58,7 +58,7 @@ void cancel_pending_replace_program(object_t* ob) {
   while ((r = *prev)) {
     if (r->ob == ob) {
       *prev = r->next;
-      FREE((char*)r);
+      FREE(r);
     } else {
       prev = &r->next;
     }
@@ -69,7 +69,7 @@ void clear_pending_replace_programs(void) {
   replace_ob_t* r;
   while ((r = obj_list_replace) != nullptr) {
     obj_list_replace = r->next;
-    FREE((char*)r);
+    FREE(r);
   }
 }
 
@@ -145,6 +145,17 @@ void replace_programs() {
     free_prog(&old_prog);
 
     debug(d_flag, ("program freed."));
+    {
+      object_t* base = ob;
+#ifndef NO_SHADOWS
+      while (base->shadowing) {
+        base = base->shadowing;
+      }
+#endif
+      if (base->interactive) {
+        comm_reset_apply_cache(base->interactive);
+      }
+    }
 #ifndef NO_SHADOWS
     if (ob->shadowing) {
       /*
@@ -167,7 +178,7 @@ void replace_programs() {
       ob->shadowing = nullptr;
     }
 #endif
-    FREE((char*)r_ob);
+    FREE(r_ob);
     replaced_obs.push_back(vm::Value::addref(ob));
   }
   for (auto& v : replaced_obs) {

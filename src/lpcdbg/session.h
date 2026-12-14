@@ -187,7 +187,7 @@ class DebugSession {
   bool dispatch_inspect_cmd(const std::string& verb, const std::string& arg, bool& handled);
 
   bool refresh_threads();
-  void refresh_frames(int thread_id);
+  bool refresh_frames(int thread_id);
   bool refresh_disasm(int count, bool allow_cache, std::string& err);
   const CachedSource* ensure_source(const std::string& path, int source_ref,
                                     bool force_refresh = false);

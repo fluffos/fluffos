@@ -204,7 +204,11 @@ int ws_handle_writeable(struct lws* wsi, ws_session* pss, ws_truncate_fn truncat
       pss->state = WsSessionState::CloseSent;
       return -1;
     }
-    evbuffer_drain(pss->buffer, numbytes);
+    if (evbuffer_drain(pss->buffer, numbytes) != 0) {
+      lwsl_warn("ws: evbuffer_drain failed.\n");
+      pss->state = WsSessionState::CloseSent;
+      return -1;
+    }
   }
   // Data still queued because the socket choked (not because we intentionally
   // held back a partial unit waiting for future ws_queue_send()): request the

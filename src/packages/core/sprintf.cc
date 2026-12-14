@@ -1345,9 +1345,10 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
           if (elem_pres) {
             cheat[i++] = '.';
             if (static_cast<size_t>(elem_pres) >= sizeof(temp)) {
-              sprintf(cheat + i, "%zu", sizeof(temp) - 1);
+              snprintf(cheat + i, sizeof(cheat) - static_cast<size_t>(i), "%zu",
+                       sizeof(temp) - 1);
             } else {
-              sprintf(cheat + i, "%d", elem_pres);
+              snprintf(cheat + i, sizeof(cheat) - static_cast<size_t>(i), "%d", elem_pres);
             }
 
             i += strlen(cheat + i);

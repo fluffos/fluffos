@@ -23,7 +23,6 @@ namespace {
 
 struct WsContextLifecycle {
   event_base* base = nullptr;
-  port_def_t* port = nullptr;
   struct event* reap_ev = nullptr;
 };
 
@@ -253,7 +252,7 @@ struct lws_context* init_websocket_context(event_base* base, port_def_t* port) {
 
   port->lws_vhost_name = "default";
   port->lws_tls_generation = 0;
-  g_ws_contexts[context] = WsContextLifecycle{base, port, nullptr};
+  g_ws_contexts[context] = WsContextLifecycle{base, nullptr};
   if (struct lws_vhost* def_vh = lws_get_vhost_by_name(context, "default")) {
     g_ws_vhosts[def_vh].context = context;
   }
@@ -374,15 +373,14 @@ int reload_websocket_tls(port_def_t* port) {
   port->lws_tls_generation++;
   port->lws_vhost_name = name;
 
-  // Retire the replaced vhost so its SSL_CTX is reclaimed as soon as its last
-  // bound wsi closes (or immediately when none remain).
+  // Retire the replaced vhost so its SSL_CTX is reclaimed cleanly via deferred
+  // reap once its last bound wsi closes (or on the next loop pass if empty).
   if (old_vh && old_vh != vh) {
-    auto it = g_ws_vhosts.find(old_vh);
-    if (it == g_ws_vhosts.end() || it->second.live_wsis.empty()) {
-      g_ws_vhosts.erase(old_vh);
-      lws_vhost_destroy(old_vh);
-    } else {
-      it->second.retired = true;
+    auto& old_entry = g_ws_vhosts[old_vh];
+    old_entry.context = port->lws_context;
+    old_entry.retired = true;
+    if (old_entry.live_wsis.empty()) {
+      schedule_vhost_reap(port->lws_context);
     }
   }
   return 0;

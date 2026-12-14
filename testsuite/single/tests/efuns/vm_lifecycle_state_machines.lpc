@@ -369,6 +369,14 @@ private void test_hooks_state_machines() {
 
 /* --- 2. replace_program() state machine ---------------------------------- */
 
+private int pending_async_done;
+
+private void mark_async_done() {
+  if (--pending_async_done == 0) {
+    call_out("final_cleanup", 0.1);
+  }
+}
+
 private void verify_replace_program() {
   // Case A: func_ref > 0 aborted replace_program cleanly with no swap.
   ASSERT_NE(0, function_exists("extra", g_rp_c1));
@@ -396,6 +404,7 @@ private void verify_replace_program() {
   destruct(g_rp_c2);
   g_rp_c2 = 0;
   RELEASE_LATCH("vm_sm replace_program");
+  mark_async_done();
 }
 
 private void start_replace_program_state_machine() {
@@ -536,6 +545,7 @@ private void co_string_cb(mixed *arr, string s) {
   ASSERT_EQ("beta", s);
   assert_check_memory("call_out string callback");
   RELEASE_LATCH("vm_sm call_out string");
+  mark_async_done();
 }
 
 private void co_funptr_cb(int *nums, mapping extra) {
@@ -543,6 +553,7 @@ private void co_funptr_cb(int *nums, mapping extra) {
   ASSERT_EQ("v", extra["m"]);
   assert_check_memory("call_out funptr callback");
   RELEASE_LATCH("vm_sm call_out funptr");
+  mark_async_done();
 }
 
 private void check_cancel_in_teardown() {
@@ -565,9 +576,10 @@ private void verify_cross_co(int handle) {
   destruct(g_cross_ob);
   g_cross_ob = 0;
   RELEASE_LATCH("vm_sm cross-object call_out");
+  mark_async_done();
 }
 
-private void verify_defer_cancel() {
+private void verify_defer_cancel(mixed ignored) {
   ASSERT_EQ(1, teardown_defer_ran);
   ASSERT_EQ(0, cancel_in_defer_status);
   ASSERT_EQ(0, cancel_in_defer_ret);
@@ -575,15 +587,17 @@ private void verify_defer_cancel() {
   g_defer_p = 0;
   g_defer_gate = 0;
   RELEASE_LATCH("vm_sm cancel during freeing");
+  mark_async_done();
 }
 
-private void verify_recompile_coro() {
+private void verify_recompile_coro(mixed ignored) {
   ASSERT_EQ(2, promise_status(g_rec_p));
   ASSERT(stringp(promise_result(g_rec_p)));
   ASSERT(strsrch(promise_result(g_rec_p), "recompiled") != -1);
   g_rec_p = 0;
   g_rec_gate = 0;
   RELEASE_LATCH("vm_sm recompile parked coro");
+  mark_async_done();
 }
 
 private void final_cleanup() {
@@ -591,8 +605,13 @@ private void final_cleanup() {
   RELEASE_LATCH("vm_sm cleanup");
 }
 
+void on_cross_fired(int handle) {
+  call_out((: verify_cross_co, handle :), 0.1);
+}
+
 void do_tests() {
   ASSERT(mkdir(VM_SM_DIR) || file_size(VM_SM_DIR) == -2);
+  pending_async_done = 6;
 
   mixed err = catch {
     test_hooks_state_machines();
@@ -605,6 +624,8 @@ void do_tests() {
     error(err);
   }
 
+  EXPECT_LATCH("vm_sm cleanup");
+
   EXPECT_LATCH("vm_sm call_out string");
   call_out("co_string_cb", 0.1, ({ "alpha", ([ "k": 42 ]) }), "beta");
 
@@ -614,22 +635,22 @@ void do_tests() {
   EXPECT_LATCH("vm_sm cross-object call_out");
   g_cross_ob = load_tmp(VM_SM_DIR "/co_other",
     "int fired, h;\n"
-    "void start() { h = call_out(\"on_fire\", 1); }\n"
-    "void on_fire() { fired = 1; }\n"
+    "object waiter;\n"
+    "void start(object w) { waiter = w; h = call_out(\"on_fire\", 0.1); }\n"
+    "void on_fire() { fired = 1; if (waiter) waiter->on_cross_fired(h); }\n"
     "int query_handle() { return h; }\n"
     "int query_fired() { return fired; }\n");
-  g_cross_ob->start();
+  g_cross_ob->start(this_object());
   int oh = g_cross_ob->query_handle();
   ASSERT(oh > 0);
   ASSERT_EQ(-1, find_call_out(oh));
   ASSERT_EQ(-1, remove_call_out(oh));
-  call_out((: verify_cross_co, oh :), 2);
 
   EXPECT_LATCH("vm_sm cancel during freeing");
   g_defer_gate = promise_create();
   g_defer_p = run_with_defer_teardown();
-  call_out(function() { promise_reject(g_defer_gate, "boom"); }, 1);
-  call_out((: verify_defer_cancel :), 3);
+  promise_catch(g_defer_p, (: verify_defer_cancel :));
+  call_out(function() { promise_reject(g_defer_gate, "boom"); }, 0.1);
 
   EXPECT_LATCH("vm_sm recompile parked coro");
   object rc = load_tmp(VM_SM_DIR "/rec_coro",
@@ -650,9 +671,6 @@ void do_tests() {
   recompile_object(rc);
   // Debugger inspects recompiled parked coroutines until their gate settles.
   ASSERT_EQ(1, sizeof(filter(async_info(), (: $1["promise"] == $2 :), g_rec_p)));
-  call_out(function() { promise_resolve(g_rec_gate, 9); }, 1);
-  call_out((: verify_recompile_coro :), 3);
-
-  EXPECT_LATCH("vm_sm cleanup");
-  call_out((: final_cleanup :), 4);
+  promise_catch(g_rec_p, (: verify_recompile_coro :));
+  call_out(function() { promise_resolve(g_rec_gate, 9); }, 0.1);
 }

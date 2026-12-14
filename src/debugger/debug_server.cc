@@ -948,9 +948,6 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
   s.pause_desc = nullptr;
   update_flags();
 
-  // Pause and snapshot the eval timer / outoftime / hook state while stopped.
-  EvalLimitSnapshot saved_eval = eval_limit_save();
-
   djson body = {{"reason", reason}, {"threadId", 1}, {"allThreadsStopped", true}};
   if (hit_bp_ids && !hit_bp_ids->empty()) {
     body["hitBreakpointIds"] = *hit_bp_ids;
@@ -961,7 +958,9 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
   if (text) {
     body["text"] = text;
   }
-  send_event("stopped", std::move(body));
+
+  // Pause and snapshot the eval timer / outoftime / hook state while stopped.
+  EvalLimitSnapshot saved_eval = eval_limit_save();
 
   struct StoppedGuard {
     Session& sess;
@@ -984,6 +983,7 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
       update_flags();
     }
   } stopped_guard(s, saved_eval);
+  send_event("stopped", std::move(body));
   while (s.run_state == RunState::kStopped && s.client && !s.is_closing()) {
     if (!transport_wait()) {
       break;

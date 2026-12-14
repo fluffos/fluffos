@@ -123,7 +123,10 @@ int ws_telnet_callback(struct lws* wsi, enum lws_callback_reasons reason, void* 
         if (pss->prelogon_rx) {
           size_t const cur = evbuffer_get_length(pss->prelogon_rx);
           if (cur < MAX_TEXT) {
-            evbuffer_add(pss->prelogon_rx, in, std::min(len, static_cast<size_t>(MAX_TEXT) - cur));
+            if (evbuffer_add(pss->prelogon_rx, in,
+                             std::min(len, static_cast<size_t>(MAX_TEXT) - cur)) != 0) {
+              lwsl_warn("ws: prelogon_rx evbuffer_add failed.\n");
+            }
           }
         }
         break;

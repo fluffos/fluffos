@@ -168,11 +168,14 @@ void on_user_logon(interactive_t* user) {
   }
 
   // Call logon() on the object.
+  std::string const logon_obname = ob->obname ? ob->obname : "<unknown>";
   set_eval(max_eval_cost);
   ret = safe_apply(APPLY_LOGON, ob, 0, ORIGIN_DRIVER);
   if (ret == nullptr) {
-    debug_message("new_conn_handler: logon() on object %s has failed, the user is disconnected.\n",
-                  (!conn_closing(user) && user->ob) ? user->ob->obname : ob->obname);
+    debug_message(
+        "new_conn_handler: logon() on object %s has failed, the user is disconnected.\n",
+        (!conn_closing(user) && user->ob && user->ob->obname) ? user->ob->obname
+                                                              : logon_obname.c_str());
     if (!conn_closing(user)) {
       conn_close(user);
     }
@@ -608,7 +611,7 @@ void on_user_input(interactive_t* ip, const char* data, size_t len) {
     }
   }
   for (int i = 0; i < len; i++) {
-    if (ip->text_end == sizeof(ip->text) - 1) {
+    if (ip->text_end >= static_cast<int>(sizeof(ip->text)) - 1) {
       // No more space
       break;
     }
@@ -1193,6 +1196,9 @@ void comm_remove_charmode(interactive_t* ip) {
   std::string const raw(ip->text + ip->text_start, ip->text_end - ip->text_start);
   ip->text_end = ip->text_start;
   for (unsigned char const c : raw) {
+    if (ip->text_end >= static_cast<int>(sizeof(ip->text)) - 1) {
+      break;
+    }
     put_line_mode_byte(ip, c, ip->text_start);
   }
   ip->text[ip->text_end] = '\0';

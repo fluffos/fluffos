@@ -646,6 +646,12 @@ static int doprnt(int from, int to) {
         if (do_output(outbf) == ED_SESSION_CLOSED) {
           return ED_SESSION_CLOSED;
         }
+        if (to > P_LASTLN) {
+          to = P_LASTLN;
+        }
+        if (P_CURLN > to) {
+          break;
+        }
         pos = outbf;
       }
 
@@ -2830,7 +2836,7 @@ void ed_cmd(char* str) {
     } else {
       if ((status = docmd(0)) >= 0) {
         if (status == 1) {
-          doprnt(P_CURLN, P_CURLN);
+          (void)doprnt(P_CURLN, P_CURLN);
         }
         return;
       }
@@ -3470,9 +3476,9 @@ static void object_free_ed_buffer() {
   if (*p == buf) {
     *p = buf->next_ed_buf;
     buf->next_ed_buf = nullptr;
-  }
-  if (buf->owner) {
-    buf->owner->flags &= ~O_IN_EDIT;
+    if (buf->owner && !find_ed_buffer(buf->owner)) {
+      buf->owner->flags &= ~O_IN_EDIT;
+    }
   }
 
   FREE(buf);
@@ -3670,7 +3676,7 @@ char* object_ed_cmd(object_t* ob, const char* str) {
     } else {
       if ((status = docmd(0)) >= 0) {
         if (status == 1) {
-          doprnt(P_CURLN, P_CURLN);
+          (void)doprnt(P_CURLN, P_CURLN);
         }
         return object_ed_results();
       }

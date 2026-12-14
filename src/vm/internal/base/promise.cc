@@ -512,8 +512,8 @@ bool invoke_handler(funptr_t* fp, svalue_t* arg, svalue_t* out) {
 }
 
 /* forward decl: resumes a parked async body when its awaited promise
- * settles; frees the coroutine. */
-void resume_coroutine(lpc_coroutine_t* coro, promise_t* source);
+ * settles; frees the coroutine and clears `coro_slot`. */
+void resume_coroutine(lpc_coroutine_t*& coro_slot, promise_t* source);
 
 /* Log a rejection that goes unobserved by its own route: "<what> (rejected
  * by <origin>): <reason>". Used at deallocation for an unhandled rejection,
@@ -568,13 +568,12 @@ void deliver_reaction(QueuedReaction* qr) {
      * left over -- and consecutive abandons would share one cumulatively-
      * draining budget, truncating a predictable fraction of cleanups. */
     set_eval(max_eval_cost);
-    /* hand the coroutine off before the call: resume_coroutine owns it from
-     * here (including on its own error paths), so the drain's recovery
-     * catch must not free it again */
-    lpc_coroutine_t* coro = qr->coro;
-    coroutine_clear_queued(coro);
-    qr->coro = nullptr;
-    resume_coroutine(coro, src);
+    /* Clear queue ownership, keeping qr->coro populated across resume_coroutine():
+     * if an error unwinds out before normal teardown, drain_promise_microtasks()
+     * needs qr->coro intact until restore_context(&econ) finishes popping its
+     * frames and then frees it cleanly. */
+    coroutine_clear_queued(qr->coro);
+    resume_coroutine(qr->coro, src);
     qr->source = nullptr;
     free_promise(src);
     return;
@@ -759,10 +758,25 @@ void drain_promise_microtasks() {
       deliver_reaction(&qr);
     } catch (const char*) {
       restore_context(&econ);
-      free_svalue(&catch_value, "drain_promise_microtasks");
+      svalue_t err = catch_value;
       catch_value = const0;
       eval_note_caught_error();
-      /* the delivery died mid-way: release whatever it still owned
+      /* Free any coroutine still attached to qr AFTER restore_context(&econ)
+       * has popped/torn down the resumed frames, so ob/prog/hook_target refs
+       * stay valid throughout stack unwind. */
+      if (qr.coro) {
+        lpc_coroutine_t* coro = qr.coro;
+        qr.coro = nullptr;
+        coroutine_clear_queued(coro);
+        svalue_t fallback;
+        fallback.type = T_STRING;
+        fallback.subtype = STRING_CONSTANT;
+        fallback.u.string = PROMISE_REASON_STACK_OVERFLOW;
+        svalue_t* reject_val = (err.type != T_NUMBER || err.u.number != 0) ? &err : &fallback;
+        free_coroutine(coro, reject_val, false);
+      }
+      free_svalue(&err, "drain_promise_microtasks");
+      /* the delivery died mid-way: release whatever else it still owned
        * (deliver_reaction nulls each field as ownership is consumed, so
        * this cannot double-free what the failed path already released) */
       free_queued_reaction(&qr);
@@ -1130,7 +1144,8 @@ void free_coroutine(lpc_coroutine_t* coro, svalue_t* reject_with, bool run_lpc,
   delete coro;
 }
 
-void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
+void resume_coroutine(lpc_coroutine_t*& coro_slot, promise_t* source) {
+  lpc_coroutine_t* const coro = coro_slot;
   bool rejected = promise_failed(source);
   /* -1 = "no resumed frame to account for"; see the frame restore below */
   int resumed_temp_base = -1;
@@ -1163,6 +1178,7 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
       err.u.string = PROMISE_REASON_REPLACED_PROGRAM;
     }
     free_coroutine(coro, &err, true);
+    coro_slot = nullptr;
     return;
   }
 
@@ -1193,6 +1209,7 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
      * straight to the coroutine's own promise, no need to rebuild the
      * frame at all (no catch may span an await by construction). */
     free_coroutine(coro, reason, true, source->from_cancel || reason == &cancel_reason);
+    coro_slot = nullptr;
     return;
   }
 
@@ -1202,6 +1219,7 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
     err.subtype = STRING_CONSTANT;
     err.u.string = PROMISE_REASON_STACK_OVERFLOW;
     free_coroutine(coro, &err, true);
+    coro_slot = nullptr;
     return;
   }
 
@@ -1223,23 +1241,23 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
 
   /* Claim the coroutine as Resuming BEFORE push_control_stack() /
    * unwind_to_acatch_marker() / STACK_INC can throw or run defer() handlers:
-   * RAII guarantees g_running_coros cleanup, command_giver restoration, and
-   * coroutine freeing + settlement if rebuilding the frame unwinds. */
+   * RAII guarantees g_running_coros cleanup and command_giver restoration on
+   * unwind while leaving coro_slot intact so drain_promise_microtasks() can
+   * free it cleanly after restore_context(&econ) pops the frames. */
   coro->state = CoroState::Resuming;
   g_running_coros.push_back(coro);
-  bool coro_freed = false;
   DEFER {
     auto it = std::find(g_running_coros.begin(), g_running_coros.end(), coro);
     if (it != g_running_coros.end()) {
       g_running_coros.erase(it);
     }
-    if (!coro_freed) {
+    if (coro_slot != nullptr) {
       coro->state = CoroState::Parked;
-      svalue_t err;
-      err.type = T_STRING;
-      err.subtype = STRING_CONSTANT;
-      err.u.string = PROMISE_REASON_STACK_OVERFLOW;
-      free_coroutine(coro, &err, false);
+#ifdef DEBUG
+      if (resumed_temp_base >= 0) {
+        stack_in_use_as_temporary = resumed_temp_base;
+      }
+#endif
     }
     restore_command_giver();
   };
@@ -1355,7 +1373,7 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
       g_running_coros.erase(it);
     }
   }
-  coro_freed = true;
+  coro_slot = nullptr;
   coro->state = CoroState::Parked;
   free_coroutine(coro, nullptr, false);
 }
@@ -2717,7 +2735,9 @@ void mark_promise_queue() {
     if (qr.command_giver) {
       qr.command_giver->extra_ref++;
     }
-    if (qr.coro) {
+    if (qr.coro &&
+        std::find(g_running_coros.begin(), g_running_coros.end(), qr.coro) ==
+            g_running_coros.end()) {
       mark_coroutine(qr.coro);
     }
     qr.source->extra_ref++;
@@ -2726,12 +2746,11 @@ void mark_promise_queue() {
     mark_one(*g_delivering);
   }
   /* refs held only by C++ locals while an async body runs (see the
-   * declarations): first-run result promises, and the resuming coroutine
-   * (deliver_reaction nulls qr->coro before resume_coroutine, so the
-   * g_delivering mark above no longer covers it). mark_coroutine() is safe
-   * mid-run: frame and defers are nulled/transferred during resume, so it
-   * bumps exactly the outstanding result_promise/ob/prev_ob/command_giver/
-   * prog refs. */
+   * declarations): first-run result promises, and resuming/freeing
+   * coroutines (g_delivering skips any coro already in g_running_coros so
+   * it is never double-marked). mark_coroutine() is safe mid-run: frame
+   * and defers are nulled/transferred during resume, so it bumps exactly
+   * the outstanding result_promise/ob/prev_ob/command_giver/prog refs. */
   for (auto* p : g_active_body_promises) {
     p->extra_ref++;
   }

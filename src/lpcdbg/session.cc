@@ -736,10 +736,15 @@ bool DebugSession::ensure_paused_frames() {
 
   bool want_pc = show_pc_on_stop_;
   show_pc_on_stop_ = false;
-  refresh_threads();
-  if (is_detached() || !is_connected()) return false;
-  refresh_frames(active_thread_id_);
-  if (is_detached() || !is_connected()) return false;
+  if (!refresh_threads() || is_detached() || !is_connected() ||
+      !refresh_frames(active_thread_id_) || is_detached() || !is_connected()) {
+    if (is_paused() && is_connected()) {
+      stop_state_stale_ = true;
+      pending_stop_body_ = std::move(body);
+      show_pc_on_stop_ = want_pc;
+    }
+    return false;
+  }
   if (layout_ == LayoutMode::Split || layout_ == LayoutMode::Asm) {
     std::string derr;
     (void)refresh_disasm(16, true, derr);
@@ -1151,13 +1156,15 @@ const CachedSource* DebugSession::ensure_source(const std::string& raw_path, int
   return it2 != source_cache_.end() ? &it2->second : nullptr;
 }
 
-void DebugSession::refresh_frames(int thread_id) {
+bool DebugSession::refresh_frames(int thread_id) {
   frames_.clear();
   nlohmann::json resp;
   std::string err;
-  if (!send_req("stackTrace", {{"threadId", thread_id}}, resp, err) ||
-      !j_bool(resp, "success", false)) {
-    return;
+  if (!send_req("stackTrace", {{"threadId", thread_id}}, resp, err)) {
+    return false;
+  }
+  if (!j_bool(resp, "success", false)) {
+    return true;
   }
 
   const auto& body = j_obj(resp, "body");
@@ -1184,6 +1191,7 @@ void DebugSession::refresh_frames(int thread_id) {
       ensure_source(current_file_, frames_[0].source_ref);
     }
   }
+  return true;
 }
 
 bool DebugSession::refresh_disasm(int count, bool allow_cache, std::string& err) {
@@ -1571,8 +1579,8 @@ bool DebugSession::cmd_backtrace() {
   if (!ensure_paused_frames()) {
     return false;
   }
-  if (frames_.empty()) {
-    refresh_frames(active_thread_id_);
+  if (frames_.empty() && !refresh_frames(active_thread_id_)) {
+    return false;
   }
   for (size_t i = 0; i < frames_.size(); ++i) {
     const auto& fr = frames_[i];
@@ -1932,8 +1940,8 @@ bool DebugSession::cmd_set_var(const std::string& raw_arg) {
 }
 
 bool DebugSession::cmd_list(const std::string& raw_arg) {
-  if (is_paused() && stop_state_stale_) {
-    (void)ensure_paused_frames();
+  if (is_paused() && !ensure_paused_frames()) {
+    return false;
   }
   std::string arg = trim_copy(raw_arg);
   std::string path = current_file_;
@@ -2049,7 +2057,9 @@ bool DebugSession::cmd_thread(const std::string& raw_arg) {
 
   active_thread_id_ = tid;
   disasm_.clear();
-  refresh_frames(tid);
+  if (!refresh_frames(tid)) {
+    return false;
+  }
   if (layout_ == LayoutMode::Split || layout_ == LayoutMode::Asm) {
     std::string derr;
     (void)refresh_disasm(16, false, derr);
