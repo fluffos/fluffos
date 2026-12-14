@@ -700,7 +700,7 @@ vm::Value f_get_char(vm::EfunArgs& f, vm::Arg fun) {
 
 #ifdef F_IN_INPUT
 vm::Value f_in_input(vm::EfunArgs&, object_t* ob) {
-  int i = ob->interactive && ob->interactive->input_to;
+  int i = ob->interactive && ob->interactive->input_owner != InputOwner::None;
   return i != 0;
 }
 
@@ -2366,6 +2366,12 @@ vm::Value f_shadow(vm::EfunArgs&, object_t* ob, LPC_INT flag) {
     if (current_object->flags & O_DESTRUCTED) {
       return 0;
     }
+    object_t* base = ob;
+#ifndef NO_SHADOWS
+    while (base->shadowing) {
+      base = base->shadowing;
+    }
+#endif
     /*
      * The shadow is entered first in the chain.
      */
@@ -2374,6 +2380,9 @@ vm::Value f_shadow(vm::EfunArgs&, object_t* ob, LPC_INT flag) {
     }
     current_object->shadowing = ob;
     ob->shadowed = current_object;
+    if (base->interactive) {
+      comm_reset_apply_cache(base->interactive);
+    }
     return vm::Value::object(ob);
   }
   return 0;

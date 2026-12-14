@@ -442,7 +442,7 @@ void get_user_data(interactive_t* ip) {
       // (which just uses sizeof(buf)) let a client withholding a
       // newline grow ip->text_end near MAX_TEXT and then overflow
       // ip->text on the next read.
-      text_space = comm_reserve_input_space(ip, sizeof(ip->text) / 16);
+      text_space = comm_reserve_input_space(ip, 1);
       break;
 
     case PORT_TYPE_MUD:
@@ -534,6 +534,7 @@ void get_user_data(interactive_t* ip) {
       }
       break;
 
+<<<<<<< HEAD
     case PORT_TYPE_ASCII: {
       char *nl, *p;
 
@@ -572,6 +573,11 @@ void get_user_data(interactive_t* ip) {
         p = ip->text + ip->text_start;
       }
     } break;
+=======
+    case PORT_TYPE_ASCII:
+      comm_ascii_received(ip, reinterpret_cast<const char*>(&buf[0]), num_bytes);
+      break;
+>>>>>>> 36b4cf3f (refactor(comm): make interactive input, snoop, buffer, and apply-cache state machines explicit (#1545))
 
     case PORT_TYPE_BINARY: {
       buffer_t* buffer;

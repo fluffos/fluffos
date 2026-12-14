@@ -1224,6 +1224,17 @@ int recompile_object(object_t* target) {
       // O_WILL_RESET once it finds no reset(), so a program that gains one
       // on reload was never reset again.
       ob->flags |= O_WILL_RESET;
+      {
+        object_t* base = ob;
+#ifndef NO_SHADOWS
+        while (base->shadowing) {
+          base = base->shadowing;
+        }
+#endif
+        if (base->interactive) {
+          comm_reset_apply_cache(base->interactive);
+        }
+      }
 #ifdef NO_ADD_ACTION
       if (function_exists(APPLY_CATCH_TELL, ob, 1) ||
           function_exists(APPLY_RECEIVE_MESSAGE, ob, 1)) {
@@ -1760,14 +1771,7 @@ void destruct_object(object_t* ob, const char* cause) {
   add_objects(&ob->stats, -1);
 #endif
 #ifndef NO_SNOOP
-  if (ob->flags & O_SNOOP) {
-    users_foreach([ob](interactive_t* user) {
-      if (user->snooped_by == ob) {
-        user->snooped_by = nullptr;
-      }
-    });
-    ob->flags &= ~O_SNOOP;
-  }
+  comm_detach_snooper(ob);
 #endif
 #ifndef NO_ENVIRONMENT
   /*

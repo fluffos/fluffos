@@ -26,7 +26,7 @@
  * connection, so it only ever repeated CLOSING. Now ConnPhase::Closing. */
 #define NOTIFY_FAIL_FUNC 0x0200 /* default_err_mesg is a function pointer  */
 #define USING_TELNET 0x0400   /* they're using telnet, or something that understands telnet codes */
-#define SKIP_COMMAND 0x0800   /* skip current command                    */
+/* 0x0800 was SKIP_COMMAND, now interactive_t::input_buf_state. */
 #define SUPPRESS_GA 0x1000    /* suppress go ahead                       */
 #define USING_LINEMODE 0x2000 /* we've negotiated linemode               */
 #define USING_MXP 0x4000      /* we've negotiated mxp */
@@ -56,6 +56,10 @@
  * conn_closing(ip) before touching it again (see InteractiveScope, comm.h).
  */
 enum class ConnPhase : unsigned char { PreLogon = 0, Attached, Closing };
+
+enum class InputOwner : unsigned char { None = 0, InputTo, GetChar };
+
+enum class InputBufState : unsigned char { Accumulating = 0, SkippingOverlong, SkippingTrailLf };
 
 struct UConverter;
 
@@ -94,6 +98,8 @@ struct interactive_t {
 #endif
   unsigned int iflags; /* interactive flags */
   ConnPhase phase;     /* see ConnPhase */
+  InputOwner input_owner;
+  InputBufState input_buf_state;
 
   // The byte transport that connects this user to its peer (socket,
   // websocket, or the WASM JS bridge). Owned by this struct; torn down in
@@ -137,5 +143,8 @@ struct interactive_t {
 };
 
 inline bool conn_closing(const interactive_t* ip) { return ip->phase == ConnPhase::Closing; }
+inline bool input_buf_skipping(const interactive_t* ip) {
+  return ip->input_buf_state != InputBufState::Accumulating;
+}
 
 #endif /* INTERACTIVE_H */
