@@ -61,6 +61,100 @@ struct CapturedTextSrc {
     consumed++;
   }
 };
+
+// Advance past a preprocessor numeric token (including float exponents like
+// 1e-6, 1.5e-3, 1.e3, 0xff, 0b1, and leading .5) while NEVER consuming '..',
+// so range expressions like arr[0..x] still expose `x` for expansion.
+size_t scan_pp_number(std::string_view s, size_t pos) {
+  if (pos >= s.size()) return pos;
+  unsigned char c0 = static_cast<unsigned char>(s[pos]);
+  if (c0 == '.') {
+    if (pos + 1 >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos + 1]))) {
+      return pos;
+    }
+    pos++;
+  } else if (!std::isdigit(c0)) {
+    return pos;
+  }
+  while (pos < s.size()) {
+    unsigned char c = static_cast<unsigned char>(s[pos]);
+    if (std::isalnum(c) || c == '_') {
+      if ((c == 'e' || c == 'E') && pos + 2 < s.size() &&
+          (s[pos + 1] == '+' || s[pos + 1] == '-') &&
+          std::isdigit(static_cast<unsigned char>(s[pos + 2]))) {
+        pos += 2;
+        continue;
+      }
+      pos++;
+      continue;
+    }
+    if (c == '.' && pos + 1 < s.size() && s[pos + 1] != '.') {
+      unsigned char next = static_cast<unsigned char>(s[pos + 1]);
+      if (std::isdigit(next) || next == 'e' || next == 'E') {
+        pos++;
+        continue;
+      }
+    }
+    break;
+  }
+  return pos;
+}
+
+// Explicit template-literal nesting state for textual substitution/expansion:
+// literal text between '`' and "${" / '`' is copied verbatim (quotes `"`/`'`
+// do NOT start string/char literals inside template text and parameters/macros
+// do NOT expand there), while `${...}` is ordinary code tracked by brace depth.
+struct TemplateScanState {
+  struct Level {
+    bool in_expr = false;
+    int brace_depth = 0;
+  };
+  std::vector<Level> stack;
+
+  bool in_template_text() const { return !stack.empty() && !stack.back().in_expr; }
+  bool in_template_expr() const { return !stack.empty() && stack.back().in_expr; }
+
+  size_t advance_template_text(std::string_view s, size_t pos, ScratchString& out) {
+    char ch = s[pos];
+    if (ch == '\\') {
+      out += ch;
+      if (pos + 1 < s.size()) {
+        out += s[pos + 1];
+        return pos + 2;
+      }
+      return pos + 1;
+    }
+    if (ch == '`') {
+      out += ch;
+      stack.pop_back();
+      return pos + 1;
+    }
+    if (ch == '$' && pos + 1 < s.size() && s[pos + 1] == '{') {
+      out.append("${", 2);
+      stack.back().in_expr = true;
+      stack.back().brace_depth = 0;
+      return pos + 2;
+    }
+    out += ch;
+    return pos + 1;
+  }
+
+  void on_code_char(char ch) {
+    if (ch == '`') {
+      stack.push_back(Level{false, 0});
+    } else if (in_template_expr()) {
+      if (ch == '{') {
+        stack.back().brace_depth++;
+      } else if (ch == '}') {
+        if (stack.back().brace_depth == 0) {
+          stack.back().in_expr = false;
+        } else {
+          stack.back().brace_depth--;
+        }
+      }
+    }
+  }
+};
 }  // namespace
 
 
@@ -76,13 +170,11 @@ ScratchString stringize(std::string_view s) {
   return r;
 }
 
-ScratchVector<ScratchString> collect_args(std::string_view text, size_t& i) {
+ScratchVector<ScratchString> collect_args(std::string_view text, size_t& i, bool* closed) {
   ScratchVector<ScratchString> args;
   ScratchString arg;
   int depth = 0;
-  // Same classifier as every other reader (lexer_scan.h): this walked
-  // quotes by hand too, with the same "'" -- as -- scanning-quote model that
-  // made an apostrophe swallow text everywhere else it appeared.
+  if (closed != nullptr) *closed = false;
   CapturedTextSrc src{text, i};
   for (;;) {
     src.unit.clear();
@@ -103,6 +195,7 @@ ScratchVector<ScratchString> collect_args(std::string_view text, size_t& i) {
     } else if (c == ')') {
       if (depth == 0) {
         args.emplace_back(trim(arg));
+        if (closed != nullptr) *closed = true;
         break;
       }
       depth--;
@@ -110,12 +203,66 @@ ScratchVector<ScratchString> collect_args(std::string_view text, size_t& i) {
     } else if (c == ',' && depth == 0) {
       args.emplace_back(trim(arg));
       arg.clear();
+    } else if (c == '\r') {
+      if (src.peek(0) != '\n') arg += ' ';
     } else {
-      arg += c;
+      arg += (c == '\n') ? ' ' : c;
     }
   }
   i = src.i;
   return args;
+}
+
+bool pp_check_macro_arity(std::string_view /*name*/, const PpMacro& m,
+                          const ScratchVector<ScratchString>& args) {
+  if (m.params.empty()) {
+    if (args.size() == 1 && args[0].empty()) {
+      return true;
+    }
+    lexerror("Wrong number of macro arguments");
+    return false;
+  }
+  if (args.size() != m.params.size()) {
+    lexerror("Wrong number of macro arguments");
+    return false;
+  }
+  return true;
+}
+
+ScratchString paste_tokens(std::string_view temp) {
+  ScratchString result;
+  TemplateScanState tmpl;
+  size_t i = 0;
+  while (i < temp.size()) {
+    if (tmpl.in_template_text()) {
+      i = tmpl.advance_template_text(temp, i, result);
+      continue;
+    }
+    if (temp[i] == '"' || temp[i] == '\'') {
+      CapturedTextSrc lit{temp, i};
+      lpc_lex::scan_one_unit(lit);
+      result += lit.unit;
+      i = lit.i;
+      continue;
+    }
+
+    size_t j = i;
+    while (j < temp.size() && (temp[j] == ' ' || temp[j] == '\t')) {
+      j++;
+    }
+    if (j + 1 < temp.size() && temp[j] == '#' && temp[j + 1] == '#') {
+      while (!result.empty() && (result.back() == ' ' || result.back() == '\t')) result.pop_back();
+      j += 2;
+      while (j < temp.size() && (temp[j] == ' ' || temp[j] == '\t')) {
+        j++;
+      }
+      i = j;
+      continue;
+    }
+    tmpl.on_code_char(temp[i]);
+    result += temp[i++];
+  }
+  return result;
 }
 
 ScratchString substitute(std::string_view body, const std::vector<std::string>& params,
@@ -141,8 +288,13 @@ ScratchString substitute(std::string_view body, const std::vector<std::string>& 
   };
 
   ScratchString temp;
+  TemplateScanState tmpl;
   size_t i = 0;
   while (i < body.size()) {
+    if (tmpl.in_template_text()) {
+      i = tmpl.advance_template_text(body, i, temp);
+      continue;
+    }
     if (body[i] == '#') {
       if (i + 1 < body.size() && body[i + 1] == '#') {
         temp += "##";
@@ -202,14 +354,6 @@ ScratchString substitute(std::string_view body, const std::vector<std::string>& 
     }
 
     if (body[i] == '"' || body[i] == '\'') {
-      // NOT '`': a template's "${...}" holds ordinary code, and macros in
-      // it must still expand (pinned by compiler/template_literal.lpc's
-      // PAIR("x", `n=${PAIR(1, 2)}`)). Argument COLLECTION does treat a
-      // template as one unit -- a ',' in it is not a separator -- but that
-      // is a different question from what may expand inside one.
-      // A literal is copied verbatim, and what counts as one is the shared
-      // classifier's business, not a fourth private copy of the rule: a "'"
-      // that does not close is one apostrophe, not a quote that runs on.
       CapturedTextSrc lit{body, i};
       lpc_lex::scan_one_unit(lit);
       temp += lit.unit;
@@ -217,45 +361,18 @@ ScratchString substitute(std::string_view body, const std::vector<std::string>& 
       continue;
     }
 
+    size_t num_end = scan_pp_number(body, i);
+    if (num_end > i) {
+      temp.append(body.data() + i, num_end - i);
+      i = num_end;
+      continue;
+    }
+
+    tmpl.on_code_char(body[i]);
     temp += body[i++];
   }
 
-  ScratchString result;
-  i = 0;
-  while (i < temp.size()) {
-    if (temp[i] == '"' || temp[i] == '\'') {
-      // NOT '`': a template's "${...}" holds ordinary code, and macros in
-      // it must still expand (pinned by compiler/template_literal.lpc's
-      // PAIR("x", `n=${PAIR(1, 2)}`)). Argument COLLECTION does treat a
-      // template as one unit -- a ',' in it is not a separator -- but that
-      // is a different question from what may expand inside one.
-      // A literal is copied verbatim, and what counts as one is the shared
-      // classifier's business, not a fourth private copy of the rule: a "'"
-      // that does not close is one apostrophe, not a quote that runs on.
-      CapturedTextSrc lit{std::string_view(temp), i};
-      lpc_lex::scan_one_unit(lit);
-      result += lit.unit;
-      i = lit.i;
-      continue;
-    }
-
-    size_t j = i;
-    while (j < temp.size() && (temp[j] == ' ' || temp[j] == '\t')) {
-      j++;
-    }
-    if (j + 1 < temp.size() && temp[j] == '#' && temp[j + 1] == '#') {
-      while (!result.empty() && (result.back() == ' ' || result.back() == '\t')) result.pop_back();
-      j += 2;
-      while (j < temp.size() && (temp[j] == ' ' || temp[j] == '\t')) {
-        j++;
-      }
-      i = j;
-      continue;
-    }
-    result += temp[i++];
-  }
-
-  return result;
+  return paste_tokens(temp);
 }
 
 // ---------------------------------------------------------------------------
@@ -371,7 +488,7 @@ void ifexpr_binop_of(int c0, int* op, int* prec) {
   }
 }
 
-int64_t ifexpr_combine(IfTokState* st, int op, int64_t lhs, int64_t rhs) {
+int64_t ifexpr_combine(IfTokState* st, int op, int64_t lhs, int64_t rhs, bool unevaluated) {
   switch (op) {
     case 'O':
       return lhs || rhs;
@@ -396,31 +513,30 @@ int64_t ifexpr_combine(IfTokState* st, int op, int64_t lhs, int64_t rhs) {
     case '>':
       return lhs > rhs;
     case 's':
-      // A raw negative or >=64-bit (lhs/rhs are 64-bit int64_t) shift count
-      // is undefined behavior; mask to the low 6 bits (mod 64) instead of
-      // rejecting the expression, matching the runtime opcode.
-      return lhs << (rhs & 63);
+      // Perform left shifts in unsigned 64-bit arithmetic to avoid C++17 UB on
+      // negative values or shifting into the sign bit; mask shift count to [0, 63].
+      return static_cast<int64_t>(static_cast<uint64_t>(lhs) << (rhs & 63));
     case 'S':
       return lhs >> (rhs & 63);
     case '+':
-      return lhs + rhs;
+      return static_cast<int64_t>(static_cast<uint64_t>(lhs) + static_cast<uint64_t>(rhs));
     case '-':
-      return lhs - rhs;
+      return static_cast<int64_t>(static_cast<uint64_t>(lhs) - static_cast<uint64_t>(rhs));
     case '*':
-      return lhs * rhs;
+      return static_cast<int64_t>(static_cast<uint64_t>(lhs) * static_cast<uint64_t>(rhs));
     case '/':
       if (rhs == 0) {
-        ifexpr_set_error(st, "division by 0 in #if");
+        if (!unevaluated) ifexpr_set_error(st, "division by 0 in #if");
         return 0;
       }
       if (rhs == -1) {
         // x / -1 == -x; direct division traps (SIGFPE) for INT64_MIN.
-        return (int64_t)(0ULL - (uint64_t)lhs);
+        return static_cast<int64_t>(0ULL - static_cast<uint64_t>(lhs));
       }
       return lhs / rhs;
     case '%':
       if (rhs == 0) {
-        ifexpr_set_error(st, "modulo by 0 in #if");
+        if (!unevaluated) ifexpr_set_error(st, "modulo by 0 in #if");
         return 0;
       }
       if (rhs == -1) {
@@ -432,21 +548,12 @@ int64_t ifexpr_combine(IfTokState* st, int op, int64_t lhs, int64_t rhs) {
   }
 }
 
-// The expression evaluator, C precedence + ternary, as an explicit-stack
-// machine. This used to be three mutually recursive functions
-// (top/binop/atom); crafted input could drive each one C-stack-frame-deep
-// per TOKEN -- one atom frame per unary in a `!!!!...1` run, one top
-// frame per chained `1 ? 1 :`, several frames per '(' -- and macro
-// expansion amplifies a short #if line into hundreds of thousands of
-// such tokens, far past any stack. Frames live on the heap now, at most
-// a few per token, so depth is bounded by the token count and needs no
-// separate cap. Control flow, token consumption order, and error wording
-// are a bit-exact port of the recursive version.
 struct IfEvalFrame {
   uint8_t kind;   // 0 = top, 1 = binop, 2 = atom
   uint8_t state;  // continuation point within the kind
   int op;         // binop: pending operator; atom: unary operator
   int min_prec;   // binop only
+  bool unevaluated;
   int64_t a;      // top: cond / binop: lhs
   int64_t b;      // top: true_val
 };
@@ -454,7 +561,7 @@ struct IfEvalFrame {
 int64_t ifexpr_eval(IfTokState* st) {
   constexpr uint8_t kTop = 0, kBinop = 1, kAtom = 2;
   std::vector<IfEvalFrame> stack;
-  stack.push_back(IfEvalFrame{kTop, 0, 0, 0, 0, 0});
+  stack.push_back(IfEvalFrame{kTop, 0, 0, 0, false, 0, 0});
   int64_t ret = 0;
   while (!stack.empty()) {
     IfEvalFrame& f = stack.back();  // pushes only as the last action before continue
@@ -462,7 +569,7 @@ int64_t ifexpr_eval(IfTokState* st) {
       if (f.state == 0) {
         // cond = binop(0)
         f.state = 1;
-        stack.push_back(IfEvalFrame{kBinop, 0, 0, 0, 0, 0});
+        stack.push_back(IfEvalFrame{kBinop, 0, 0, 0, f.unevaluated, 0, 0});
         continue;
       }
       if (f.state == 1) {
@@ -470,7 +577,8 @@ int64_t ifexpr_eval(IfTokState* st) {
         if (ifexpr_peek_op(st) == '?') {
           st->pos++;
           f.state = 2;  // true_val = top()
-          stack.push_back(IfEvalFrame{kTop, 0, 0, 0, 0, 0});
+          bool const true_uneval = f.unevaluated || (f.a == 0);
+          stack.push_back(IfEvalFrame{kTop, 0, 0, 0, true_uneval, 0, 0});
           continue;
         }
         ret = f.a;
@@ -485,7 +593,8 @@ int64_t ifexpr_eval(IfTokState* st) {
           ifexpr_set_error(st, "'?' without ':' in #if");
         }
         f.state = 3;  // false_val = top()
-        stack.push_back(IfEvalFrame{kTop, 0, 0, 0, 0, 0});
+        bool const false_uneval = f.unevaluated || (f.a != 0);
+        stack.push_back(IfEvalFrame{kTop, 0, 0, 0, false_uneval, 0, 0});
         continue;
       }
       // state 3: ret holds false_val
@@ -497,11 +606,11 @@ int64_t ifexpr_eval(IfTokState* st) {
       if (f.state == 0) {
         // lhs = atom()
         f.state = 1;
-        stack.push_back(IfEvalFrame{kAtom, 0, 0, 0, 0, 0});
+        stack.push_back(IfEvalFrame{kAtom, 0, 0, 0, f.unevaluated, 0, 0});
         continue;
       }
       // state 1: ret holds lhs (from atom); state 2: ret holds rhs
-      f.a = (f.state == 1) ? ret : ifexpr_combine(st, f.op, f.a, ret);
+      f.a = (f.state == 1) ? ret : ifexpr_combine(st, f.op, f.a, ret, f.unevaluated);
       int op = 0, prec = -1;
       if (!ifexpr_at_end(st)) {
         ifexpr_binop_of(ifexpr_peek_op(st), &op, &prec);
@@ -514,12 +623,15 @@ int64_t ifexpr_eval(IfTokState* st) {
       st->pos++;
       f.op = op;
       f.state = 2;  // rhs = binop(prec + 1)
-      stack.push_back(IfEvalFrame{kBinop, 0, 0, prec + 1, 0, 0});
+      bool const rhs_uneval =
+          f.unevaluated || (op == 'A' && f.a == 0) || (op == 'O' && f.a != 0);
+      stack.push_back(IfEvalFrame{kBinop, 0, 0, prec + 1, rhs_uneval, 0, 0});
       continue;
     }
     // kAtom
     if (f.state == 0) {
       if (ifexpr_at_end(st)) {
+        ifexpr_set_error(st, "missing operand in #if");
         ret = 0;
         stack.pop_back();
         continue;
@@ -535,7 +647,7 @@ int64_t ifexpr_eval(IfTokState* st) {
         case '(':
           st->pos++;
           f.state = 1;  // v = top(), then expect ')'
-          stack.push_back(IfEvalFrame{kTop, 0, 0, 0, 0, 0});
+          stack.push_back(IfEvalFrame{kTop, 0, 0, 0, f.unevaluated, 0, 0});
           continue;
         case '!':
         case '~':
@@ -544,7 +656,7 @@ int64_t ifexpr_eval(IfTokState* st) {
           st->pos++;
           f.op = t.op;
           f.state = 2;  // operand = atom()
-          stack.push_back(IfEvalFrame{kAtom, 0, 0, 0, 0, 0});
+          stack.push_back(IfEvalFrame{kAtom, 0, 0, 0, f.unevaluated, 0, 0});
           continue;
         default:
           // Mirrors the old walker's unknown-atom behavior: consume, 0.
@@ -573,7 +685,7 @@ int64_t ifexpr_eval(IfTokState* st) {
         ret = ~ret;
         break;
       case '-':
-        ret = -ret;
+        ret = static_cast<int64_t>(0ULL - static_cast<uint64_t>(ret));
         break;
       default:  // '+'
         break;
@@ -593,13 +705,23 @@ ScratchString ifexpr_token_name(int tok, const union YYSTYPE* lv) {
   return ScratchString();
 }
 
+struct SuppressExpansionGuard {
+  compiler_context_t* ctx;
+  bool saved;
+  explicit SuppressExpansionGuard(compiler_context_t* c) : ctx(c), saved(c->suppress_expansion) {
+    ctx->suppress_expansion = true;
+  }
+  ~SuppressExpansionGuard() { ctx->suppress_expansion = saved; }
+  SuppressExpansionGuard(const SuppressExpansionGuard&) = delete;
+  SuppressExpansionGuard& operator=(const SuppressExpansionGuard&) = delete;
+};
+
 // Pull the defined(X)/efun_defined(X) operand with macro expansion
 // suppressed and evaluate it. Consumes through the closing ')' (or the
 // bare name). Returns the 0/1 result; sets *ended when the expression
 // ran out mid-operand.
 int64_t ifexpr_pull_defined(bool efun_form, void* yyscanner, bool* ended) {
-  compiler_context_t* ctx = yyget_extra(yyscanner);
-  ctx->suppress_expansion = true;
+  SuppressExpansionGuard const suppress_guard(yyget_extra(yyscanner));
   union YYSTYPE lv;
   int tok = lpc_lex_ifexpr_next(&lv, yyscanner);
   bool paren = false;
@@ -609,8 +731,12 @@ int64_t ifexpr_pull_defined(bool efun_form, void* yyscanner, bool* ended) {
   }
   int64_t result = 0;
   if (tok == LPC_IFEXPR_END || tok <= 0) {
+    lexerror(paren ? "bracket not paired in #if" : "missing identifier after defined in #if");
     *ended = true;
-    ctx->suppress_expansion = false;
+    return 0;
+  }
+  if (paren && tok == ')') {
+    lexerror("missing identifier after defined in #if");
     return 0;
   }
   ScratchString name = ifexpr_token_name(tok, &lv);
@@ -620,18 +746,50 @@ int64_t ifexpr_pull_defined(bool efun_form, void* yyscanner, bool* ended) {
     } else {
       result = pp_find_macro(std::string_view(name.data(), name.size())) != nullptr ? 1 : 0;
     }
+  } else {
+    lexerror("invalid operand to defined in #if");
   }
   if (paren) {
     tok = lpc_lex_ifexpr_next(&lv, yyscanner);
     if (tok == LPC_IFEXPR_END || tok <= 0) {
+      lexerror("bracket not paired in #if");
       *ended = true;
     } else if (tok != ')') {
       lexerror("bracket not paired in #if");
     }
   }
-  ctx->suppress_expansion = false;
   return result;
 }
+
+struct IfExprScope {
+  compiler_context_t* ctx;
+  LpcScanMode saved_mode;
+  bool saved_suppress;
+  bool saved_char_literal;
+  bool saved_template;
+  std::vector<TemplateFrame> saved_template_stack;
+
+  explicit IfExprScope(void* yyscanner) : ctx(yyget_extra(yyscanner)) {
+    saved_mode = ctx->scan_mode;
+    saved_suppress = ctx->suppress_expansion;
+    saved_char_literal = ctx->is_char_literal;
+    saved_template = ctx->is_template;
+    saved_template_stack.swap(ctx->template_stack);
+    ctx->scan_mode = LpcScanMode::kIfExpr;
+    ctx->suppress_expansion = false;
+    ctx->is_char_literal = false;
+    ctx->is_template = false;
+  }
+  ~IfExprScope() {
+    ctx->scan_mode = saved_mode;
+    ctx->suppress_expansion = saved_suppress;
+    ctx->is_char_literal = saved_char_literal;
+    ctx->is_template = saved_template;
+    ctx->template_stack.swap(saved_template_stack);
+  }
+  IfExprScope(const IfExprScope&) = delete;
+  IfExprScope& operator=(const IfExprScope&) = delete;
+};
 
 }  // namespace
 
@@ -639,7 +797,14 @@ int64_t lpc_lex_eval_if_expr(std::string_view expr, void* yyscanner) {
   std::vector<IfTok> toks;
   ScratchString text(trim(expr));
   if (!text.empty()) {
+    IfExprScope if_scope(yyscanner);
+    const int entry_depth = lpc_lex_pushed_depth();
     lpc_lex_push_string_buffer(text.c_str(), text.size(), LPC_BUF_IF_EXPR, yyscanner);
+    DEFER {
+      while (lpc_lex_pushed_depth() > entry_depth) {
+        lpc_lex_pop_pushed_buffer(yyscanner);
+      }
+    };
     bool ended = false;
     while (!ended) {
       union YYSTYPE lv;
@@ -694,7 +859,7 @@ int64_t lpc_lex_eval_if_expr(std::string_view expr, void* yyscanner) {
           if (tok <= 0) {
             // A scan-level error path ended the expression
             // early (e.g. unterminated string); the buffer, if
-            // still stacked, is drained below.
+            // still stacked, is drained on scope exit.
             ended = true;
             break;
           }
@@ -711,11 +876,6 @@ int64_t lpc_lex_eval_if_expr(std::string_view expr, void* yyscanner) {
           break;
         }
       }
-    }
-    // Defensive drain: an error path can leave the expression buffer
-    // stacked; it must never leak LPC_IFEXPR_END into the parser.
-    while (lpc_lex_top_buffer_kind() == LPC_BUF_IF_EXPR) {
-      lpc_lex_pop_pushed_buffer(yyscanner);
     }
   }
 
@@ -896,13 +1056,20 @@ struct EsPendingCall {
 // invocation's arguments through their own frames, then morph into the
 // substituted body's text frame). guard_restore is the guard stack's
 // size at frame entry; frame exit truncates back to it.
+enum class EsFrameKind : uint8_t {
+  kScanText,
+  kExpandArgs,
+};
+
 struct EsFrame {
+  EsFrameKind kind;
   const char* text;
   size_t len;
   size_t pos;
   ScratchString* out;
   size_t guard_restore;
   EsPendingCall* call;
+  TemplateScanState tmpl;
 };
 }  // namespace
 
@@ -911,13 +1078,6 @@ ScratchString lpc_lex_expand_string(std::string_view text) {
 
   ScratchString final_out;
 
-  // The guard chain (names currently being expanded, outermost first) as
-  // ONE shared stack plus a name->count map for O(1) membership tests;
-  // each frame truncates back to its entry size on exit. The old
-  // recursive version copied the whole guard vector per level -- O(n^2)
-  // arena memory over a deep chain -- and burned a C-stack frame per
-  // level, which is why it could not survive kLpcMaxExpansionNesting-deep
-  // input.
   ScratchVector<ScratchString> guards;
   std::unordered_map<std::string, int> guard_counts;
   const auto guard_push = [&](std::string_view name) {
@@ -932,11 +1092,16 @@ ScratchString lpc_lex_expand_string(std::string_view text) {
     }
   };
   const auto guarded = [&](std::string_view id) {
-    return !guard_counts.empty() && guard_counts.find(std::string(id)) != guard_counts.end();
+    if (lpc_lex_name_is_live_guarded(id)) return true;
+    if (guard_counts.empty()) return false;
+    static std::string key;
+    key.assign(id.data(), id.size());
+    return guard_counts.find(key) != guard_counts.end();
   };
 
   std::vector<EsFrame> frames;
-  frames.push_back(EsFrame{text.data(), text.size(), 0, &final_out, 0, nullptr});
+  frames.push_back(EsFrame{EsFrameKind::kScanText, text.data(), text.size(), 0, &final_out, 0,
+                           nullptr, {}});
 
   // Depth gate for every push below: at the cap, report once and leave
   // the too-deep reference literal (the compile is failing anyway; the
@@ -954,7 +1119,7 @@ ScratchString lpc_lex_expand_string(std::string_view text) {
   while (!frames.empty()) {
     const size_t fi = frames.size() - 1;
 
-    if (frames[fi].call != nullptr) {
+    if (frames[fi].kind == EsFrameKind::kExpandArgs) {
       EsPendingCall& c = *frames[fi].call;  // arena-stable across frame pushes
       if (c.next_arg < c.raw_args.size()) {
         const size_t a = c.next_arg++;
@@ -964,24 +1129,27 @@ ScratchString lpc_lex_expand_string(std::string_view text) {
         // 3))'s inner reference expand even while the outer invocation
         // is in flight.
         if (depth_ok()) {
-          frames.push_back(EsFrame{c.raw_args[a].data(), c.raw_args[a].size(), 0,
-                                   &c.expanded_args[a], guards.size(), nullptr});
+          frames.push_back(EsFrame{EsFrameKind::kScanText, c.raw_args[a].data(),
+                                   c.raw_args[a].size(), 0, &c.expanded_args[a], guards.size(),
+                                   nullptr, {}});
         } else {
           c.expanded_args[a] = c.raw_args[a];
         }
         continue;
       }
-      // All arguments expanded: substitute, then rescan the result with
-      // the macro's own name guarded for the body's duration.
-      c.subst = substitute(c.m->body, c.m->params, c.expanded_args);
+      // All arguments expanded: pass raw args for # / ## and pre-expanded args
+      // for ordinary parameter uses, then rescan with the macro guarded.
+      c.subst = substitute(c.m->body, c.m->params, c.raw_args, &c.expanded_args);
       guard_push(c.name);
       EsFrame& f = frames[fi];
+      f.kind = EsFrameKind::kScanText;
       f.text = c.subst.data();
       f.len = c.subst.size();
       f.pos = 0;
       f.out = c.out;
       f.guard_restore = guards.size() - 1;
       f.call = nullptr;
+      f.tmpl.stack.clear();
       continue;
     }
 
@@ -1002,16 +1170,21 @@ ScratchString lpc_lex_expand_string(std::string_view text) {
     size_t i = f.pos;
     bool pushed = false;
     while (i < t.size() && !pushed) {
+      if (f.tmpl.in_template_text()) {
+        i = f.tmpl.advance_template_text(t, i, result);
+        continue;
+      }
       if (t[i] == '"' || t[i] == '\'') {
-        // NOT '`': a template's "${...}" holds ordinary code, and macros in
-        // it must still expand (pinned by compiler/template_literal.lpc's
-        // PAIR("x", `n=${PAIR(1, 2)}`)). Argument COLLECTION does treat a
-        // template as one unit -- a ',' in it is not a separator -- but that
-        // is a different question from what may expand inside one.
         CapturedTextSrc lit{t, i};
         lpc_lex::scan_one_unit(lit);
         result += lit.unit;
         i = lit.i;
+        continue;
+      }
+      size_t num_end = scan_pp_number(t, i);
+      if (num_end > i) {
+        result.append(t.data() + i, num_end - i);
+        i = num_end;
         continue;
       }
       if (std::isalpha(static_cast<unsigned char>(t[i])) || t[i] == '_') {
@@ -1035,10 +1208,17 @@ ScratchString lpc_lex_expand_string(std::string_view text) {
         const PpMacro& m = *found;
         if (!m.is_function_like) {
           if (depth_ok()) {
+            const char* body_ptr = m.body.data();
+            size_t body_len = m.body.size();
+            if (m.body.find("##") != std::string::npos) {
+              ScratchString* pasted = scratch_new_string(std::string_view(paste_tokens(m.body)));
+              body_ptr = pasted->data();
+              body_len = pasted->size();
+            }
             f.pos = i;
             guard_push(id);
-            frames.push_back(
-                EsFrame{m.body.data(), m.body.size(), 0, &result, guards.size() - 1, nullptr});
+            frames.push_back(EsFrame{EsFrameKind::kScanText, body_ptr, body_len, 0, &result,
+                                     guards.size() - 1, nullptr, {}});
             pushed = true;
           } else {
             result += id;
@@ -1046,33 +1226,40 @@ ScratchString lpc_lex_expand_string(std::string_view text) {
           continue;
         }
         size_t j = i;
-        while (j < t.size() && (t[j] == ' ' || t[j] == '\t')) j++;
-        if (j < t.size() && t[j] == '(') {
+        while (j < t.size() &&
+               (t[j] == ' ' || t[j] == '\t' || t[j] == '\r' || t[j] == '\n' || t[j] == '\v' ||
+                t[j] == '\f')) {
           j++;
-          if (depth_ok()) {
-            auto args = collect_args(t, j);
-            f.pos = j;  // consumed through the closing ')'
+        }
+        if (j < t.size() && t[j] == '(') {
+          size_t arg_pos = j + 1;
+          bool closed = false;
+          auto args = collect_args(t, arg_pos, &closed);
+          if (!closed) {
+            // Unclosed argument list inside this string fragment: keep literal
+            // so rescanning from the parent stream can supply ')' or diagnose.
+            result += id;
+          } else if (!pp_check_macro_arity(id, m, args)) {
+            i = arg_pos;
+          } else if (depth_ok()) {
+            f.pos = arg_pos;  // consumed through the closing ')'
             void* mem = scratch_raw_allocate(sizeof(EsPendingCall), alignof(EsPendingCall));
             auto* call = new (mem) EsPendingCall{&m, ScratchString(id), std::move(args),
                                                  {},   0,               {},
                                                  &result};
             call->expanded_args.resize(call->raw_args.size());
-            frames.push_back(EsFrame{nullptr, 0, 0, nullptr, guards.size(), call});
+            frames.push_back(
+                EsFrame{EsFrameKind::kExpandArgs, nullptr, 0, 0, nullptr, guards.size(), call, {}});
             pushed = true;
           } else {
-            // At the cap: the name stays literal and the argument list
-            // is NOT consumed; it flows through as plain text.
             result += id;
           }
         } else {
-          // Function-like macro name with no argument list in this
-          // text: left literal and NOT counted -- if its '(' turns out
-          // to follow in the input stream after this text is spliced,
-          // the rescan may legitimately expand it there (C behavior).
           result += id;
         }
         continue;
       }
+      f.tmpl.on_code_char(t[i]);
       result += t[i++];
     }
     if (!pushed) {
@@ -1080,6 +1267,35 @@ ScratchString lpc_lex_expand_string(std::string_view text) {
     }
   }
   return final_out;
+}
+
+static bool parse_directive_ident(std::string_view rest, const char* directive,
+                                  std::string_view* name_out) {
+  size_t idx = 0;
+  while (idx < rest.size() && (rest[idx] == ' ' || rest[idx] == '\t' || rest[idx] == '\r')) {
+    idx++;
+  }
+  if (idx >= rest.size()) {
+    lexerror((std::string(directive) + ": missing macro name").c_str());
+    return false;
+  }
+  if (!std::isalpha(static_cast<unsigned char>(rest[idx])) && rest[idx] != '_') {
+    lexerror((std::string(directive) + ": invalid macro name").c_str());
+    return false;
+  }
+  size_t ns = idx;
+  while (idx < rest.size() &&
+         (std::isalnum(static_cast<unsigned char>(rest[idx])) || rest[idx] == '_')) {
+    idx++;
+  }
+  *name_out = rest.substr(ns, idx - ns);
+  while (idx < rest.size() && (rest[idx] == ' ' || rest[idx] == '\t' || rest[idx] == '\r')) {
+    idx++;
+  }
+  if (idx < rest.size()) {
+    yywarn("Extra tokens at end of %s directive", directive);
+  }
+  return true;
 }
 
 // Applies one already-parsed directive: `dir` is the directive keyword,
@@ -1099,15 +1315,19 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
       rest = std::string_view(rest_stripped);
       size_t idx = 0;
       while (idx < rest.size() && (rest[idx] == ' ' || rest[idx] == '\t')) idx++;
+      if (idx >= rest.size()) {
+        lexerror("#define: missing name");
+        return;
+      }
+      if (!std::isalpha(static_cast<unsigned char>(rest[idx])) && rest[idx] != '_') {
+        lexerror("#define: invalid macro name");
+        return;
+      }
       size_t ns = idx;
       while (idx < rest.size() &&
              (std::isalnum(static_cast<unsigned char>(rest[idx])) || rest[idx] == '_'))
         idx++;
       std::string_view name = rest.substr(ns, idx - ns);
-      if (name.empty()) {
-        lexerror("#define: missing name");
-        return;
-      }
 
       if (pp_is_predefined(name)) {
         lexerror("Illegal to redefine a predefined value.");
@@ -1140,7 +1360,14 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
               lexerror("Invalid macro argument");
               return;
             }
-            m.params.emplace_back(rest.substr(ps, idx - ps));
+            std::string_view param = rest.substr(ps, idx - ps);
+            for (const auto& prev : m.params) {
+              if (prev == param) {
+                lexerror("Duplicate macro parameter name");
+                return;
+              }
+            }
+            m.params.emplace_back(param);
             skip_blanks();
             if (idx >= rest.size()) {
               lexerror("Missing ')' in #define parameter list");
@@ -1179,7 +1406,9 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
       }
 
       if (existing != g_compile.macros.end()) {
-        if (std::string_view(existing->second.body) != std::string_view(body)) {
+        if (existing->second.is_function_like != m.is_function_like ||
+            existing->second.params != m.params ||
+            std::string_view(existing->second.body) != std::string_view(body)) {
           // Redefining a macro with a different body is ALLOWED
           // (the new definition takes effect below) -- it is a
           // non-fatal warning, not an error. It went through
@@ -1214,23 +1443,28 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
     }
   } else if (dir == "undef") {
     if (lpc_lex_emitting()) {
-      // Same phase-3 rule as #define: "#undef X // why" names X, not
-      // "X // why" (which silently erased nothing).
-      std::string name(trim(rest));
+      std::string_view parsed_name;
+      if (!parse_directive_ident(rest, "#undef", &parsed_name)) {
+        return;
+      }
+      std::string name(parsed_name);
       if (pp_is_predefined(name)) {
         lexerror("Illegal to #undef a predefined value.");
       } else {
         g_compile.macros.erase(name);
       }
     }
-  } else if (dir == "ifdef") {
-    // Strip comments or "#ifdef X // why" looks up the wrong name and
-    // silently takes the false branch.
-    bool def = pp_find_macro(trim(rest)) != nullptr;
-    pp_cond_open(lpc_lex_emitting() && def);
-  } else if (dir == "ifndef") {
-    bool def = pp_find_macro(trim(rest)) != nullptr;
-    pp_cond_open(lpc_lex_emitting() && !def);
+  } else if (dir == "ifdef" || dir == "ifndef") {
+    bool const is_ndef = (dir[2] == 'n');
+    bool cond = false;
+    if (lpc_lex_emitting()) {
+      std::string_view name;
+      if (parse_directive_ident(rest, is_ndef ? "#ifndef" : "#ifdef", &name)) {
+        bool const def = pp_find_macro(name) != nullptr;
+        cond = is_ndef ? !def : def;
+      }
+    }
+    pp_cond_open(cond);
   } else if (dir == "if") {
     bool cond = false;
     if (lpc_lex_emitting()) {
@@ -1315,28 +1549,41 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
     }
   } else if (dir == "line" ||
              (dir.empty() && !rest.empty() && std::isdigit(static_cast<unsigned char>(rest[0])))) {
-    std::string_view p = rest;
-    size_t idx = 0;
-    while (idx < p.size() && std::isspace(static_cast<unsigned char>(p[idx]))) idx++;
-    if (idx < p.size() && std::isdigit(static_cast<unsigned char>(p[idx]))) {
-      size_t start = idx;
-      while (idx < p.size() && std::isdigit(static_cast<unsigned char>(p[idx]))) idx++;
-      long line_num = strtol(std::string(p.substr(start, idx - start)).c_str(), nullptr, 10);
-      // No -1 here: the lexer.l directive rule consumed and counted the
-      // directive's terminating newline BEFORE dispatching, so the
-      // next line scanned is exactly the one `#line N` names.
-      current_line = static_cast<int>(line_num);
-
+    if (lpc_lex_emitting()) {
+      std::string_view p = rest;
+      size_t idx = 0;
       while (idx < p.size() && std::isspace(static_cast<unsigned char>(p[idx]))) idx++;
-      if (idx < p.size() && p[idx] == '"') {
-        idx++;
-        size_t file_start = idx;
-        while (idx < p.size() && p[idx] != '"') idx++;
+      if (idx < p.size() && std::isdigit(static_cast<unsigned char>(p[idx]))) {
+        size_t start = idx;
+        while (idx < p.size() && std::isdigit(static_cast<unsigned char>(p[idx]))) idx++;
+        if (dir.empty() && idx < p.size() && !std::isspace(static_cast<unsigned char>(p[idx]))) {
+          ScratchString msg("Unknown preprocessor directive: #");
+          msg += p.substr(start);
+          lexerror(msg.c_str());
+          return;
+        }
+        long line_num = strtol(std::string(p.substr(start, idx - start)).c_str(), nullptr, 10);
+        // No -1 here: the lexer.l directive rule consumed and counted the
+        // directive's terminating newline BEFORE dispatching, so the
+        // next line scanned is exactly the one `#line N` names.
+        current_line = static_cast<int>(line_num);
+
+        while (idx < p.size() && std::isspace(static_cast<unsigned char>(p[idx]))) idx++;
         if (idx < p.size() && p[idx] == '"') {
-          ScratchString new_file =
-              normalize_filename(ScratchString(p.substr(file_start, idx - file_start)).c_str());
-          free_string(current_file);
-          current_file = make_shared_string(new_file.c_str());
+          idx++;
+          size_t file_start = idx;
+          while (idx < p.size() && p[idx] != '"') idx++;
+          if (idx < p.size() && p[idx] == '"') {
+            std::string_view raw_file = p.substr(file_start, idx - file_start);
+            while (!raw_file.empty() && raw_file.front() == '/') {
+              raw_file.remove_prefix(1);
+            }
+            ScratchString new_file(raw_file);
+            if (current_file) {
+              free_string(current_file);
+            }
+            current_file = make_shared_string(new_file.c_str());
+          }
         }
       }
     }
@@ -1389,7 +1636,9 @@ LpcDirectiveAction lpc_lex_on_directive(const char* text, int len, void* yyscann
   while (i < sv.size() && (sv[i] == ' ' || sv[i] == '\t')) i++;
 
   size_t name_start = i;
-  while (i < sv.size() && (std::isalnum(static_cast<unsigned char>(sv[i])) || sv[i] == '_')) i++;
+  if (i < sv.size() && (std::isalpha(static_cast<unsigned char>(sv[i])) || sv[i] == '_')) {
+    while (i < sv.size() && (std::isalnum(static_cast<unsigned char>(sv[i])) || sv[i] == '_')) i++;
+  }
   std::string_view dir = sv.substr(name_start, i - name_start);
 
   while (i < sv.size() && (sv[i] == ' ' || sv[i] == '\t')) i++;
