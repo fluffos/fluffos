@@ -41,7 +41,16 @@ inline constexpr size_t kLpcMaxExpansionNesting = 65535;
 ScratchString normalize_filename(const char* filename);
 std::string_view trim(std::string_view s);
 ScratchString stringize(std::string_view s);
-ScratchVector<ScratchString> collect_args(std::string_view text, size_t& i);
+ScratchVector<ScratchString> collect_args(std::string_view text, size_t& i,
+                                            bool* closed = nullptr);
+// Validates macro argument count against definition (`params.size()` vs
+// `args.size()`, treating a 0-param call `F()` as an empty arg list).
+// Reports via lexerror() and returns false on mismatch.
+bool pp_check_macro_arity(std::string_view name, const PpMacro& m,
+                          const ScratchVector<ScratchString>& args);
+// Parameter substitution pass 2 (## token pasting), preserving strings, char
+// literals, and template text outside ${...} interpolations.
+ScratchString paste_tokens(std::string_view temp);
 // Parameter substitution (with # stringize marking and ## paste in its
 // second pass). `args` are the RAW argument spellings -- what # and ##
 // operands receive (C semantics). `expanded_args`, when non-null,
