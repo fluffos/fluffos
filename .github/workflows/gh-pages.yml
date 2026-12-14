@@ -83,6 +83,7 @@ jobs:
         run: |
           python3 - <<'PYEOF'
           from datetime import datetime, timedelta, timezone
+          import http.client
           import json
           import os
           import time
@@ -166,8 +167,13 @@ jobs:
               try:
                   with urllib.request.urlopen(req, timeout=20) as resp:
                       print(f"IndexNow HTTP {resp.status} for {len(chunk)} URLs")
-              except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
-                  code = getattr(exc, "code", None)
-                  detail = exc.read().decode("utf-8", "replace") if hasattr(exc, "read") else str(exc)
-                  print(f"IndexNow error ({code or type(exc).__name__}) for {len(chunk)} URLs: {detail}")
+              except urllib.error.HTTPError as exc:
+                  with exc:
+                      try:
+                          body = exc.read().decode("utf-8", "replace").strip()
+                      except Exception:
+                          body = ""
+                  print(f"IndexNow error ({exc.code}) for {len(chunk)} URLs: {body or exc.reason}")
+              except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                  print(f"IndexNow error ({type(exc).__name__}) for {len(chunk)} URLs: {exc}")
           PYEOF

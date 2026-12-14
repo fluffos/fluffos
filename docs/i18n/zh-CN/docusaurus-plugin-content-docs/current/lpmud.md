@@ -47,7 +47,7 @@ TLS、异步数据库、Promise / `async` / `await`，以及现在的 CMake 构�
 |---|---|
 | MudOS 下载 / 源码 | [github.com/fluffos/fluffos](https://github.com/fluffos/fluffos) |
 | MudOS 文档 | 本站：[https://www.fluffos.info](https://www.fluffos.info) |
-| MudOS 和 FluffOS | 同一谱系。仍在发版的是 FluffOS。 |
+| MudOS 和 FluffOS | 同一谱系。仍在维护更新的是 FluffOS —— 详见 [驱动对比与 MudOS 迁移](/mudos-migration)。 |
 
 ## 什么是 LPC？
 
@@ -83,7 +83,7 @@ flowchart LR
 - **浏览器免安装试玩：**[mudlibs.fluffos.info](https://mudlibs.fluffos.info/zh/) — 285+ 经典中英文 Mudlib（侠客行、风云、泥潭、Dead Souls、Discworld、Lima、LPmud 2.4.5 …）
 - **跑起来：**[从零到一个能连上的 MUD](/start)
 - **语言：**[LPC](/lpc/) · [efun](/efun/) · [apply](/apply/)
-- **从 MudOS 升级：**在 `master` 上 [从源码构建](/build)，再把配置指向你的 mudlib。不要留在 v2017。
+- **从 MudOS 升级：**参考 [驱动对比与 MudOS 迁移](/mudos-migration) 并在 `master` 上 [从源码构建](/build)，再把配置指向你的 mudlib。不要留在 v2017。
 - **组织地图：**[生态](/ecosystem)
 
 ## 常见问题

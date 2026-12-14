@@ -16,9 +16,9 @@ keywords:
 
 # FluffOS 与 MudOS、LDMud、DGD 对比
 
-如果你正在开发新的文字网游（MUD），或者接手了一套历史 **MudOS** 代码库，目前应当直接以 **FluffOS (`master`)** 作为目标驱动。FluffOS 在保持与 MudOS mudlib 兼容的同时，原生补齐了 UTF-8、WebSocket / TLS、协程 `async`/`await`、在线热更新、VS Code 调试器以及浏览器 WebAssembly 编译能力。
+如果你正在开发新的文字网游（MUD），或者接手了一套历史 **MudOS** 代码库，目前应当直接以 **FluffOS (`master`)** 作为目标驱动。FluffOS 在保持与 MudOS mudlib 兼容的同时，原生补齐了 UTF-8、WebSocket / TLS、协程 `async`/`await`、在线热更新、内置 DAP 调试器（支持 `lpcdbg` 与 VS Code 等客户端）以及浏览器 WebAssembly 编译能力。
 
-本文给出主流 LPMUD 驱动的横向对比，以及从 MudOS 或早期 FluffOS（`v2017`–`v2019`）迁移到当前 `master` 的实操清单。
+本文结合入门术语表 [MudOS、LPMUD 与 LPC](/lpmud)，给出主流 LPMUD 驱动的横向对比，以及从 MudOS 或早期 FluffOS（`v2017`–`v2019`）迁移到当前 `master` 的实操清单。
 
 ## 主流 LPMUD 驱动对比
 
@@ -79,7 +79,7 @@ Mudlib 顺利启动并跑通登录/战斗回归测试后，即可按需升级体
 
 - 通过 [WebSocket](/concepts/general/websocket) 与 [TLS](/concepts/general/tls) 提供网页与加密直连
 - 用 [`async`/`await`](/concepts/general/async) 替代阻塞式数据库或外部进程查询
-- 接入 [在线热更新](/concepts/general/hot_reload)、[DAP 断点调试](/concepts/general/debugger) 与 [开发环境 tooling](/lpc/dev-environment)
+- 接入 [在线热更新](/concepts/general/hot_reload)、[DAP 断点调试](/concepts/general/debugger) 与 [开发环境](/lpc/dev-environment)
 - 借助 [构建 WebAssembly 版本](/build-wasm) 与 [WASM 指南](/driver/wasm) 将游戏直接发布为纯静态网页版
 
 如果使用 Claude Code、Gemini CLI 或 Codex 协助迁移或开发游戏，可将 AI 助手指向 [`/llm`](/llm)，并在 Mudlib 根目录放置 [`/mudlib-agents`](/mudlib-agents) 模板。

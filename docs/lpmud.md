@@ -56,7 +56,7 @@ FluffOS `master` (not the unsupported v2017 branch).
 |---|---|
 | MudOS download / MudOS source | [github.com/fluffos/fluffos](https://github.com/fluffos/fluffos) |
 | MudOS documentation | This site: [https://www.fluffos.info](https://www.fluffos.info) |
-| MudOS vs FluffOS | Same family. FluffOS is the one still released. |
+| MudOS vs FluffOS | Same family. FluffOS is the maintained successor — see [Driver comparison & MudOS migration](/mudos-migration). |
 
 ## What is LPC?
 
@@ -99,8 +99,7 @@ world. Pick a real mudlib first.
 - **Run locally:** [From zero to a running mud](/start) — Dead Souls,
   Lima, 泥潭, 侠客行, or a slug from [fluffos/mudlibs](https://github.com/fluffos/mudlibs)
 - **Language:** [LPC](/lpc/) · [efuns](/efun/) · [applies](/apply/)
-- **MudOS upgrade:** [Build from Source](/build) on `master`, then point a
-  config at your existing mudlib. Do not stay on v2017.
+- **MudOS upgrade:** See [Driver comparison & MudOS migration](/mudos-migration) and [Build from Source](/build) on `master`, then point a config at your existing mudlib. Do not stay on v2017.
 - **Org map:** [ecosystem](/ecosystem)
 
 ## FAQ

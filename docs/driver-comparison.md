@@ -16,9 +16,9 @@ keywords:
 
 # FluffOS vs MudOS, LDMud, and DGD
 
-If you are building a new game or rescuing a legacy **MudOS** codebase, **FluffOS (`master`)** is the actively maintained LPMUD driver to target. It keeps source compatibility with MudOS mudlibs while adding UTF-8, native WebSocket/TLS, coroutine `async`/`await`, live object hot-reloading, VS Code debugger support, and WebAssembly browser compilation.
+If you are building a new game or rescuing a legacy **MudOS** codebase, **FluffOS (`master`)** is the actively maintained LPMUD driver to target. It keeps source compatibility with MudOS mudlibs while adding UTF-8, native WebSocket/TLS, coroutine `async`/`await`, live object hot-reloading, built-in DAP debugger support (`lpcdbg` / IDE clients), and WebAssembly browser compilation.
 
-This guide compares the four main LPMUD driver families and gives a concrete migration checklist from MudOS or older FluffOS (`v2017`–`v2019`) to current FluffOS `master`.
+This guide (alongside the short glossary in [MudOS, LPMUD, and LPC](/lpmud)) compares the four main LPMUD driver families and gives a concrete migration checklist from MudOS or older FluffOS (`v2017`–`v2019`) to current FluffOS `master`.
 
 ## LPMUD driver comparison
 
@@ -26,7 +26,7 @@ This guide compares the four main LPMUD driver families and gives a concrete mig
 |---|---|---|---|---|
 | **Maintenance status** | Active (`v2025.*` / `v2026.*`, `master`) | Unmaintained since 1990s/early 2000s | Active (separate Amylaar lineage) | Active (minimalist / persistence-first) |
 | **LPC lineage & lib fit** | Direct **MudOS** successor: runs Dead Souls, Lima, Nightmare, Discworld, and ES2/XKX/NT/FY Chinese libs | Original 1990s MudOS codebase; requires ancient compiler workarounds | Amylaar/3.2 lineage (`driver_hook`, different sefun/efun conventions) | Minimalist dialect, explicit persistence (`dump_state`), not MudOS-drop-in |
-| **Text & CJK support** | Native **UTF-8**, `widecharwidth`, built-in Chinese encoding helpers + `gbk2utf8` | 8-bit/GBK hacks only; breaks modern terminals | UTF-8 supported (different string/charset model) | Byte/minimalist core; mudlib must build higher-level text layers |
+| **Text & CJK support** | Native **UTF-8**, `widecharwidth`, built-in ICU transcoding (`string_encode`/`buffer_transcode`) + `gbk2utf8` | 8-bit/GBK hacks only; breaks modern terminals | UTF-8 supported (different string/charset model) | Byte/minimalist core; mudlib must build higher-level text layers |
 | **Modern networking** | Built-in **Telnet**, **WebSocket**, **TLS/SSL**, GMCP, MXP | Plain Telnet only | Telnet, TLS, external/mudlib hooks | Minimal binary/telnet port model |
 | **Async & DB I/O** | Native **`async`/`await`**, first-class promises, async SQL/external commands | Synchronous blocking or ad-hoc callbacks | Callouts / ERQ external daemon | Single-threaded atomic execution commits |
 | **Live hot reload** | Compile-time dependency hooks (`inherit_program`/`include_file`) + in-place `recompile_object()` across clones (keeps state) | Manual `update` leaves stale inherits unless handled in-lib | Requires in-lib recompile tooling | First-class state dump + upgrade model |
@@ -39,7 +39,7 @@ Choose **FluffOS** when you want any of the following:
 
 1. **You are rescuing or extending a MudOS mudlib.** English codebases such as Dead Souls, Lima, Discworld, TMI-2, and Nightmare — and Chinese wuxia lineages such as Eastern Story II (ES2), 侠客行 (XKX), 泥潭 (NT), 风云 (FY), and 书剑 — belong directly to the MudOS/FluffOS API family.
 2. **You want modern protocols out of the box.** Native [WebSocket support](/concepts/general/websocket) and [TLS/SSL](/concepts/general/tls) let browser clients and encrypted MUD clients connect directly without fragile stunnel/wsproxy shims.
-3. **You want modern LPC ergonomics.** Current `master` gives you clang-style [compiler diagnostics](/lpc/diagnostics), native [`async`/`await`](/concepts/general/async), live [hot reload](/concepts/general/hot_reload), an interactive [VS Code debugger](/concepts/general/debugger), and optional [WebAssembly builds](/build-wasm) (as demonstrated across 285+ playable archives on [mudlibs.fluffos.info](https://mudlibs.fluffos.info/)).
+3. **You want modern LPC ergonomics.** Current `master` gives you clang-style [compiler diagnostics](/lpc/diagnostics), native [`async`/`await`](/concepts/general/async), live [hot reload](/concepts/general/hot_reload), an interactive [DAP debugger](/concepts/general/debugger), and optional [WebAssembly builds](/build-wasm) (as demonstrated across 285+ playable archives on [mudlibs.fluffos.info](https://mudlibs.fluffos.info/)).
 
 Choose **LDMud** only if your codebase was originally written for Amylaar/LDMud hooks, and choose **DGD** only if you specifically want DGD's minimal kernel-lib / persistent snapshot architecture rather than MudOS compatibility.
 
