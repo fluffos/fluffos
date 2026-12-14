@@ -573,7 +573,8 @@ The debugger is **root on the mudlib**: it reads any object's variables (passwor
    is required (`CallResult::kNotFound` denies with an instruction message). Consulted once at attach
    after any password check succeeds; errors, promises, or falsy returns deny. `remote_ip` comes from
    `evutil_inet_ntop` on accept (`format_peer_ip()`, no reverse DNS) captured into `Session::client_addr`.
-   Gated on `!s.attached` so a redundant second `attach` never double-invokes the apply.
+   A second `attach` while already attached is rejected with `"already attached"` before touching
+   `valid_debugger()` or `local_root`.
 7. Single client (D7); attach/detach/security events logged via `debug_message`.
 8. The debugger deliberately bypasses `valid_read`/`valid_write` (§8.3) — documented, not hidden.
 

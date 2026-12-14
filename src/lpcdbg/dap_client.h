@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <string>
@@ -64,7 +65,7 @@ class DapClient {
   bool connect(const std::string& host, int port, std::string& err, int connect_timeout_ms = 5000);
   void close();
 
-  bool is_connected() const { return connected_; }
+  bool is_connected() const { return conn_state_ == ConnState::kConnected; }
   bool has_pending_events() const { return !events_.empty(); }
   struct event_base* event_base() const { return base_; }
   void set_interrupt_check(InterruptCheck fn) { interrupt_check_ = std::move(fn); }
@@ -101,8 +102,13 @@ class DapClient {
   InterruptCheck interrupt_check_;
   DapFrameParser parser_;
 
-  bool connected_ = false;
-  bool closing_ = false;
+  enum class ConnState : uint8_t {
+    kDisconnected = 0,
+    kConnected,
+    kClosing,
+  };
+
+  ConnState conn_state_ = ConnState::kDisconnected;
   int seq_ = 1;
 
   std::unordered_map<int, std::string> inflight_reqs_;

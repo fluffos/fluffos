@@ -577,12 +577,48 @@ const CachedSource* DebugSession::current_source() const {
   return &it->second;
 }
 
-bool DebugSession::connect_and_attach(std::string& err) {
-  detached_ = false;
-  clean_detach_ = false;
-  attached_ = false;
-  paused_ = false;
+void DebugSession::reset_session_state() {
+  clear_paused_state();
+  clear_source_cache();
+  state_ = SessionState::kInit;
   disconnect_reason_.clear();
+  last_cmd_ok_ = true;
+  show_pc_on_stop_ = false;
+  threads_.clear();
+  line_bps_.clear();
+  func_bps_.clear();
+  next_bp_num_ = 1;
+  print_counter_ = 1;
+  current_file_.clear();
+  last_repeatable_cmd_.clear();
+  output_.clear();
+  output_bytes_ = 0;
+}
+
+void DebugSession::clear_paused_state(bool clear_disasm) {
+  active_thread_id_ = 1;
+  selected_frame_ = 0;
+  frames_.clear();
+  if (clear_disasm) {
+    disasm_.clear();
+  }
+  stop_state_stale_ = false;
+  pending_stop_body_ = nlohmann::json();
+}
+
+void DebugSession::enter_detached_error(std::string reason) {
+  clear_paused_state();
+  if (is_detached()) {
+    return;
+  }
+  state_ = SessionState::kDetachedError;
+  disconnect_reason_ =
+      reason.empty() ? std::string("Debugger connection closed unexpectedly.") : std::move(reason);
+  log(disconnect_reason_, MsgLevel::Error);
+}
+
+bool DebugSession::connect_and_attach(std::string& err) {
+  reset_session_state();
 
   if (!client_.connect(opts_.host, opts_.port, err, opts_.timeout_ms)) {
     return false;
@@ -635,7 +671,7 @@ bool DebugSession::connect_and_attach(std::string& err) {
     return false;
   }
 
-  attached_ = true;
+  state_ = SessionState::kRunning;
   refresh_threads();
   std::string noun = (threads_.size() == 1) ? "thread" : "threads";
   log("FluffOS LPC Debugger (lpcdbg) connected to " + opts_.host + ":" +
@@ -646,53 +682,68 @@ bool DebugSession::connect_and_attach(std::string& err) {
 
 void DebugSession::disconnect() {
   (void)process_events(false);
-  bool was_connected = client_.is_connected();
-  if (was_connected) {
+  bool rpc_ok = false;
+  std::string err;
+  if (is_attached() && client_.is_connected()) {
     nlohmann::json resp;
-    std::string err;
-    (void)client_.request("disconnect", {{"terminateDebuggee", false}}, 1500, resp, err);
+    if (client_.request("disconnect", {{"terminateDebuggee", false}}, 1500, resp, err)) {
+      rpc_ok = j_bool(resp, "success", false);
+      if (!rpc_ok) {
+        err = dap_err_msg(resp, err, "disconnect failed");
+      }
+    }
   }
   client_.close();
   clear_source_cache();
-  if (attached_ && !detached_) {
-    detached_ = true;
-    paused_ = false;
-    frames_.clear();
-    disasm_.clear();
-    if (was_connected) {
-      clean_detach_ = true;
+  if (is_attached()) {
+    clear_paused_state();
+    if (rpc_ok) {
+      state_ = SessionState::kDetachedClean;
       log("Detached cleanly from " + opts_.host + ":" + std::to_string(opts_.port) + ".",
           MsgLevel::Success);
     } else {
-      clean_detach_ = false;
-      if (disconnect_reason_.empty()) {
-        disconnect_reason_ = "Debugger connection closed unexpectedly.";
-      }
-      log(disconnect_reason_, MsgLevel::Error);
+      enter_detached_error(std::move(err));
     }
   }
 }
 
 void DebugSession::handle_stopped_event(const nlohmann::json& body, bool refresh_state) {
-  if (detached_ || !is_connected()) {
+  if (!is_attached() || !is_connected()) {
     return;
   }
-  paused_ = true;
+  clear_paused_state(false);
+  state_ = SessionState::kPaused;
   selected_frame_ = 0;
   active_thread_id_ = j_int(body, "threadId", 1);
+  pending_stop_body_ = body;
+  stop_state_stale_ = true;
   if (!refresh_state) {
     return;
   }
+  (void)ensure_paused_frames();
+}
+
+bool DebugSession::ensure_paused_frames() {
+  if (!is_paused() || !is_connected()) {
+    return false;
+  }
+  if (!stop_state_stale_) {
+    return true;
+  }
+  stop_state_stale_ = false;
+  nlohmann::json body = std::move(pending_stop_body_);
+  pending_stop_body_ = nlohmann::json();
+
   bool want_pc = show_pc_on_stop_;
   show_pc_on_stop_ = false;
   refresh_threads();
-  if (detached_ || !is_connected()) return;
+  if (is_detached() || !is_connected()) return false;
   refresh_frames(active_thread_id_);
-  if (detached_ || !is_connected()) return;
+  if (is_detached() || !is_connected()) return false;
   if (layout_ == LayoutMode::Split || layout_ == LayoutMode::Asm) {
     std::string derr;
     (void)refresh_disasm(16, true, derr);
-    if (detached_ || !is_connected()) return;
+    if (is_detached() || !is_connected()) return false;
   } else {
     disasm_.clear();
   }
@@ -725,13 +776,13 @@ void DebugSession::handle_stopped_event(const nlohmann::json& body, bool refresh
         }
         std::string prefix = is_func ? "Function breakpoint " : "Breakpoint ";
         log(prefix + std::to_string(user_num) + ", " + fn + " at " + loc_str, MsgLevel::Warn);
-        return;
+        return true;
       }
     }
     std::string desc = j_str(body, "description");
     if (!desc.empty()) {
       log("Stopped (" + desc + "), " + fn + " at " + loc_str, MsgLevel::Warn);
-      return;
+      return true;
     }
   } else if (reason == "exception") {
     nlohmann::json exc_resp;
@@ -745,11 +796,11 @@ void DebugSession::handle_stopped_event(const nlohmann::json& body, bool refresh
       if (!edesc.empty()) desc = std::move(edesc);
       mode = j_str(eb, "breakMode");
     }
-    if (detached_ || !is_connected()) return;
+    if (is_detached() || !is_connected()) return false;
     log("Exception (" + (mode.empty() ? std::string("caught/uncaught") : std::move(mode)) + "): " +
             desc + " at " + fn + " (" + loc_str + ")",
         MsgLevel::Error);
-    return;
+    return true;
   }
 
   std::string extra;
@@ -758,6 +809,7 @@ void DebugSession::handle_stopped_event(const nlohmann::json& body, bool refresh
     extra = "  (" + top->ip_ref + ")";
   }
   log(fn + " at " + loc_str + extra, MsgLevel::Normal);
+  return true;
 }
 
 void DebugSession::handle_event(const nlohmann::json& ev, bool allow_rpcs,
@@ -815,10 +867,10 @@ void DebugSession::handle_event(const nlohmann::json& ev, bool allow_rpcs,
   } else if (name == "stopped") {
     handle_stopped_event(body, allow_rpcs);
   } else if (name == "continued") {
-    paused_ = false;
-    active_thread_id_ = 1;
-    frames_.clear();
-    disasm_.clear();
+    clear_paused_state();
+    if (is_attached()) {
+      state_ = SessionState::kRunning;
+    }
   } else if (name == "output") {
     std::string text = j_str(body, "output");
     if (!text.empty()) {
@@ -829,17 +881,9 @@ void DebugSession::handle_event(const nlohmann::json& ev, bool allow_rpcs,
     if (name == "terminated") {
       client_.close();
     }
-    if (!detached_) {
-      detached_ = true;
-      clean_detach_ = false;
-      paused_ = false;
-      frames_.clear();
-      disasm_.clear();
-      std::string reason = j_str(body, "reason", "Debugger server closed connection.");
-      disconnect_reason_ =
-          reason.empty() ? std::string("Debugger connection closed.") : std::move(reason);
-      log(disconnect_reason_, MsgLevel::Error);
-    }
+    std::string reason = j_str(body, "reason", "Debugger server closed connection.");
+    enter_detached_error(reason.empty() ? std::string("Debugger connection closed.")
+                                        : std::move(reason));
   }
 }
 
@@ -849,50 +893,54 @@ bool DebugSession::process_events(bool allow_rpcs) {
   while (batch.size() < kMaxQueuedEvents && client_.pop_event(ev)) {
     batch.push_back(std::move(ev));
   }
-  if (batch.empty()) {
-    return false;
-  }
-
-  std::vector<bool> skip_stop_refresh(batch.size(), false);
-  bool later_exec = false;
-  for (size_t idx = batch.size(); idx-- > 0;) {
-    std::string en = j_str(batch[idx], "event");
-    bool is_exec =
-        (en == "stopped" || en == "continued" || en == "terminated" || en == "_closed");
-    if (en == "stopped" && later_exec) {
-      skip_stop_refresh[idx] = true;
-    }
-    if (is_exec) {
-      later_exec = true;
-    }
-  }
-
-  bool need_source_refresh = false;
-  for (size_t idx = 0; idx < batch.size(); ++idx) {
-    if (detached_) break;
-    if (skip_stop_refresh[idx]) {
-      handle_stopped_event(j_obj(batch[idx], "body"), false);
-    } else {
-      handle_event(batch[idx], allow_rpcs, &need_source_refresh);
-      if (need_source_refresh && allow_rpcs && !current_file_.empty() &&
-          j_str(batch[idx], "event") == "stopped" &&
-          source_cache_.find(current_file_) != source_cache_.end()) {
-        need_source_refresh = false;
+  bool had_events = !batch.empty();
+  if (!batch.empty()) {
+    std::vector<bool> skip_stop_refresh(batch.size(), false);
+    bool later_exec = false;
+    for (size_t idx = batch.size(); idx-- > 0;) {
+      std::string en = j_str(batch[idx], "event");
+      bool is_exec =
+          (en == "stopped" || en == "continued" || en == "terminated" || en == "_closed");
+      if (en == "stopped" && later_exec) {
+        skip_stop_refresh[idx] = true;
+      }
+      if (is_exec) {
+        later_exec = true;
       }
     }
+
+    bool need_source_refresh = false;
+    for (size_t idx = 0; idx < batch.size(); ++idx) {
+      if (is_detached()) break;
+      if (skip_stop_refresh[idx]) {
+        handle_stopped_event(j_obj(batch[idx], "body"), false);
+      } else {
+        handle_event(batch[idx], allow_rpcs, &need_source_refresh);
+        if (need_source_refresh && allow_rpcs && !current_file_.empty() &&
+            j_str(batch[idx], "event") == "stopped" &&
+            source_cache_.find(current_file_) != source_cache_.end()) {
+          need_source_refresh = false;
+        }
+      }
+    }
+    if (allow_rpcs && need_source_refresh && !is_detached() && is_connected() &&
+        eager_source_fetch_ && !current_file_.empty()) {
+      (void)ensure_source(current_file_, 0, true);
+    }
   }
-  if (allow_rpcs && need_source_refresh && !detached_ && is_connected() && eager_source_fetch_ &&
-      !current_file_.empty()) {
-    (void)ensure_source(current_file_, 0, true);
+  if (allow_rpcs && is_paused() && stop_state_stale_) {
+    if (ensure_paused_frames()) {
+      had_events = true;
+    }
   }
-  return true;
+  return had_events;
 }
 
 bool DebugSession::wait_for_stop(int timeout_ms, std::string* out_err) {
   auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   bool need_source_refresh = false;
   auto flush_deferred_source = [&]() {
-    if (need_source_refresh && !detached_ && is_connected() && eager_source_fetch_ &&
+    if (need_source_refresh && !is_detached() && is_connected() && eager_source_fetch_ &&
         !current_file_.empty() && source_cache_.find(current_file_) == source_cache_.end()) {
       (void)ensure_source(current_file_, 0, true);
     }
@@ -916,7 +964,7 @@ bool DebugSession::wait_for_stop(int timeout_ms, std::string* out_err) {
       std::string ename = j_str(ev, "event");
       handle_event(ev, true, &need_source_refresh);
       if (ename == "stopped") {
-        bool ok = is_connected() && !detached_;
+        bool ok = is_connected() && !is_detached();
         if (ok) flush_deferred_source();
         return ok;
       }
@@ -936,7 +984,7 @@ bool DebugSession::wait_for_stop(int timeout_ms, std::string* out_err) {
     std::string ename = j_str(ev, "event");
     handle_event(ev, true, &need_source_refresh);
     if (ename == "stopped") {
-      bool ok = is_connected() && !detached_;
+      bool ok = is_connected() && !is_detached();
       if (ok) flush_deferred_source();
       return ok;
     }
@@ -1372,7 +1420,7 @@ bool DebugSession::cmd_break(const std::string& raw_arg, bool force_func) {
                              ":" + std::to_string(saved.line) + " (" + state + ")";
     bool keep_cur = !current_file_.empty() && canonical_bp_key(current_file_) == bp_key &&
                     current_source() != nullptr;
-    if (!keep_cur && (current_file_.empty() || !paused_)) {
+    if (!keep_cur && (current_file_.empty() || !is_paused())) {
       current_file_ = std::move(path);
       if (eager_source_fetch_) {
         (void)ensure_source(current_file_, 0);
@@ -1478,7 +1526,7 @@ bool DebugSession::cmd_delete(const std::string& raw_arg) {
 }
 
 bool DebugSession::cmd_step(const std::string& dap_cmd, bool instruction_granularity) {
-  if (!paused_) {
+  if (!is_paused()) {
     log("Target is running. Pause or hit a breakpoint first.", MsgLevel::Warn);
     return false;
   }
@@ -1502,11 +1550,8 @@ bool DebugSession::cmd_step(const std::string& dap_cmd, bool instruction_granula
     return false;
   }
 
-  paused_ = false;
-  frames_.clear();
-  if (!instruction_granularity) {
-    disasm_.clear();
-  }
+  clear_paused_state(!instruction_granularity);
+  state_ = SessionState::kRunning;
 
   if (!wait_for_stop(opts_.timeout_ms)) {
     show_pc_on_stop_ = false;
@@ -1519,8 +1564,11 @@ bool DebugSession::cmd_step(const std::string& dap_cmd, bool instruction_granula
 }
 
 bool DebugSession::cmd_backtrace() {
-  if (!paused_) {
+  if (!is_paused()) {
     log("No stack (target is running).", MsgLevel::Warn);
+    return false;
+  }
+  if (!ensure_paused_frames()) {
     return false;
   }
   if (frames_.empty()) {
@@ -1538,7 +1586,14 @@ bool DebugSession::cmd_backtrace() {
 }
 
 bool DebugSession::cmd_frame(const std::string& raw_arg) {
-  if (!paused_ || frames_.empty()) {
+  if (!is_paused()) {
+    log("No stack frames available.", MsgLevel::Warn);
+    return false;
+  }
+  if (!ensure_paused_frames()) {
+    return false;
+  }
+  if (frames_.empty()) {
     log("No stack frames available.", MsgLevel::Warn);
     return false;
   }
@@ -1582,8 +1637,15 @@ bool DebugSession::cmd_frame(const std::string& raw_arg) {
 }
 
 bool DebugSession::print_scopes_filtered(const std::string& filter_scope) {
+  if (!is_paused()) {
+    log("No selected paused frame.", MsgLevel::Warn);
+    return false;
+  }
+  if (!ensure_paused_frames()) {
+    return false;
+  }
   const FrameInfo* fr = current_frame();
-  if (!paused_ || !fr) {
+  if (!fr) {
     log("No selected paused frame.", MsgLevel::Warn);
     return false;
   }
@@ -1726,7 +1788,8 @@ bool DebugSession::cmd_info(const std::string& raw_arg) {
     log("  Id   Target", MsgLevel::Info);
     for (const auto& t : threads_) {
       std::string star = (t.id == active_thread_id_) ? "*" : " ";
-      std::string note = (t.id != 1) ? " [parked await]" : (paused_ ? " [stopped]" : " [running]");
+      std::string note =
+          (t.id != 1) ? " [parked await]" : (is_paused() ? " [stopped]" : " [running]");
       log(star + " " + std::to_string(t.id) + "    " + t.name + note,
           t.id != 1 ? MsgLevel::Accent : MsgLevel::Normal);
     }
@@ -1745,7 +1808,10 @@ bool DebugSession::cmd_print(const std::string& raw_expr) {
   nlohmann::json resp;
   std::string err;
   bool sent = false;
-  if (paused_) {
+  if (is_paused()) {
+    if (!ensure_paused_frames()) {
+      return false;
+    }
     const FrameInfo* fr = current_frame();
     if (!fr) {
       log("No frame selected.", MsgLevel::Warn);
@@ -1806,8 +1872,15 @@ bool DebugSession::cmd_set_var(const std::string& raw_arg) {
     log("Usage: set <name> = <literal>", MsgLevel::Warn);
     return false;
   }
+  if (!is_paused()) {
+    log("No paused frame to edit.", MsgLevel::Warn);
+    return false;
+  }
+  if (!ensure_paused_frames()) {
+    return false;
+  }
   const FrameInfo* fr = current_frame();
-  if (!paused_ || !fr) {
+  if (!fr) {
     log("No paused frame to edit.", MsgLevel::Warn);
     return false;
   }
@@ -1859,6 +1932,9 @@ bool DebugSession::cmd_set_var(const std::string& raw_arg) {
 }
 
 bool DebugSession::cmd_list(const std::string& raw_arg) {
+  if (is_paused() && stop_state_stale_) {
+    (void)ensure_paused_frames();
+  }
   std::string arg = trim_copy(raw_arg);
   std::string path = current_file_;
   const FrameInfo* cur = current_frame();
@@ -1898,7 +1974,7 @@ bool DebugSession::cmd_list(const std::string& raw_arg) {
 
   std::string target_bp_key = canonical_bp_key(path);
   bool cur_matches =
-      (paused_ && cur && !cur->path.empty() && canonical_bp_key(to_mudlib_path(cur->path)) == target_bp_key);
+      (is_paused() && cur && !cur->path.empty() && canonical_bp_key(to_mudlib_path(cur->path)) == target_bp_key);
   int const cur_line = (cur_matches && cur) ? cur->line : 0;
   int const src_ref = (cur_matches && cur) ? cur->source_ref : 0;
   if (!has_explicit_center) {
@@ -1945,8 +2021,11 @@ bool DebugSession::cmd_thread(const std::string& raw_arg) {
     log("Usage: thread <id>", MsgLevel::Warn);
     return false;
   }
-  if (!paused_) {
+  if (!is_paused()) {
     log("Threads can only be switched while paused.", MsgLevel::Warn);
+    return false;
+  }
+  if (!ensure_paused_frames()) {
     return false;
   }
   if (threads_.empty() && !refresh_threads()) {
@@ -1988,7 +2067,14 @@ bool DebugSession::cmd_thread(const std::string& raw_arg) {
 }
 
 bool DebugSession::cmd_disassemble(const std::string& raw_arg) {
-  if (!paused_ || !current_frame()) {
+  if (!is_paused()) {
+    log("Disassembly requires a paused frame.", MsgLevel::Warn);
+    return false;
+  }
+  if (!ensure_paused_frames()) {
+    return false;
+  }
+  if (!current_frame()) {
     log("Disassembly requires a paused frame.", MsgLevel::Warn);
     return false;
   }
@@ -2209,7 +2295,9 @@ bool DebugSession::cmd_wait(const std::string& raw_arg) {
     }
     ms = std::max(100, static_cast<int>(secs * 1000.0));
   }
-  if (paused_) return true;
+  if (is_paused()) {
+    return ensure_paused_frames();
+  }
   std::string stop_err;
   if (!wait_for_stop(ms, &stop_err)) {
     if (stop_err == "Interrupted") {
@@ -2238,7 +2326,7 @@ bool DebugSession::cmd_help(const std::string& /*topic*/) {
 }
 
 bool DebugSession::pause_target() {
-  if (paused_) {
+  if (is_paused()) {
     log("Target is already paused.", MsgLevel::Info);
     return true;
   }
@@ -2257,10 +2345,15 @@ bool DebugSession::pause_target() {
 
 void DebugSession::set_layout(LayoutMode mode) {
   layout_ = mode;
+  bool hydrated = true;
+  if (mode != LayoutMode::None && is_paused()) {
+    hydrated = ensure_paused_frames();
+  }
   if (eager_source_fetch_ && (mode == LayoutMode::Src || mode == LayoutMode::Split)) {
     set_eager_source_fetch(true);
   }
-  if ((mode == LayoutMode::Split || mode == LayoutMode::Asm) && paused_ && disasm_.empty()) {
+  if ((mode == LayoutMode::Split || mode == LayoutMode::Asm) && is_paused() && hydrated &&
+      disasm_.empty()) {
     std::string err;
     (void)refresh_disasm(16, false, err);
   }
@@ -2278,7 +2371,7 @@ bool DebugSession::dispatch_exec_cmd(const std::string& verb, const std::string&
   if (verb == "c" || verb == "continue") {
     last_repeatable_cmd_ = verb;
     clear_repeat = false;
-    if (!paused_) {
+    if (!is_paused()) {
       log("Target is already running.", MsgLevel::Warn);
       return false;
     }
@@ -2288,10 +2381,8 @@ bool DebugSession::dispatch_exec_cmd(const std::string& verb, const std::string&
       log("continue failed: " + dap_err_msg(resp, err), MsgLevel::Error);
       return false;
     }
-    paused_ = false;
-    active_thread_id_ = 1;
-    frames_.clear();
-    disasm_.clear();
+    clear_paused_state();
+    state_ = SessionState::kRunning;
     log("Continuing.", MsgLevel::Info);
     return true;
   }
