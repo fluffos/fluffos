@@ -6197,11 +6197,12 @@ TEST_F(DebuggerTest, FastReconnectPreemptsDrainingCloseClient) {
   char c1_buf[512];
   std::string c1_bytes;
   for (int i = 0; i < 50; ++i) {
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(c1, &rfds);
-    struct timeval tv{0, 20000};
-    if (select(c1 + 1, &rfds, nullptr, nullptr, &tv) <= 0) break;
+    struct pollfd pfd{c1, POLLIN, 0};
+    int pr = 0;
+    do {
+      pr = poll(&pfd, 1, 20);
+    } while (pr < 0 && errno == EINTR);
+    if (pr <= 0) break;
     ssize_t const n = recv(c1, c1_buf, sizeof(c1_buf), 0);
     if (n <= 0) break;
     c1_bytes.append(c1_buf, static_cast<size_t>(n));
@@ -6215,6 +6216,165 @@ TEST_F(DebuggerTest, FastReconnectPreemptsDrainingCloseClient) {
     if (!s.is_attached()) usleep(1000);
   }
   EXPECT_TRUE(s.is_attached());
+}
+
+TEST_F(DebuggerTest, UnauthenticatedDrainingClosePreemptRejectsReconnectingPeer) {
+  auto& s = dbg::g_session;
+  ASSERT_TRUE(dbg::transport_init({0, "127.0.0.1", true}));
+
+  evutil_socket_t c1 = -1;
+  evutil_socket_t c2 = -1;
+  DEFER {
+    dbg::detach_client(true);
+    dbg::transport_shutdown();
+    if (c1 != -1) evutil_closesocket(c1);
+    if (c2 != -1) evutil_closesocket(c2);
+    s.bad_token_by_ip.clear();
+    s.outq.clear();
+  };
+  ASSERT_FALSE(s.listeners.empty());
+
+  evutil_socket_t const lfd = evconnlistener_get_fd(s.listeners[0]);
+  ASSERT_GE(lfd, 0);
+  struct sockaddr_in sin{};
+  socklen_t slen = sizeof(sin);
+  ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
+
+  struct sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = sin.sin_port;
+  dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+  c1 = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(c1, 0);
+  ASSERT_EQ(connect(c1, reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst)), 0);
+  for (int i = 0; i < 50 && !s.client; ++i) {
+    dbg::transport_pump();
+    if (!s.client) usleep(1000);
+  }
+  ASSERT_NE(s.client, nullptr);
+  ASSERT_EQ(s.conn_state, dbg::ClientConnState::kAuthenticating);
+  ASSERT_FALSE(s.was_authed_session);
+
+  // Hold bev1 in kDrainingClose from an unauthenticated disconnect so bad_token_by_ip
+  // has not been recorded yet when client 2 connects from the same loopback IP.
+  ASSERT_EQ(bufferevent_disable(s.client, EV_WRITE), 0);
+  dbg::dispatch_message(R"({"type":"request","seq":1,"command":"disconnect"})");
+  ASSERT_EQ(s.conn_state, dbg::ClientConnState::kDrainingClose);
+  ASSERT_TRUE(s.bad_token_by_ip.empty());
+
+  c2 = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(c2, 0);
+  ASSERT_EQ(connect(c2, reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst)), 0);
+  for (int i = 0; i < 50 && s.conn_state == dbg::ClientConnState::kDrainingClose; ++i) {
+    dbg::transport_pump();
+    if (s.conn_state == dbg::ClientConnState::kDrainingClose) usleep(1000);
+  }
+  EXPECT_EQ(s.client, nullptr);
+  EXPECT_EQ(s.bad_token_by_ip.count("127.0.0.1"), 1u);
+
+  struct pollfd pfd{c2, POLLIN | POLLHUP, 0};
+  int pr = 0;
+  do {
+    pr = poll(&pfd, 1, 100);
+  } while (pr < 0 && errno == EINTR);
+  EXPECT_GT(pr, 0);
+  char buf[32];
+  ssize_t const n = recv(c2, buf, sizeof(buf), 0);
+  EXPECT_LE(n, 0);
+}
+
+TEST_F(DebuggerTest, EnterStoppedClearsPauseArmedFlag) {
+  auto& s = dbg::g_session;
+  ASSERT_TRUE(dbg::transport_init({0, "127.0.0.1", true}));
+
+  evutil_socket_t c1 = -1;
+  DEFER {
+    dbg::detach_client(true);
+    dbg::transport_shutdown();
+    if (c1 != -1) evutil_closesocket(c1);
+    s.bad_token_by_ip.clear();
+    s.outq.clear();
+  };
+  ASSERT_FALSE(s.listeners.empty());
+
+  evutil_socket_t const lfd = evconnlistener_get_fd(s.listeners[0]);
+  ASSERT_GE(lfd, 0);
+  struct sockaddr_in sin{};
+  socklen_t slen = sizeof(sin);
+  ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
+
+  struct sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = sin.sin_port;
+  dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+  auto send_frame = [](evutil_socket_t fd, const std::string& json_body) {
+    std::string const wire =
+        "Content-Length: " + std::to_string(json_body.size()) + "\r\n\r\n" + json_body;
+    size_t sent = 0;
+    while (sent < wire.size()) {
+      ssize_t const n = send(fd, wire.data() + sent, wire.size() - sent, 0);
+      ASSERT_GT(n, 0);
+      sent += static_cast<size_t>(n);
+    }
+  };
+
+  c1 = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(c1, 0);
+  ASSERT_EQ(connect(c1, reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst)), 0);
+  for (int i = 0; i < 50 && !s.client; ++i) {
+    dbg::transport_pump();
+    if (!s.client) usleep(1000);
+  }
+  ASSERT_NE(s.client, nullptr);
+
+  send_frame(c1, R"({"type":"request","seq":1,"command":"attach","arguments":{}})");
+  for (int i = 0; i < 50 && !s.is_attached(); ++i) {
+    dbg::transport_pump();
+    if (!s.is_attached()) usleep(1000);
+  }
+  ASSERT_TRUE(s.is_attached());
+
+  dbg::dispatch_message(R"({"type":"request","seq":2,"command":"pause","arguments":{"threadId":1}})");
+  ASSERT_TRUE(s.is_pause_armed());
+  ASSERT_NE(g_lpc_debug_flags & LPC_DEBUG_PAUSE_ARMED, 0u);
+
+  struct ProbeCtx {
+    evutil_socket_t fd = -1;
+    bool ran = false;
+    bool was_stopped = false;
+    bool pause_armed_while_stopped = true;
+    uint32_t flags_while_stopped = 0;
+  } ctx{c1};
+
+  auto on_probe = [](evutil_socket_t /*fd*/, short /*what*/, void* arg) {
+    auto* p = static_cast<ProbeCtx*>(arg);
+    p->ran = true;
+    p->was_stopped = dbg::g_session.is_stopped();
+    p->pause_armed_while_stopped = dbg::g_session.is_pause_armed();
+    p->flags_while_stopped = g_lpc_debug_flags;
+    std::string const body = R"({"type":"request","seq":3,"command":"continue","arguments":{"threadId":1}})";
+    std::string const wire = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    size_t sent = 0;
+    while (sent < wire.size()) {
+      ssize_t const n = send(p->fd, wire.data() + sent, wire.size() - sent, 0);
+      if (n <= 0) break;
+      sent += static_cast<size_t>(n);
+    }
+  };
+  struct timeval tv{0, 0};
+  ASSERT_EQ(event_base_once(s.base, -1, EV_TIMEOUT, on_probe, &ctx, &tv), 0);
+
+  dbg::enter_stopped("pause", nullptr, nullptr, nullptr);
+
+  EXPECT_TRUE(ctx.ran);
+  EXPECT_TRUE(ctx.was_stopped);
+  EXPECT_FALSE(ctx.pause_armed_while_stopped);
+  EXPECT_EQ(ctx.flags_while_stopped & LPC_DEBUG_PAUSE_ARMED, 0u);
+  EXPECT_NE(ctx.flags_while_stopped & LPC_DEBUG_ATTACHED, 0u);
+  EXPECT_EQ(s.run_state, dbg::RunState::kRunning);
+  EXPECT_EQ(g_lpc_debug_flags & LPC_DEBUG_PAUSE_ARMED, 0u);
 }
 #endif
 

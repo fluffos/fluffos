@@ -683,7 +683,7 @@ vm::Value check_all_blocks(int flag) {
     /* now do a mark and sweep check to see what should be alloc'd */
     for (const auto& user : users()) {
       DO_MARK(user, TAG_INTERACTIVE);
-      if (user->phase != ConnPhase::PreLogon && user->ob) {
+      if (user->phase != ConnPhase::PreLogon && user->ob && user->ob->interactive == user) {
         user->ob->extra_ref++;
       }
 

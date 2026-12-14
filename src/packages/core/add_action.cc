@@ -398,6 +398,7 @@ static int user_parser(char* buff) {
     }
   }
 
+  vm::Value verb_guard;
   ActiveCommandFrameScope cmd_scope(command_giver);
   for (s = command_giver->sent; s; s = s->next) {
     /* Verbs are shared strings, so their length is counted: no scan, and no
@@ -449,6 +450,7 @@ static int user_parser(char* buff) {
      */
     object_t* const action_ob = s->ob;
     vm::Value action_ob_guard = vm::Value::addref(action_ob);
+    verb_guard = (s->verb && s->verb[0]) ? vm::Value::str_shared(s->verb) : vm::Value();
 
     if (!(s->flags & V_FUNCTION) && s->function.s[0] == APPLY___INIT_SPECIAL_CHAR) {
       error("Illegal function name.\n");
@@ -544,7 +546,7 @@ static int user_parser(char* buff) {
           error(
               "Illegal to move or destruct an object (/%s) defining actions "
               "from a verb function(%s) in object(/%s) which returns zero.\n",
-              cmd_scope.frame.illegal_obname.c_str(), user_verb,
+              cmd_scope.frame.illegal_obname.c_str(), verb_buff,
               (action_ob && action_ob->obname) ? action_ob->obname : "<none>");
           break;
       }

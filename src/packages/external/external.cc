@@ -526,8 +526,9 @@ void arm_pipe_reader(ExternalHandle* h, int id, int stream, evutil_socket_t fd) 
     h->err_fd = fd;
     h->err_state = PipeReadState::Reading;
   }
-  if (event_add(ev, nullptr) != 0) {
+  if (!ev || event_add(ev, nullptr) != 0) {
     debug_message("external: event_add(pipe reader) failed.\n");
+    close_pipe_reader(h, stream);
   }
 }
 

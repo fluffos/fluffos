@@ -102,6 +102,8 @@ static void settle_call_out_promise(pending_call_t* cop, svalue_t* value, int re
 }
 
 static void free_called_call(pending_call_t* cop) {
+  DEBUG_CHECK(cop->state == CallOutState::Freed,
+              "free_called_call: double free of call_out\n");
   settle_call_out_promise(cop, nullptr, 1);
   switch (cop->kind) {
     case CallOutKind::StringApply:
@@ -275,6 +277,8 @@ LPC_INT new_call_out(object_t* ob, svalue_t* fun, std::chrono::milliseconds dela
  * be living objects.
  */
 void call_out(pending_call_t* cop) {
+  DEBUG_CHECK(cop->state != CallOutState::Scheduled,
+              "call_out: expected Scheduled state\n");
   current_interactive = nullptr;
 
   object_t *ob, *new_command_giver;

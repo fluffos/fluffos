@@ -741,11 +741,22 @@ async function testWsStateMachines(wsPort, wssInfo, driverPid) {
       wsA.sendText(
         'eval for (int i = 0; i < 40; i++) write(sprintf("%\'-\'100000s", "")); ' +
         'write("|DRAIN_END|\\n"); destruct(this_player()); return 0\n');
-      await sleep(400);
+      const drainDeadline = Date.now() + 10000;
+      for (;;) {
+        const uc = await evalWs(
+          wsPort,
+          'eval write(sprintf("|UC=%d|", sizeof(users()))); return 0',
+          '|UC=', 15000);
+        if (uc.includes('|UC=1|')) break;
+        if (Date.now() > drainDeadline) {
+          return record(name, false, 'wsA did not enter Draining: ' + uc.slice(-200));
+        }
+        await sleep(25);
+      }
       wsA.sendBinary(Buffer.from('bin_during_drain'));
-      await sleep(100);
+      await sleep(50);
       wsA.sendText('look\n');
-      await sleep(100);
+      await sleep(50);
       wsA.sock.resume();
       await waitFor(
         () => wsA.closed && wsA.raw.includes(Buffer.from('|DRAIN_END|')),
@@ -1220,16 +1231,21 @@ async function testTlsLifecycleAndPreLogon(wsPort, tlsPort) {
 
     // 2. Pre-handshake EOF fires net:tls "error" once.
     rawPre.sock.end();
-    await sleep(250);
+    const preErrDeadline = Date.now() + 10000;
+    let errOut = '';
+    for (;;) {
+      errOut = await evalWs(
+        wsPort,
+        'eval write("|OUT=" + load_object("/data/e2e_tls_probe")->query_outcomes() + "|"); return 0',
+        '|OUT=', 15000);
+      if (errOut.includes('|OUT=error::|')) break;
+      if (Date.now() > preErrDeadline) {
+        return record(name, false, 'pre-handshake EOF net:tls mismatch: ' + errOut.slice(-200));
+      }
+      await sleep(25);
+    }
     rawPre.destroy();
     rawPre = null;
-    const errOut = await evalWs(
-      wsPort,
-      'eval write("|OUT=" + load_object("/data/e2e_tls_probe")->query_outcomes() + "|"); return 0',
-      '|OUT=', 15000);
-    if (!errOut.includes('|OUT=error::|')) {
-      return record(name, false, 'pre-handshake EOF net:tls mismatch: ' + errOut.slice(-200));
-    }
 
     // 3. Completed TLS handshake fires "ok"; post-handshake SSL error does NOT fire duplicate "error".
     await evalWs(
@@ -1286,7 +1302,18 @@ async function testTlsLifecycleAndPreLogon(wsPort, tlsPort) {
     relayClient.unpipe(relayUpstream);
     relayUpstream.unpipe(relayClient);
     relayUpstream.write(Buffer.from([0x17, 0x03, 0x03, 0x00, 0x05, 0xde, 0xad, 0xbe, 0xef, 0x00]));
-    await sleep(250);
+    const tlsErrCloseDeadline = Date.now() + 10000;
+    for (;;) {
+      const uc = await evalWs(
+        wsPort,
+        'eval write(sprintf("|UC=%d|", load_object("/data/e2e_tls_probe")->user_count())); return 0',
+        '|UC=', 15000);
+      if (uc.includes('|UC=1|')) break;
+      if (Date.now() > tlsErrCloseDeadline) {
+        return record(name, false, 'corrupt TLS record did not close session: ' + uc.slice(-200));
+      }
+      await sleep(25);
+    }
     tlsSock.destroy();
     relayClient.destroy();
     relayUpstream.destroy();
@@ -1614,7 +1641,7 @@ async function main() {
 const watchdog = setTimeout(() => {
   console.error('e2e-live: global timeout');
   process.exit(2);
-}, 180000);
+}, 240000);
 watchdog.unref();
 
 main().catch((e) => {

@@ -2702,14 +2702,13 @@ vm::Value f_hook_proceed(vm::EfunArgs& f, std::optional<array_t*> replacement_ar
                            std::chrono::steady_clock::now() - body_t0)
                            .count();
     }
-    svalue_t caught = catch_value;
+    vm::Value caught = vm::Value::owned(catch_value);
     catch_value = const1;
     restore_context(&econ);
     pop_context(&econ);
     eval_note_caught_error();
     frame->phase = AroundPhase::Raised;
-    frame->body_error = caught.type == T_STRING ? caught.u.string : "";
-    free_svalue(&caught, "hook_proceed: body error");
+    frame->body_error = caught.is(T_STRING) ? caught->u.string : "";
     std::string const& msg = frame->body_error;
     error("%s", msg.empty() ? "hook_proceed: the hooked function raised an error.\n"
                             : msg.c_str() + (msg[0] == '*' ? 1 : 0));
