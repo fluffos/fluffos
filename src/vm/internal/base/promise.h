@@ -337,31 +337,15 @@ struct lpc_coroutine_t {
    * to the global counter on resume; see g_coroutine_temp_base. */
   int temporaries;
 #endif
-  /* True from the moment a settle hands this coroutine to the microtask queue
-   * until the delivery consumes it. Ownership has moved to the queue by then,
-   * so destruct-time abandonment must leave it alone -- freeing it would
-   * strand the queued delivery. Kept as a flag rather than derived by
-   * scanning the queue, because that scan made every destruct_object() in the
-   * driver cost O(pending deliveries). */
-  bool queued;
-  /* Set when destruct-time abandonment found this frame already handed to the
-   * microtask queue (so it could not be freed there) and the delivery will
-   * abandon it on arrival. The frame is dead from that moment: it can never
-   * resume, so async_info() must not list it and it must not hold one of the
-   * `max suspended async functions` slots against live frames -- otherwise a
-   * burst of destructs both reports phantom suspensions and can push a
-   * perfectly ordinary `await` over the ceiling until the next drain.
-   * Implies `queued`: a frame that is NOT queued is freed outright at
-   * destruct rather than marked. */
-  bool abandoned;
-  /* Mirrors membership of g_live_coroutines, maintained at the same two
-   * points. Lets suspended_coroutine_count() answer "is this one still
-   * registered?" without a map lookup -- it runs on the await path, where
-   * its own comment promised O(1) while two .count() calls made it
-   * O(log n). */
-  bool registered;
+  enum class CoroState : uint8_t { Parked, Queued, AbandonedQueued, Resuming, Freeing, Freed };
+  CoroState state;
+  /* Non-null once abandoned by object destruction, recompile_object(), or
+   * replace_program() so resume_coroutine() rejects with the exact reason. */
+  const char* abandon_reason;
   std::vector<lpc_coroutine_acatch_t> markers; /* outermost first */
 };
+
+using CoroState = lpc_coroutine_t::CoroState;
 
 /* Run an async function body whose call frame (FRAME_ASYNC) is already set
  * up and whose args/locals are on the stack. Pushes the result promise on
@@ -381,6 +365,8 @@ void free_coroutine_orphan(lpc_coroutine_t* coro);
  * frame's promise; without it a frame awaiting a promise that never settles
  * stays suspended forever. */
 void abandon_coroutines_of_object(struct object_t* ob);
+/* Abandon every frame parked inside `ob` after replace_programs() swaps its program. */
+void abandon_coroutines_on_replace_program(struct object_t* ob);
 
 /* One mapping per live suspended coroutine, oldest first (async_info()). */
 struct array_t* build_async_info();

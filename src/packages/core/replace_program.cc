@@ -50,6 +50,9 @@ int replace_program_pending(object_t* ob) {
  * and is left alone.
  */
 void cancel_pending_replace_program(object_t* ob) {
+  if (!obj_list_replace) {
+    return;
+  }
   replace_ob_t **prev = &obj_list_replace, *r;
 
   while ((r = *prev)) {
@@ -62,23 +65,34 @@ void cancel_pending_replace_program(object_t* ob) {
   }
 }
 
+void clear_pending_replace_programs(void) {
+  replace_ob_t* r;
+  while ((r = obj_list_replace) != nullptr) {
+    obj_list_replace = r->next;
+    FREE((char*)r);
+  }
+}
+
 void replace_programs() {
-  replace_ob_t *r_ob, *r_next;
   int i, num_fewer, offset;
   svalue_t* svp;
+  std::vector<vm::Value> replaced_obs;
 
   debug(d_flag, ("start of replace_programs"));
 
-  for (r_ob = obj_list_replace; r_ob; r_ob = r_next) {
+  while (obj_list_replace != nullptr) {
+    replace_ob_t* r_ob = obj_list_replace;
+    obj_list_replace = r_ob->next;
+    object_t* ob = r_ob->ob;
     program_t* old_prog;
 
-    num_fewer = r_ob->ob->prog->num_variables_total - r_ob->new_prog->num_variables_total;
+    num_fewer = ob->prog->num_variables_total - r_ob->new_prog->num_variables_total;
 
     debug(d_flag, "%d less variables\n", num_fewer);
 
     tot_alloc_object_size -= num_fewer * sizeof(svalue_t[1]);
     if ((offset = r_ob->var_offset)) {
-      svp = r_ob->ob->variables;
+      svp = ob->variables;
       /* move our variables up to the top */
       for (i = 0; i < r_ob->new_prog->num_variables_total; i++) {
         free_svalue(svp, "replace_programs");
@@ -93,28 +107,46 @@ void replace_programs() {
       }
     } else {
       /* We just need to remove the last num_fewer variables */
-      svp = &r_ob->ob->variables[r_ob->new_prog->num_variables_total];
+      svp = &ob->variables[r_ob->new_prog->num_variables_total];
       for (i = 0; i < num_fewer; i++) {
         free_svalue(svp, "replace_programs");
         *svp++ = const0u;
       }
     }
 
-    if (r_ob->ob->replaced_program) {
-      FREE_MSTR(r_ob->ob->replaced_program);
-      r_ob->ob->replaced_program = nullptr;
+    if (ob->replaced_program) {
+      FREE_MSTR(ob->replaced_program);
+      ob->replaced_program = nullptr;
     }
-    r_ob->ob->replaced_program = string_copy(r_ob->new_prog->filename, "replace_programs");
+    ob->replaced_program = string_copy(r_ob->new_prog->filename, "replace_programs");
 
     reference_prog(r_ob->new_prog, "replace_programs");
-    old_prog = r_ob->ob->prog;
-    r_ob->ob->prog = r_ob->new_prog;
-    r_next = r_ob->next;
+    old_prog = ob->prog;
+    ob->prog = r_ob->new_prog;
+    ob->prog_generation++;
+    if (function_exists(APPLY_CLEAN_UP, ob, 1)) {
+      ob->flags |= O_WILL_CLEAN_UP;
+    } else {
+      ob->flags &= ~O_WILL_CLEAN_UP;
+    }
+    if (function_exists(APPLY_RESET, ob, 1)) {
+      ob->flags |= O_WILL_RESET;
+    } else {
+      ob->flags &= ~O_WILL_RESET;
+    }
+#ifdef NO_ADD_ACTION
+    if (function_exists(APPLY_CATCH_TELL, ob, 1) ||
+        function_exists(APPLY_RECEIVE_MESSAGE, ob, 1)) {
+      ob->flags |= O_LISTENER;
+    } else {
+      ob->flags &= ~O_LISTENER;
+    }
+#endif
     free_prog(&old_prog);
 
     debug(d_flag, ("program freed."));
 #ifndef NO_SHADOWS
-    if (r_ob->ob->shadowing) {
+    if (ob->shadowing) {
       /*
        * The master couldn't decide if it's a legal shadowing before
        * the program was actually replaced. It is possible that the
@@ -127,17 +159,25 @@ void replace_programs() {
        * to use replace_program() in shadows is hardly worth this
        * effort. Thus, we simply stop the shadowing.
        */
-      r_ob->ob->shadowing->shadowed = r_ob->ob->shadowed;
-      if (r_ob->ob->shadowed) {
-        r_ob->ob->shadowed->shadowing = r_ob->ob->shadowing;
-        r_ob->ob->shadowed = nullptr;
+      ob->shadowing->shadowed = ob->shadowed;
+      if (ob->shadowed) {
+        ob->shadowed->shadowing = ob->shadowing;
+        ob->shadowed = nullptr;
       }
-      r_ob->ob->shadowing = nullptr;
+      ob->shadowing = nullptr;
     }
 #endif
     FREE((char*)r_ob);
+    replaced_obs.push_back(vm::Value::addref(ob));
   }
-  obj_list_replace = (replace_ob_t*)nullptr;
+  for (auto& v : replaced_obs) {
+    if (v.type() == T_OBJECT) {
+      object_t* ob = v.get()->u.ob;
+      if (ob && !(ob->flags & O_DESTRUCTED)) {
+        abandon_coroutines_on_replace_program(ob);
+      }
+    }
+  }
   debug(d_flag, ("end of replace_programs"));
 }
 
@@ -497,8 +537,8 @@ void f_replace_program(vm::EfunArgs&, vm::StringArg program) {
 
   debug(d_flag, ("replace_program called"));
 
-  if (!current_object) {
-    error("replace_program called with no current object\n");
+  if (!current_object || (current_object->flags & O_DESTRUCTED)) {
+    error("replace_program called with no live current object\n");
   }
   if (current_object == simul_efun_ob) {
     error("replace_program on simul_efun object\n");
@@ -507,6 +547,7 @@ void f_replace_program(vm::EfunArgs&, vm::StringArg program) {
   if (current_object->prog->func_ref) {
     debug_message("%s: cannot replace a program with function references, ignored.\n",
                   current_object->prog->filename);
+    return;
   }
 
   name_len = program.size();

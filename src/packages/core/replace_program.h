@@ -3,6 +3,7 @@
 
 int replace_program_pending(object_t*);
 void cancel_pending_replace_program(object_t*);
+void clear_pending_replace_programs(void);
 void replace_programs(void);
 
 typedef struct replace_ob_s {

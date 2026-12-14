@@ -202,10 +202,13 @@ void look_for_objects_to_swap() {
       int ready_for_clean_up = 0;
 
       if (ob->flags & O_DESTRUCTED) {
-        if (last_good_ob->flags & O_DESTRUCTED) {
-          ob = obj_list; /* restart */
-        } else {
+        if (last_good_ob && !(last_good_ob->flags & O_DESTRUCTED)) {
           ob = (object_t*)last_good_ob;
+        } else {
+          ob = obj_list; /* restart */
+          if (!ob) {
+            break;
+          }
         }
       }
       next_ob = ob->next_all;
@@ -217,11 +220,10 @@ void look_for_objects_to_swap() {
       if (ob->next_cleanup > 0) {
         if (g_current_gametick >= ob->next_cleanup) {
           ready_for_clean_up = 1;
-          /* one-shot: after the deadline fires, revert to the idle rule */
-          ob->next_cleanup = 0;
         }
-      } else if (gametick_to_time(g_current_gametick - ob->time_of_ref) >=
-                 std::chrono::seconds(time_to_clean_up)) {
+      } else if (time_to_clean_up > 0 &&
+                 gametick_to_time(g_current_gametick - ob->time_of_ref) >=
+                     std::chrono::seconds(time_to_clean_up)) {
         ready_for_clean_up = 1;
       }
       if (!CONFIG_INT(__RC_NO_RESETS__) && !CONFIG_INT(__RC_LAZY_RESETS__)) {
@@ -250,6 +252,10 @@ void look_for_objects_to_swap() {
 
         if (ready_for_clean_up && (ob->flags & O_WILL_CLEAN_UP)) {
           int const save_reset_state = ob->flags & O_RESET_STATE;
+          if (ob->next_cleanup > 0 && g_current_gametick >= ob->next_cleanup) {
+            /* one-shot: after the deadline fires, revert to the idle rule */
+            ob->next_cleanup = 0;
+          }
 
           /*
            * Set O_RESET_STATE during the apply so LAZY_RESETS' try_reset()
@@ -280,8 +286,13 @@ void look_for_objects_to_swap() {
           push_number(ob->flags & (O_CLONE) ? 0 : ob->prog->ref);
           set_eval(max_eval_cost);
           auto* svp = safe_apply(APPLY_CLEAN_UP, ob, 1, ORIGIN_DRIVER);
+          if (ob->flags & O_DESTRUCTED) {
+            continue;
+          }
           if (!svp || (svp->type == T_NUMBER && svp->u.number == 0)) {
-            ob->flags &= ~O_WILL_CLEAN_UP;
+            if (ob->next_cleanup == 0) {
+              ob->flags &= ~O_WILL_CLEAN_UP;
+            }
           }
           ob->flags = (ob->flags & ~O_RESET_STATE) | save_reset_state;
         }
