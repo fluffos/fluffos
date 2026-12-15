@@ -700,7 +700,7 @@ vm::Value f_get_char(vm::EfunArgs& f, vm::Arg fun) {
 
 #ifdef F_IN_INPUT
 vm::Value f_in_input(vm::EfunArgs&, object_t* ob) {
-  int i = ob->interactive && ob->interactive->input_to;
+  int i = ob->interactive && ob->interactive->input_owner != InputOwner::None;
   return i != 0;
 }
 
@@ -2366,6 +2366,12 @@ vm::Value f_shadow(vm::EfunArgs&, object_t* ob, LPC_INT flag) {
     if (current_object->flags & O_DESTRUCTED) {
       return 0;
     }
+    object_t* base = ob;
+#ifndef NO_SHADOWS
+    while (base->shadowing) {
+      base = base->shadowing;
+    }
+#endif
     /*
      * The shadow is entered first in the chain.
      */
@@ -2374,6 +2380,9 @@ vm::Value f_shadow(vm::EfunArgs&, object_t* ob, LPC_INT flag) {
     }
     current_object->shadowing = ob;
     ob->shadowed = current_object;
+    if (base->interactive) {
+      comm_reset_apply_cache(base->interactive);
+    }
     return vm::Value::object(ob);
   }
   return 0;
@@ -2912,15 +2921,25 @@ vm::Value f_users(vm::EfunArgs&) {
   include_hidden = (current_object->flags & O_HIDDEN) || (valid_hide(current_object));
 #endif
 
-  auto total = users_num(include_hidden);
-  array_t* ret = allocate_empty_array(total);
+  int total = 0;
+  for (const auto* user : users()) {
+    if (user->phase != ConnPhase::Attached || !user->ob || (user->ob->flags & O_DESTRUCTED)) {
+      continue;
+    }
+    if (!include_hidden && (user->ob->flags & O_HIDDEN) != 0) {
+      continue;
+    }
+    total++;
+  }
 
+  array_t* ret = allocate_empty_array(total);
   int i = 0;
-  for (auto* user : users()) {
-    if (!include_hidden) {
-      if ((user->ob->flags & O_HIDDEN) != 0) {
-        continue;
-      }
+  for (const auto* user : users()) {
+    if (user->phase != ConnPhase::Attached || !user->ob || (user->ob->flags & O_DESTRUCTED)) {
+      continue;
+    }
+    if (!include_hidden && (user->ob->flags & O_HIDDEN) != 0) {
+      continue;
     }
 
     DEBUG_CHECK(i >= total, "Driver BUG: f_users()");
@@ -3160,6 +3179,10 @@ void f_set_reset(vm::EfunArgs&, object_t* ob, std::optional<LPC_INT> seconds) {
     ob->next_reset =
         g_current_gametick + time_to_next_gametick(std::chrono::seconds(
                                  time_to_reset / 2 + random_number(time_to_reset / 2)));
+  }
+  ob->flags &= ~O_RESET_STATE;
+  if (!(ob->flags & O_DESTRUCTED) && function_exists(APPLY_RESET, ob, 1)) {
+    ob->flags |= O_WILL_RESET;
   }
 }
 #endif

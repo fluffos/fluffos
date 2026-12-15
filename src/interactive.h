@@ -26,13 +26,13 @@
  * connection, so it only ever repeated CLOSING. Now ConnPhase::Closing. */
 #define NOTIFY_FAIL_FUNC 0x0200 /* default_err_mesg is a function pointer  */
 #define USING_TELNET 0x0400   /* they're using telnet, or something that understands telnet codes */
-#define SKIP_COMMAND 0x0800   /* skip current command                    */
+/* 0x0800 was SKIP_COMMAND, now interactive_t::input_buf_state. */
 #define SUPPRESS_GA 0x1000    /* suppress go ahead                       */
 #define USING_LINEMODE 0x2000 /* we've negotiated linemode               */
 #define USING_MXP 0x4000      /* we've negotiated mxp */
 #define USING_ZMP 0x8000      /* we've negotiated zmp */
 #define USING_GMCP 0x10000    /* we've negotiated gmcp */
-#define HANDSHAKE_COMPLETE 0x20000 /* websocket connected */
+/* 0x20000 was HANDSHAKE_COMPLETE (vestigial websocket flag). */
 #define USING_COMPRESS 0x40000     /* we've negotiated compress */
 #define USING_MSP 0x80000          /* we've negotiated msp */
 #define USING_MSDP 0x100000        /* we've negotiated msdp */
@@ -56,6 +56,16 @@
  * conn_closing(ip) before touching it again (see InteractiveScope, comm.h).
  */
 enum class ConnPhase : unsigned char { PreLogon = 0, Attached, Closing };
+
+enum class InputOwner : unsigned char { None = 0, InputTo, GetChar };
+
+enum class InputBufState : unsigned char { Accumulating = 0, SkippingOverlong, SkippingTrailLf };
+
+enum class TlsState : unsigned char { Plain = 0, Accepting, Open, Failed };
+
+enum class LinemodeState : unsigned char { Unsupported = 0, Active, SuspendedForChar, Resuming };
+
+enum class TelnetCompressState : unsigned char { Off = 0, Starting, Active, PeerOnly, Failed };
 
 struct UConverter;
 
@@ -94,6 +104,11 @@ struct interactive_t {
 #endif
   unsigned int iflags; /* interactive flags */
   ConnPhase phase;     /* see ConnPhase */
+  InputOwner input_owner;
+  InputBufState input_buf_state;
+  TlsState tls_state;
+  LinemodeState linemode_state;
+  TelnetCompressState compress_state;
 
   // The byte transport that connects this user to its peer (socket,
   // websocket, or the WASM JS bridge). Owned by this struct; torn down in
@@ -137,5 +152,8 @@ struct interactive_t {
 };
 
 inline bool conn_closing(const interactive_t* ip) { return ip->phase == ConnPhase::Closing; }
+inline bool input_buf_skipping(const interactive_t* ip) {
+  return ip->input_buf_state != InputBufState::Accumulating;
+}
 
 #endif /* INTERACTIVE_H */

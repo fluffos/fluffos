@@ -66,7 +66,7 @@ static void format_telopt_option(unsigned char opt, char* buf, size_t buflen) {
 }
 
 static const telnet_telopt_t my_telopts[] = {{TELNET_TELOPT_TM, TELNET_WILL, TELNET_DO},
-                                             {TELNET_TELOPT_SGA, TELNET_WILL, TELNET_DO},
+                                             {TELNET_TELOPT_SGA, TELNET_WONT, TELNET_DO},
                                              {TELNET_TELOPT_NAWS, TELNET_WILL, TELNET_DO},
                                              {TELNET_TELOPT_LINEMODE, TELNET_WONT, TELNET_DO},
                                              {TELNET_TELOPT_ECHO, TELNET_WILL, TELNET_DO},
@@ -78,6 +78,7 @@ static const telnet_telopt_t my_telopts[] = {{TELNET_TELOPT_TM, TELNET_WILL, TEL
                                              {TELNET_TELOPT_GMCP, TELNET_WILL, TELNET_DO},
                                              {TELNET_TELOPT_CHARSET, TELNET_WILL, TELNET_DO},
                                              {TELNET_TELOPT_MSP, TELNET_WILL, TELNET_DO},
+                                             {TELNET_TELOPT_MXP, TELNET_WONT, TELNET_DO},
                                              {TELNET_TELOPT_BINARY, TELNET_WILL, TELNET_DO},
                                              {TELNET_TELOPT_MSDP, TELNET_WILL, TELNET_DO},
                                              {-1, 0, 0}};
@@ -87,7 +88,7 @@ static const telnet_telopt_t my_telopts[] = {{TELNET_TELOPT_TM, TELNET_WILL, TEL
 // only re-wrap the stream in a second deflate and hide the telnet framing
 // from the ws message-boundary logic.
 static const telnet_telopt_t my_telopts_ws[] = {{TELNET_TELOPT_TM, TELNET_WILL, TELNET_DO},
-                                                {TELNET_TELOPT_SGA, TELNET_WILL, TELNET_DO},
+                                                {TELNET_TELOPT_SGA, TELNET_WONT, TELNET_DO},
                                                 {TELNET_TELOPT_NAWS, TELNET_WILL, TELNET_DO},
                                                 {TELNET_TELOPT_LINEMODE, TELNET_WONT, TELNET_DO},
                                                 {TELNET_TELOPT_ECHO, TELNET_WILL, TELNET_DO},
@@ -99,32 +100,31 @@ static const telnet_telopt_t my_telopts_ws[] = {{TELNET_TELOPT_TM, TELNET_WILL, 
                                                 {TELNET_TELOPT_GMCP, TELNET_WILL, TELNET_DO},
                                                 {TELNET_TELOPT_CHARSET, TELNET_WILL, TELNET_DO},
                                                 {TELNET_TELOPT_MSP, TELNET_WILL, TELNET_DO},
+                                                {TELNET_TELOPT_MXP, TELNET_WONT, TELNET_DO},
                                                 {TELNET_TELOPT_BINARY, TELNET_WILL, TELNET_DO},
                                                 {TELNET_TELOPT_MSDP, TELNET_WILL, TELNET_DO},
                                                 {-1, 0, 0}};
 
-// True only while on_telnet_do() starts outbound MCCP; see TELNET_EV_COMPRESS.
-static bool starting_compress2 = false;
-
 // Telnet event handler
 static void telnet_event_handler(telnet_t* /*telnet*/, telnet_event_t* /*ev*/, void* /*user_data*/);
 
-// The option table libtelnet answers a peer's DO from. It must agree with
+// The option table libtelnet answers a peer's DO/WILL from. It must agree with
 // the config: an option the config disables (`enable gmcp : 0` ...) is
-// listed WONT, so libtelnet refuses a DO for it itself. The static tables
-// offer WILL for all of them, and a DO was answered WILL before the driver
-// was even asked -- after which a release build went on to enable the
-// option anyway. libtelnet keeps the table pointer for the connection's
-// life, so each config combination's table is built once and kept.
+// listed WONT/DONT, so libtelnet refuses it itself. libtelnet keeps the table
+// pointer for the connection's life, so each config combination's table is
+// built once and kept.
 static const telnet_telopt_t* telopts_for(bool self_compressing) {
   struct Gate {
     unsigned char opt;
     int rc;
+    bool us_side;
   };
-  static const Gate gates[] = {{TELNET_TELOPT_GMCP, __RC_ENABLE_GMCP__},
-                               {TELNET_TELOPT_MSDP, __RC_ENABLE_MSDP__},
-                               {TELNET_TELOPT_MSSP, __RC_ENABLE_MSSP__},
-                               {TELNET_TELOPT_ZMP, __RC_ENABLE_ZMP__}};
+  static const Gate gates[] = {{TELNET_TELOPT_GMCP, __RC_ENABLE_GMCP__, true},
+                               {TELNET_TELOPT_MSDP, __RC_ENABLE_MSDP__, true},
+                               {TELNET_TELOPT_MSSP, __RC_ENABLE_MSSP__, true},
+                               {TELNET_TELOPT_ZMP, __RC_ENABLE_ZMP__, true},
+                               {TELNET_TELOPT_MSP, __RC_ENABLE_MSP__, true},
+                               {TELNET_TELOPT_MXP, __RC_ENABLE_MXP__, false}};
   unsigned key = self_compressing ? 1U : 0U;
   for (size_t i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
     if (CONFIG_INT(gates[i].rc)) {
@@ -140,7 +140,11 @@ static const telnet_telopt_t* telopts_for(bool self_compressing) {
       telnet_telopt_t entry = *t;
       for (size_t i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
         if (entry.telopt == gates[i].opt && !(key & (2U << i))) {
-          entry.us = TELNET_WONT;
+          if (gates[i].us_side) {
+            entry.us = TELNET_WONT;
+          } else {
+            entry.him = TELNET_DONT;
+          }
         }
       }
       table.push_back(entry);
@@ -247,8 +251,21 @@ static inline void on_telnet_iac(unsigned char cmd, interactive_t* ip) {
 static inline void on_telnet_will(unsigned char cmd, interactive_t* ip) {
   switch (cmd) {
     case TELNET_TELOPT_LINEMODE: {
-      ip->iflags |= USING_LINEMODE;
-      set_linemode(ip);
+      if (ip->iflags & SINGLE_CHAR) {
+        ip->linemode_state = LinemodeState::SuspendedForChar;
+        ip->iflags &= ~USING_LINEMODE;
+        telnet_negotiate(ip->telnet, TELNET_DONT, TELNET_TELOPT_LINEMODE);
+      } else {
+        bool const first_enable = (ip->linemode_state == LinemodeState::Unsupported);
+        ip->linemode_state = LinemodeState::Active;
+        ip->iflags |= USING_LINEMODE;
+        const unsigned char sb_mode[] = {LM_MODE, MODE_EDIT | MODE_TRAPSIG};
+        telnet_subnegotiation(ip->telnet, TELNET_TELOPT_LINEMODE,
+                              reinterpret_cast<const char*>(sb_mode), sizeof(sb_mode));
+        if (first_enable) {
+          telnet_negotiate(ip->telnet, TELNET_WILL, TELNET_TELOPT_SGA);
+        }
+      }
       break;
     }
     case TELNET_TELOPT_ECHO:
@@ -285,10 +302,12 @@ static inline void on_telnet_wont(unsigned char cmd, interactive_t* ip) {
       // do nothing.
       break;
     case TELNET_TELOPT_LINEMODE:
-      /* If we're in single char mode, we just requested for
-       * linemode to be disabled, so don't remove our flag.
-       */
-      if (!(ip->iflags & SINGLE_CHAR)) {
+      if (ip->linemode_state == LinemodeState::SuspendedForChar) {
+        // Expected peer ack for our DONT LINEMODE while get_char() is active;
+        // remember peer LINEMODE support so set_linemode() can re-negotiate it.
+        ip->iflags &= ~USING_LINEMODE;
+      } else {
+        ip->linemode_state = LinemodeState::Unsupported;
         ip->iflags &= ~USING_LINEMODE;
       }
       break;
@@ -310,6 +329,8 @@ static inline void on_telnet_do(unsigned char cmd, interactive_t* ip) {
     case TELNET_TELOPT_CHARSET:
       on_telnet_do_charset(ip->telnet);
       break;
+    case TELNET_TELOPT_LINEMODE:
+      break;
     case TELNET_TELOPT_TM:
       telnet_negotiate(ip->telnet, TELNET_WILL, TELNET_TELOPT_TM);
       break;
@@ -317,15 +338,10 @@ static inline void on_telnet_do(unsigned char cmd, interactive_t* ip) {
       /* do nothing, but don't send a wont response */
       break;
     case TELNET_TELOPT_SGA:
-      if (ip->iflags & USING_LINEMODE) {
+      if (ip->linemode_state == LinemodeState::Active) {
         ip->iflags |= SUPPRESS_GA;
-        telnet_negotiate(ip->telnet, TELNET_WILL, TELNET_TELOPT_SGA);
-      } else {
-        if (ip->iflags & SINGLE_CHAR) {
-          telnet_negotiate(ip->telnet, TELNET_WILL, TELNET_TELOPT_SGA);
-        } else {
-          telnet_negotiate(ip->telnet, TELNET_WONT, TELNET_TELOPT_SGA);
-        }
+      } else if (!(ip->iflags & SINGLE_CHAR)) {
+        telnet_negotiate(ip->telnet, TELNET_WONT, TELNET_TELOPT_SGA);
       }
       break;
     case TELNET_TELOPT_GMCP:
@@ -359,16 +375,23 @@ static inline void on_telnet_do(unsigned char cmd, interactive_t* ip) {
       ip->iflags |= USING_ZMP;
       break;
     case TELNET_TELOPT_COMPRESS2:
-      // MCCP is refused on self-compressing transports (see
-      // my_telopts_ws); libtelnet answers WONT for them and this event
-      // never fires, but guard anyway so compression can't start there.
-      if (!ip->transport->compresses_stream()) {
-        starting_compress2 = true;
+      if (ip->transport->compresses_stream()) {
+        break;
+      }
+      if (ip->compress_state == TelnetCompressState::Off) {
+        ip->compress_state = TelnetCompressState::Starting;
         telnet_begin_compress2(ip->telnet);
-        starting_compress2 = false;
+        if (ip->compress_state != TelnetCompressState::Active) {
+          ip->compress_state = TelnetCompressState::Failed;
+        }
+      } else {
+        telnet_negotiate(ip->telnet, TELNET_WONT, TELNET_TELOPT_COMPRESS2);
       }
       break;
     case TELNET_TELOPT_MSP:
+      if (!CONFIG_INT(__RC_ENABLE_MSP__)) {
+        break;
+      }
       on_telnet_do_msp(ip);
       break;
     default:
@@ -385,9 +408,11 @@ static inline void on_telnet_dont(unsigned char cmd, interactive_t* ip) {
       /* do nothing */
       break;
     case TELNET_TELOPT_SGA:
-      if (ip->iflags & USING_LINEMODE) {
-        ip->iflags &= ~SUPPRESS_GA;
-        telnet_negotiate(ip->telnet, TELNET_WONT, TELNET_TELOPT_SGA);
+      ip->iflags &= ~SUPPRESS_GA;
+      break;
+    case TELNET_TELOPT_COMPRESS2:
+      if (ip->compress_state == TelnetCompressState::Active) {
+        ip->compress_state = TelnetCompressState::Failed;
       }
       break;
     case TELNET_TELOPT_MSP:
@@ -512,10 +537,15 @@ static inline void on_telnet_subnegotiation(unsigned char cmd, const char* buf, 
       break;
     }
     case TELNET_TELOPT_GMCP: {
+      if (!CONFIG_INT(__RC_ENABLE_GMCP__) || !(ip->iflags & USING_GMCP)) {
+        break;
+      }
       // We need to make sure the string will be NULL-termed.
       char* str = new_string(size, "telnet gmcp");
+      if (size > 0 && buf) {
+        memcpy(str, buf, size);
+      }
       str[size] = '\0';
-      strncpy(str, buf, size);
 
       push_malloced_string(str);
       set_eval(max_eval_cost);
@@ -523,10 +553,15 @@ static inline void on_telnet_subnegotiation(unsigned char cmd, const char* buf, 
       break;
     }
     case TELNET_TELOPT_MSDP: {
+      if (!CONFIG_INT(__RC_ENABLE_MSDP__) || !(ip->iflags & USING_MSDP)) {
+        break;
+      }
       // We need to make sure the string will be NULL-termed.
       char* str = new_string(size, "telnet msdp");
+      if (size > 0 && buf) {
+        memcpy(str, buf, size);
+      }
       str[size] = '\0';
-      strncpy(str, buf, size);
 
       push_malloced_string(str);
       set_eval(max_eval_cost);
@@ -679,16 +714,21 @@ void telnet_event_handler(telnet_t* telnet, telnet_event_t* ev, void* user_data)
       // USING_COMPRESS means OUR output is compressed (compressedp(), the
       // websocket IAC hold-back). libtelnet also fires this event when the
       // PEER starts compressing its input -- an SB COMPRESS2 any client can
-      // send -- and the event does not say which; only the one our own
-      // telnet_begin_compress2() raises counts.
-      if (starting_compress2 && ev->compress.state) {
-        ip->iflags |= USING_COMPRESS;
+      // send -- which allocates libtelnet's single z_stream* for inflate.
+      if (ev->compress.state) {
+        if (ip->compress_state == TelnetCompressState::Starting) {
+          ip->compress_state = TelnetCompressState::Active;
+          ip->iflags |= USING_COMPRESS;
+        } else if (ip->compress_state == TelnetCompressState::Off) {
+          ip->compress_state = TelnetCompressState::PeerOnly;
+        }
       }
       break;
     }
     case TELNET_EV_ZMP: {
-      ip->iflags |= USING_ZMP;
-      on_telnet_do_zmp(ev->zmp.argv, ev->zmp.argc, ip);
+      if (CONFIG_INT(__RC_ENABLE_ZMP__) && (ip->iflags & USING_ZMP)) {
+        on_telnet_do_zmp(ev->zmp.argv, ev->zmp.argc, ip);
+      }
       break;
     }
     case TELNET_EV_TTYPE: {
@@ -706,7 +746,8 @@ void telnet_event_handler(telnet_t* telnet, telnet_event_t* ev, void* user_data)
       break;
     }
     case TELNET_EV_MSSP: {
-      on_telnet_do_mssp(ip);
+      // Inbound SB MSSP is server->client only; MSSP requests arrive via DO MSSP.
+      debug(telnet, "TELNET_EV_MSSP ignored on server connection.\n");
       break;
     }
     case TELNET_EV_WARNING:
@@ -779,14 +820,24 @@ void send_initial_telnet_negotiations(struct interactive_t* user) {
 
 void set_linemode(interactive_t* ip, bool flush) {
   if (ip->telnet) {
-    if (ip->iflags & USING_LINEMODE) {
-      telnet_negotiate(ip->telnet, TELNET_DO, TELNET_TELOPT_LINEMODE);
-
-      const unsigned char sb_mode[] = {LM_MODE, MODE_EDIT | MODE_TRAPSIG};
-      telnet_subnegotiation(ip->telnet, TELNET_TELOPT_LINEMODE,
-                            reinterpret_cast<const char*>(sb_mode), sizeof(sb_mode));
-    } else {
-      telnet_negotiate(ip->telnet, TELNET_WONT, TELNET_TELOPT_SGA);
+    switch (ip->linemode_state) {
+      case LinemodeState::SuspendedForChar:
+        // Do LINEMODE negotiation first; SB LINEMODE MODE is deferred until
+        // on_telnet_will(TELNET_TELOPT_LINEMODE) confirms the peer re-enabled it.
+        ip->linemode_state = LinemodeState::Resuming;
+        telnet_negotiate(ip->telnet, TELNET_DO, TELNET_TELOPT_LINEMODE);
+        break;
+      case LinemodeState::Active: {
+        const unsigned char sb_mode[] = {LM_MODE, MODE_EDIT | MODE_TRAPSIG};
+        telnet_subnegotiation(ip->telnet, TELNET_TELOPT_LINEMODE,
+                              reinterpret_cast<const char*>(sb_mode), sizeof(sb_mode));
+        break;
+      }
+      case LinemodeState::Resuming:
+        break;
+      case LinemodeState::Unsupported:
+        telnet_negotiate(ip->telnet, TELNET_WONT, TELNET_TELOPT_SGA);
+        break;
     }
     if (flush) {
       flush_message(ip);
@@ -796,10 +847,18 @@ void set_linemode(interactive_t* ip, bool flush) {
 
 void set_charmode(interactive_t* ip, bool flush) {
   if (ip->telnet) {
-    if (ip->iflags & USING_LINEMODE) {
-      telnet_negotiate(ip->telnet, TELNET_DONT, TELNET_TELOPT_LINEMODE);
-    } else {
-      telnet_negotiate(ip->telnet, TELNET_WILL, TELNET_TELOPT_SGA);
+    switch (ip->linemode_state) {
+      case LinemodeState::Active:
+      case LinemodeState::Resuming:
+        ip->linemode_state = LinemodeState::SuspendedForChar;
+        ip->iflags &= ~USING_LINEMODE;
+        telnet_negotiate(ip->telnet, TELNET_DONT, TELNET_TELOPT_LINEMODE);
+        break;
+      case LinemodeState::SuspendedForChar:
+        break;
+      case LinemodeState::Unsupported:
+        telnet_negotiate(ip->telnet, TELNET_WILL, TELNET_TELOPT_SGA);
+        break;
     }
     if (flush) {
       flush_message(ip);
@@ -881,7 +940,9 @@ void on_telnet_do_msdp(interactive_t* ip) {
 /* ZMP */
 
 void on_telnet_do_zmp(const char** argv, unsigned long argc, interactive_t* ip) {
-  ip->iflags |= USING_ZMP;
+  if (!argv || argc == 0 || !argv[0]) {
+    return;
+  }
 
   // Push the command
   copy_and_push_string(argv[0]);

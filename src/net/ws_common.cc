@@ -10,8 +10,11 @@
 #include "net/ws_common.h"
 #include "comm.h"
 #include "net/transport_native.h"
+#include "net/websocket.h"
 #include "interactive.h"
 #include "vm/internal/hooks.h"
+
+#include <string>
 
 namespace {
 
@@ -20,8 +23,6 @@ struct per_vhost_data {
   struct lws_context* context;
   struct lws_vhost* vhost;
   const struct lws_protocols* protocol;
-
-  ws_session* pss_list; /* linked-list of live pss */
 };
 
 }  // namespace
@@ -96,32 +97,33 @@ int ws_handle_established(struct lws* wsi, ws_session* pss,
     return -1;
   }
 
-  auto ip = new_user(port, fd, reinterpret_cast<sockaddr*>(&addr), addrlen);
+  auto* ip = new_user(port, fd, reinterpret_cast<sockaddr*>(&addr), addrlen);
+  if (!ip) {
+    return -1;
+  }
 
   pss->user = ip;
   pss->buffer = evbuffer_new();
-  pss->close_after_flush = false;
+  pss->prelogon_rx = nullptr;
+  pss->state = WsSessionState::Open;
 
-  ip->iflags |= HANDSHAKE_COMPLETE;
   ip->lws = wsi;
+  ws_register_vhost_wsi(wsi);
 
   // handshake complete
   if (transport_setup) {
     transport_setup(ip);
   }
 
-  auto base = evconnlistener_get_base(port->ev_conn);
-  event_base_once(
-      base, -1, EV_TIMEOUT,
-      [](evutil_socket_t fd, short what, void* arg) {
-        auto user = reinterpret_cast<interactive_t*>(arg);
-        on_user_logon(user);
-      },
-      (void*)ip, nullptr);
+  schedule_user_logon(evconnlistener_get_base(port->ev_conn), ip);
   return 0;
 }
 
 void ws_handle_closed(ws_session* pss) {
+  if (!pss) {
+    return;
+  }
+  pss->state = WsSessionState::Closed;
   auto* ip = pss->user;
   if (ip) {
     // lws is already tearing this wsi down; for ws-over-h2 the stream's h2
@@ -141,10 +143,19 @@ void ws_handle_closed(ws_session* pss) {
     evbuffer_free(pss->buffer);
     pss->buffer = nullptr;
   }
+  if (ws_has_prelogon_rx(*pss)) {
+    evbuffer_free(pss->prelogon_rx);
+    pss->prelogon_rx = nullptr;
+  }
 }
 
 int ws_handle_writeable(struct lws* wsi, ws_session* pss, ws_truncate_fn truncate) {
   lwsl_info("LWS_CALLBACK_SERVER_WRITEABLE\n");
+
+  if (!pss || !pss->buffer || pss->state == WsSessionState::Establishing ||
+      pss->state == WsSessionState::CloseSent || pss->state == WsSessionState::Closed) {
+    return 0;
+  }
 
   // All sending happens here (lws rule: only write from the WRITEABLE
   // callback); a callback with nothing to do is a harmless no-op. Drain as many
@@ -155,6 +166,7 @@ int ws_handle_writeable(struct lws* wsi, ws_session* pss, ws_truncate_fn truncat
   // wedges for good on any burst that fills the kernel send buffer while the
   // peer reads slowly.
   static unsigned char buf[LWS_PRE + 2048];
+  bool held_back_partial = false;
   while (evbuffer_get_length(pss->buffer) > 0 && !lws_send_pipe_choked(wsi)) {
     auto numbytes = evbuffer_copyout(pss->buffer, &buf[LWS_PRE], sizeof(buf) - LWS_PRE);
     if (numbytes <= 0) {
@@ -163,16 +175,18 @@ int ws_handle_writeable(struct lws* wsi, ws_session* pss, ws_truncate_fn truncat
     // Hold back a trailing partial protocol unit so it is never split across ws
     // messages. evbuffer_copyout() does not drain, so the held-back bytes stay
     // at the front of pss->buffer and go out with the next write. Skip the
-    // hold-back once the user is gone (close-after-flush drain): the rest of
-    // the unit can never arrive, and holding it back would spin the writeable
-    // callback until the drain deadline instead of flushing what we have.
-    if (truncate && pss->user) {
+    // hold-back once draining for close: the rest of the unit can never
+    // arrive, and holding it back would spin the writeable callback until the
+    // drain deadline instead of flushing what we have.
+    if (truncate && pss->state == WsSessionState::Open && pss->user) {
       auto new_numbytes = static_cast<ev_ssize_t>(
           truncate(pss, &buf[LWS_PRE], numbytes,
                    numbytes == static_cast<ev_ssize_t>(sizeof(buf) - LWS_PRE)));
       if (new_numbytes == 0) {
-        // Only an incomplete unit is buffered; the exit below keeps a writeable
-        // callback requested until the rest of it arrives.
+        // Only an incomplete unit is buffered; ws_queue_send() will re-request
+        // writeable once the remaining bytes arrive. Re-arming immediately when
+        // !lws_send_pipe_choked() would spin at 100% CPU.
+        held_back_partial = true;
         break;
       }
       numbytes = new_numbytes;
@@ -187,17 +201,22 @@ int ws_handle_writeable(struct lws* wsi, ws_session* pss, ws_truncate_fn truncat
     // TLS -- never use it as a drain count.
     if (m < static_cast<int>(numbytes)) {
       lwsl_warn("ERROR %d writing to ws socket.\n", m);
+      pss->state = WsSessionState::CloseSent;
       return -1;
     }
-    evbuffer_drain(pss->buffer, numbytes);
+    if (evbuffer_drain(pss->buffer, numbytes) != 0) {
+      lwsl_warn("ws: evbuffer_drain failed.\n");
+      pss->state = WsSessionState::CloseSent;
+      return -1;
+    }
   }
-  // Data still queued: request the next writeable callback. Never rely on lws
-  // to re-arm it (see above) -- this keeps the invariant that queued data always
-  // has a callback requested.
-  if (evbuffer_get_length(pss->buffer) > 0) {
+  // Data still queued because the socket choked (not because we intentionally
+  // held back a partial unit waiting for future ws_queue_send()): request the
+  // next writeable callback so output cannot wedge.
+  if (evbuffer_get_length(pss->buffer) > 0 && !held_back_partial) {
     lws_callback_on_writable(wsi);
   }
-  if (pss->close_after_flush && evbuffer_get_length(pss->buffer) == 0) {
+  if (pss->state == WsSessionState::Draining && evbuffer_get_length(pss->buffer) == 0) {
     // Choked with an empty application buffer is not the whole story: it can
     // mean permessage-deflate still holds the compressed tail of the last
     // message (tx_draining_ext) -- entering the close states makes lws drop
@@ -211,7 +230,7 @@ int ws_handle_writeable(struct lws* wsi, ws_session* pss, ws_truncate_fn truncat
       // immediate close(fd); with kernel-buffered output still undelivered,
       // any late client byte hitting the closed fd triggers an RST that
       // purges it all.
-      pss->close_after_flush = false;
+      pss->state = WsSessionState::CloseSent;
       lws_close_reason(wsi, LWS_CLOSE_STATUS_NORMAL, nullptr, 0);
       return -1;
     }
@@ -222,9 +241,46 @@ int ws_handle_writeable(struct lws* wsi, ws_session* pss, ws_truncate_fn truncat
 
 void ws_queue_send(struct lws* wsi, int expected_protocol, const char* data, size_t len) {
   DEBUG_CHECK(lws_get_protocol(wsi)->id != expected_protocol, "wrong protocol!");
-  auto pss = reinterpret_cast<ws_session*>(lws_wsi_user(wsi));
+  auto* pss = reinterpret_cast<ws_session*>(lws_wsi_user(wsi));
   DEBUG_CHECK(pss == nullptr, "no session data!");
+  if (!pss || !pss->buffer || pss->state != WsSessionState::Open) {
+    return;
+  }
 
   evbuffer_add(pss->buffer, data, len);
   lws_callback_on_writable(wsi);
+}
+
+void ws_flush_prelogon_rx(struct lws* wsi) {
+  if (!wsi) {
+    return;
+  }
+  auto* pss = reinterpret_cast<ws_session*>(lws_wsi_user(wsi));
+  if (!pss || !ws_has_prelogon_rx(*pss) || pss->state != WsSessionState::Open || !pss->user ||
+      pss->user->phase != ConnPhase::Attached) {
+    return;
+  }
+  size_t const len = evbuffer_get_length(pss->prelogon_rx);
+  std::string pending;
+  if (len > 0) {
+    pending.resize(len);
+    ev_ssize_t const got = evbuffer_remove(pss->prelogon_rx, pending.data(), len);
+    if (got <= 0) {
+      pending.clear();
+    } else if (static_cast<size_t>(got) < len) {
+      pending.resize(static_cast<size_t>(got));
+    }
+  }
+  evbuffer_free(pss->prelogon_rx);
+  pss->prelogon_rx = nullptr;
+  if (pending.empty()) {
+    return;
+  }
+  int const proto = lws_get_protocol(wsi)->id;
+  interactive_t* ip = pss->user;
+  if (proto == PROTOCOL_WS_TELNET) {
+    comm_telnet_received(ip, pending.data(), pending.size());
+  } else if (proto == PROTOCOL_WS_ASCII) {
+    comm_text_received(ip, pending.data(), pending.size());
+  }
 }

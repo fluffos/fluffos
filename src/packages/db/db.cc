@@ -65,6 +65,10 @@
 
 #include "base/package_api.h"
 
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
 #include "packages/db/db.h"
 
 #include "packages/core/file.h"
@@ -78,7 +82,7 @@ static int db_conn_alloc, db_conn_used;
 static db_t* db_conn_list;
 
 db_t* find_db_conn(int);
-static int create_db_conn();
+static int install_db_conn(db_defn_t*, const dbconn_t*);
 static void free_db_conn(db_t*);
 
 // package/async runs db_exec() queries on a DETACHED WORKER THREAD
@@ -88,23 +92,25 @@ static void free_db_conn(db_t*);
 // SAME lock, or a concurrent async_db_exec() races a main-thread
 // db_close()/db_fetch()/db_commit()/db_rollback() on the same handle -- a
 // use-after-free (close frees the dbconn_t the worker is mid-execute on) or
-// a data race on the result set. Only f_db_exec() took the lock; the others
-// forgot it (the same "teardown path missing the primitive its sibling uses"
-// shape as AGENTS.md section 13's socket_acquire flag gap).
+// a data race on the result set.
 //
-// db_mut is lazily created by the first async_db_exec(); a null db_mut means
-// no worker thread was ever spawned, so there is nothing to race and the
-// lock is unnecessary. Guarding on non-null keeps this a no-op for the
-// common (no async DB) case and avoids locking an uninitialized mutex.
+// db_mut is lazily created by the first install_db_conn() or async_db_exec();
+// latching db_mut into mut_ in DbAsyncLock ensures lock and unlock agree even
+// if db_mut is null (a no-op when no async DB / connection has ever run).
 #ifdef PACKAGE_ASYNC
 extern pthread_mutex_t* db_mut;
 namespace {
 struct DbAsyncLock {
-  DbAsyncLock() {
-    if (db_mut) pthread_mutex_lock(db_mut);
+  pthread_mutex_t* const mut_;
+  DbAsyncLock() : mut_(db_mut) {
+    if (mut_) {
+      pthread_mutex_lock(mut_);
+    }
   }
   ~DbAsyncLock() {
-    if (db_mut) pthread_mutex_unlock(db_mut);
+    if (mut_) {
+      pthread_mutex_unlock(mut_);
+    }
   }
   DbAsyncLock(const DbAsyncLock&) = delete;
   DbAsyncLock& operator=(const DbAsyncLock&) = delete;
@@ -165,8 +171,12 @@ static db_defn_t SQLite3 = {
     NULL,      SQLite3_cleanup, NULL,          SQLite3_errormsg};
 #endif
 
+static char* no_db_errormsg(dbconn_t* /*c*/) {
+  return string_copy("Unknown database type", "no_db_errormsg");
+}
+
 static db_defn_t no_db = {"None",  nullptr, nullptr, nullptr, nullptr,
-                          nullptr, nullptr, nullptr, nullptr, nullptr};
+                          nullptr, nullptr, nullptr, nullptr, no_db_errormsg};
 
 /* valid_database
  *
@@ -208,13 +218,13 @@ vm::Value f_db_close(vm::EfunArgs&, LPC_INT handle) {
 
   valid_database("close", &the_null_array);
 
+  // Serialize against package/async's DB worker thread (see DbAsyncLock).
+  DB_ASYNC_LOCK();
+
   db = find_db_conn(handle);
   if (!db) {
     error("Attempt to close an invalid database handle\n");
   }
-
-  // Serialize against package/async's DB worker thread (see DbAsyncLock).
-  DB_ASYNC_LOCK();
 
   /* Cleanup any memory structures left around */
   if (db->type->cleanup) {
@@ -249,12 +259,12 @@ vm::Value f_db_commit(vm::EfunArgs&, LPC_INT handle) {
 
   valid_database("commit", &the_null_array);
 
+  DB_ASYNC_LOCK();  // serialize against the async DB worker thread
+
   db = find_db_conn(handle);
   if (!db) {
     error("Attempt to commit an invalid database handle\n");
   }
-
-  DB_ASYNC_LOCK();  // serialize against the async DB worker thread
 
   if (db->type->commit) {
     ret = db->type->commit(&(db->c));
@@ -280,9 +290,9 @@ vm::Value f_db_connect(vm::EfunArgs&, vm::StringArg host_arg, vm::StringArg data
                        std::optional<vm::StringArg> user_arg, std::optional<LPC_INT> type_arg) {
   char* errormsg = nullptr;
   const char *user = "", *database, *host;
-  db_t* db;
   array_t* info;
-  int handle, ret = 0, type;
+  int ret = 0;
+  LPC_INT type;
 
 #ifdef DEFAULT_DB
   type = DEFAULT_DB;
@@ -312,64 +322,56 @@ vm::Value f_db_connect(vm::EfunArgs&, vm::StringArg host_arg, vm::StringArg data
 
   vm::CallResult mret = valid_database("connect", info);
 
-  handle = create_db_conn();
-  if (!handle) {
-    return 0;
-  }
-  db = find_db_conn(handle);
-  if (!db) {
-    /* create_db_conn() just issued this handle; a miss is a driver bug. */
-    fatal("create_db_conn() produced a handle find_db_conn() cannot see.\n");
-  }
-
+  db_defn_t* defn = &no_db;
   switch (type) {
-    default:
-/* fallthrough */
-#ifdef USE_MSQL
-#if USE_MSQL - 0
+#if defined(USE_MSQL) && (USE_MSQL - 0)
     case USE_MSQL:
-#endif
-      db->type = &msql;
+      defn = &msql;
       break;
 #endif
-#ifdef USE_MYSQL
-#if USE_MYSQL - 0
+#if defined(USE_MYSQL) && (USE_MYSQL - 0)
     case USE_MYSQL:
-#endif
-      db->type = &mysql;
+      defn = &mysql;
       break;
 #endif
-#ifdef USE_SQLITE3
-#if USE_SQLITE3 - 0
+#if defined(USE_SQLITE3) && (USE_SQLITE3 - 0)
     case USE_SQLITE3:
-#endif
-      db->type = &SQLite3;
+      defn = &SQLite3;
       break;
 #endif
-#ifdef USE_POSTGRES
-#if USE_POSTGRES - 0
+#if defined(USE_POSTGRES) && (USE_POSTGRES - 0)
     case USE_POSTGRES:
-#endif
-      db->type = &postgres;
+      defn = &postgres;
       break;
 #endif
+    default:
+      break;
   }
 
-  if (db->type->connect) {
-    ret = db->type->connect(&(db->c), host, database, user,
-                            (mret.is(T_STRING) ? mret->u.string : nullptr));
+  // Connect into a stack-local dbconn_t BEFORE claiming a slot in
+  // db_conn_list: SQLite3_connect() runs check_valid_path() (LPC valid_write),
+  // which can re-enter db_connect()/db_close(), resize db_conn_list, or throw.
+  dbconn_t local_c{};
+  std::memset(&local_c, 0, sizeof(local_c));
+
+  if (defn->connect) {
+    ret = defn->connect(&local_c, host, database, user,
+                        (mret.is(T_STRING) ? mret->u.string : nullptr));
   }
 
   if (!ret) {
     vm::Value result;
-    if (db->type->error) {
-      errormsg = db->type->error(&(db->c));
+    if (defn->error) {
+      errormsg = defn->error(&local_c);
       result = vm::Value::str_malloced(errormsg);
     }
-    free_db_conn(db);
+    if (defn->cleanup) {
+      defn->cleanup(&local_c);
+    }
     return result;
   }
-  return handle;
+
+  return install_db_conn(defn, &local_c);
 }
 #endif
 
@@ -383,9 +385,6 @@ vm::Value f_db_connect(vm::EfunArgs&, vm::StringArg host_arg, vm::StringArg data
  * NOTE: the number of rows on INSERT, UPDATE, and DELETE statements will
  * be zero since there is no result set.
  */
-#ifdef PACKAGE_ASYNC
-extern pthread_mutex_t* db_mut;
-#endif
 #ifdef F_DB_EXEC
 vm::Value f_db_exec(vm::EfunArgs&, LPC_INT handle, vm::StringArg sql) {
   int ret = 0;
@@ -397,14 +396,12 @@ vm::Value f_db_exec(vm::EfunArgs&, LPC_INT handle, vm::StringArg sql) {
   info->item[0].u.string = string_copy(sql.c_str(), "f_db_exec");
   valid_database("exec", info);
 
+  DB_ASYNC_LOCK();
   db = find_db_conn(handle);
   if (!db) {
     error("Attempt to exec on an invalid database handle\n");
   }
 
-#ifdef PACKAGE_ASYNC
-  pthread_mutex_lock(db_mut);
-#endif
   if (db->type->cleanup) {
     db->type->cleanup(&(db->c));
   }
@@ -426,9 +423,6 @@ vm::Value f_db_exec(vm::EfunArgs&, LPC_INT handle, vm::StringArg sql) {
   } else {
     result = ret;
   }
-#ifdef PACKAGE_ASYNC
-  pthread_mutex_unlock(db_mut);
-#endif
   return result;
 }
 #endif
@@ -464,12 +458,12 @@ vm::Value f_db_fetch(vm::EfunArgs&, LPC_INT handle, LPC_INT row) {
 
   valid_database("fetch", &the_null_array);
 
+  DB_ASYNC_LOCK();  // serialize against the async DB worker thread
+
   db = find_db_conn(handle);
   if (!db) {
     error("Attempt to fetch from an invalid database handle\n");
   }
-
-  DB_ASYNC_LOCK();  // serialize against the async DB worker thread
 
   if (db->type->fetch) {
     ret = db->type->fetch(&(db->c), row);
@@ -505,12 +499,12 @@ vm::Value f_db_rollback(vm::EfunArgs&, LPC_INT handle) {
 
   valid_database("rollback", &the_null_array);
 
+  DB_ASYNC_LOCK();  // serialize against the async DB worker thread
+
   db = find_db_conn(handle);
   if (!db) {
     error("Attempt to rollback an invalid database handle\n");
   }
-
-  DB_ASYNC_LOCK();  // serialize against the async DB worker thread
 
   if (db->type->rollback) {
     ret = db->type->rollback(&(db->c));
@@ -535,26 +529,10 @@ vm::Value f_db_status(vm::EfunArgs&) {
   int i;
   outbuffer_t out;
 
-
-  // Reads every live connection's db->c (via type->status) while the async
-  // worker may be mid-execute on one of them. Lock the same way
-  // create_db_conn() does (explicit pthread_mutex_*), so Coverity sees the
-  // same lock that protects db_conn_alloc writes. Latch the mutex pointer so
-  // lock and unlock agree even if db_mut were ever cleared.
-#ifdef PACKAGE_ASYNC
-  pthread_mutex_t* const mut = db_mut;
-  if (mut) {
-    pthread_mutex_lock(mut);
-  }
-  DEFER {
-    if (mut) {
-      pthread_mutex_unlock(mut);
-    }
-  };
-#endif
+  DB_ASYNC_LOCK();
 
   for (i = 0; i < db_conn_alloc; i++) {
-    if (db_conn_list[i].flags & DB_FLAG_EMPTY) {
+    if (db_conn_list[i].state == DbSlotState::Free) {
       continue;
     }
 
@@ -571,8 +549,9 @@ vm::Value f_db_status(vm::EfunArgs&) {
 void db_cleanup() {
   int i;
 
+  DB_ASYNC_LOCK();
   for (i = 0; i < db_conn_alloc; i++) {
-    if (!(db_conn_list[i].flags & DB_FLAG_EMPTY)) {
+    if (db_conn_list[i].state == DbSlotState::Open) {
       if (db_conn_list[i].type->cleanup) {
         db_conn_list[i].type->cleanup(&(db_conn_list[i].c));
       }
@@ -581,43 +560,50 @@ void db_cleanup() {
         db_conn_list[i].type->close(&(db_conn_list[i].c));
       }
 
-      db_conn_list[i].flags = DB_FLAG_EMPTY;
+      std::memset(&(db_conn_list[i].c), 0, sizeof(db_conn_list[i].c));
+      db_conn_list[i].type = &no_db;
+      db_conn_list[i].state = DbSlotState::Free;
       db_conn_used--;
     }
   }
 }
 
-int create_db_conn() {
+int install_db_conn(db_defn_t* defn, const dbconn_t* conn) {
   int i;
 
 #ifdef PACKAGE_ASYNC
   if (!db_mut) {
-    db_mut = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
+    db_mut = static_cast<pthread_mutex_t*>(
+        DMALLOC(sizeof(pthread_mutex_t), TAG_PERMANENT, "install_db_conn"));
     pthread_mutex_init(db_mut, nullptr);
   }
-  pthread_mutex_lock(db_mut);
-  DEFER { pthread_mutex_unlock(db_mut); };
 #endif
+  DB_ASYNC_LOCK();
 
   /* allocate more slots if we need them */
   if (db_conn_alloc == db_conn_used) {
     i = db_conn_alloc;
     db_conn_alloc += 10;
     if (!db_conn_list) {
-      db_conn_list = (db_t*)DCALLOC(db_conn_alloc, sizeof(db_t), TAG_DB, "create_db_conn");
+      db_conn_list =
+          static_cast<db_t*>(DCALLOC(db_conn_alloc, sizeof(db_t), TAG_DB, "install_db_conn"));
     } else {
-      db_conn_list = RESIZE(db_conn_list, db_conn_alloc, db_t, TAG_DB, "create_db_conn");
+      db_conn_list = RESIZE(db_conn_list, db_conn_alloc, db_t, TAG_DB, "install_db_conn");
     }
     while (i < db_conn_alloc) {
-      db_conn_list[i++].flags = DB_FLAG_EMPTY;
+      std::memset(&(db_conn_list[i].c), 0, sizeof(db_conn_list[i].c));
+      db_conn_list[i].type = &no_db;
+      db_conn_list[i].state = DbSlotState::Free;
+      i++;
     }
   }
 
   for (i = 0; i < db_conn_alloc; i++) {
-    if (db_conn_list[i].flags & DB_FLAG_EMPTY) {
+    if (db_conn_list[i].state == DbSlotState::Free) {
       static uint32_t next_generation = 0;
-      db_conn_list[i].flags = 0;
-      db_conn_list[i].type = &no_db;
+      db_conn_list[i].state = DbSlotState::Open;
+      db_conn_list[i].type = defn ? defn : &no_db;
+      db_conn_list[i].c = *conn;
       db_conn_list[i].generation = ++next_generation;
       db_conn_used++;
       return i + 1;
@@ -628,17 +614,19 @@ int create_db_conn() {
 }
 
 db_t* find_db_conn(int handle) {
-  if (handle < 1 || handle > db_conn_alloc || db_conn_list[handle - 1].flags & DB_FLAG_EMPTY) {
+  if (handle < 1 || handle > db_conn_alloc || db_conn_list[handle - 1].state == DbSlotState::Free) {
     return nullptr;
   }
   return &(db_conn_list[handle - 1]);
 }
 
 void free_db_conn(db_t* db) {
-  DEBUG_CHECK(db->flags & DB_FLAG_EMPTY, "Freeing DB connection that is already freed\n");
+  DEBUG_CHECK(db->state == DbSlotState::Free, "Freeing DB connection that is already freed\n");
   DEBUG_CHECK(!db_conn_used, "Freeing DB connection when dbConnUsed == 0\n");
   db_conn_used--;
-  db->flags |= DB_FLAG_EMPTY;
+  std::memset(&(db->c), 0, sizeof(db->c));
+  db->type = &no_db;
+  db->state = DbSlotState::Free;
 }
 
 #ifdef DEBUGMALLOC_EXTENSIONS
@@ -666,7 +654,9 @@ static char* MySQL_errormsg(dbconn_t* c) {
   if (*(c->mysql.errormsg)) {
     return string_copy(c->mysql.errormsg, "MySQL_errormsg:1");
   }
-
+  if (!c->mysql.handle) {
+    return string_copy("MySQL connection failed", "MySQL_errormsg:null");
+  }
   return string_copy(mysql_error(c->mysql.handle), "MySQL_errormsg:2");
 }
 
@@ -815,11 +805,15 @@ static array_t* MySQL_fetch(dbconn_t* c, int row) {
 static int MySQL_connect(dbconn_t* c, const char* host, const char* database, const char* username,
                          const char* password) {
   int ret;
-  MYSQL* tmp;
-
-  tmp = (MYSQL*)DMALLOC(sizeof(MYSQL), TAG_DB, "MySQL_connect");
-  tmp = mysql_init(tmp);
+  auto* raw = reinterpret_cast<MYSQL*>(DMALLOC(sizeof(MYSQL), TAG_DB, "MySQL_connect"));
+  MYSQL* tmp = mysql_init(raw);
   *(c->mysql.errormsg) = 0;
+  if (!tmp) {
+    FREE(raw);
+    c->mysql.handle = nullptr;
+    snprintf(c->mysql.errormsg, sizeof(c->mysql.errormsg), "mysql_init failed");
+    return 0;
+  }
   c->mysql.handle = mysql_real_connect(tmp, host, username, password, database, 0, nullptr, 0);
   // c->mysql.handle = mysql_connect(tmp, host, username, password);
   if (!c->mysql.handle) {
@@ -969,16 +963,23 @@ static char* msql_errormsg(dbconn_t* c) { return string_copy(msqlErrMsg, "msql_e
 #ifdef USE_SQLITE3
 static int SQLite3_connect(dbconn_t* c, const char* host, const char* database,
                            const char* username, const char* password) {
+  std::memset(&c->SQLite3, 0, sizeof(c->SQLite3));
   vm::Value filenamev = check_valid_path(database, master_ob, "sqlite3_connect", 1);
   if (!filenamev.is(T_STRING)) {
+    snprintf(c->SQLite3.errormsg, sizeof(c->SQLite3.errormsg), "%s", "Permission denied");
     return 0;
   }
   const char* filename = filenamev->u.string;
 
   if (sqlite3_open(filename, &c->SQLite3.handle)) {
-    strncpy(c->SQLite3.errormsg, sqlite3_errmsg(c->SQLite3.handle), sizeof(c->SQLite3.errormsg));
-    c->SQLite3.errormsg[sizeof(c->SQLite3.errormsg) - 1] = 0;
-    sqlite3_close(c->SQLite3.handle);
+    const char* msg = c->SQLite3.handle ? sqlite3_errmsg(c->SQLite3.handle)
+                                        : "Failed to open SQLite3 database";
+    snprintf(c->SQLite3.errormsg, sizeof(c->SQLite3.errormsg), "%s",
+             (msg && *msg) ? msg : "Unknown error");
+    if (c->SQLite3.handle) {
+      sqlite3_close(c->SQLite3.handle);
+      c->SQLite3.handle = nullptr;
+    }
     return 0;
   }
 
@@ -995,8 +996,10 @@ static int SQLite3_close(dbconn_t* c) {
     c->SQLite3.results = 0;
   }
 
-  sqlite3_close(c->SQLite3.handle);
-  c->SQLite3.handle = 0;
+  if (c->SQLite3.handle) {
+    sqlite3_close(c->SQLite3.handle);
+    c->SQLite3.handle = 0;
+  }
   c->SQLite3.nrows = 0;
   c->SQLite3.last_row = 0;
   c->SQLite3.step_res = 0;
@@ -1010,6 +1013,7 @@ static void SQLite3_cleanup(dbconn_t* c) {
     c->SQLite3.last_row = 0;
     c->SQLite3.step_res = 0;
   }
+  c->SQLite3.errormsg[0] = 0;
 }
 
 static int SQLite3_execute(dbconn_t* c, const char* s) {
@@ -1183,25 +1187,45 @@ static array_t* SQLite3_fetch(dbconn_t* c, int row) {
 
 static char* SQLite3_errormsg(dbconn_t* c) {
   if (*(c->SQLite3.errormsg)) {
-    return string_copy((char*)c->SQLite3.errormsg, "SQLite3_errormsg:1");
+    return string_copy(c->SQLite3.errormsg, "SQLite3_errormsg:1");
   }
-
-  return string_copy((char*)sqlite3_errmsg(c->SQLite3.handle), "SQLite3_errormsg:2");
+  if (c->SQLite3.handle) {
+    return string_copy(sqlite3_errmsg(c->SQLite3.handle), "SQLite3_errormsg:2");
+  }
+  return string_copy("Unknown error", "SQLite3_errormsg:3");
 }
 #endif
 /*
  * Postgres support
  */
 #ifdef USE_POSTGRES
-static void Postgres_cleanup(dbconn_t* c) { c->postgres.res = 0; }
+static void Postgres_cleanup(dbconn_t* c) {
+  *(c->postgres.errormsg) = 0;
+  if (c->postgres.res) {
+    PQclear(c->postgres.res);
+    c->postgres.res = nullptr;
+  }
+}
 
 static char* Postgres_errormsg(dbconn_t* c) {
-  return string_copy(PQerrorMessage(c->postgres.conn), "postgresql_errormsg");
+  if (*(c->postgres.errormsg)) {
+    return string_copy(c->postgres.errormsg, "postgresql_errormsg");
+  }
+  if (c->postgres.conn) {
+    return string_copy(PQerrorMessage(c->postgres.conn), "postgresql_errormsg");
+  }
+  return string_copy("Unknown error", "postgresql_errormsg");
 }
 
 static int Postgres_close(dbconn_t* c) {
-  PQclear(c->postgres.res);
-  PQfinish(c->postgres.conn);
+  if (c->postgres.res) {
+    PQclear(c->postgres.res);
+    c->postgres.res = nullptr;
+  }
+  if (c->postgres.conn) {
+    PQfinish(c->postgres.conn);
+    c->postgres.conn = nullptr;
+  }
   return 1;
 }
 
@@ -1222,6 +1246,7 @@ static int Postgres_execute(dbconn_t* c, const char* s) {
 
 static int Postgres_connect(dbconn_t* c, const char* host, const char* database,
                             const char* username, const char* password) {
+  std::memset(&c->postgres, 0, sizeof(c->postgres));
   int buffsize;
 
   // valid_database() returning 1 means "no password" and f_db_connect()
@@ -1250,7 +1275,14 @@ static int Postgres_connect(dbconn_t* c, const char* host, const char* database,
   c->postgres.conn = PQconnectdb(conninfo);
   free(conninfo);
 
-  if ((PQstatus(c->postgres.conn) != CONNECTION_OK)) {
+  if (!c->postgres.conn || (PQstatus(c->postgres.conn) != CONNECTION_OK)) {
+    const char* msg = c->postgres.conn ? PQerrorMessage(c->postgres.conn) : "PQconnectdb failed";
+    snprintf(c->postgres.errormsg, sizeof(c->postgres.errormsg), "%s",
+             (msg && *msg) ? msg : "Unknown error");
+    if (c->postgres.conn) {
+      PQfinish(c->postgres.conn);
+      c->postgres.conn = nullptr;
+    }
     return 0;
   }
   return 1;

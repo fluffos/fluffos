@@ -47,6 +47,7 @@ SSL_CTX* tls_server_init(std::string_view file_cert, std::string_view file_key) 
   SSL_CTX_set_options(server_ctx, SSL_OP_NO_SSLv2);
   SSL_CTX_set_options(server_ctx, SSL_OP_NO_SSLv3);
   SSL_CTX_set_options(server_ctx, SSL_OP_NO_TLSv1_1);
+  SSL_CTX_set_mode(server_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
   return server_ctx;
 }
