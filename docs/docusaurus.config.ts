@@ -291,6 +291,7 @@ const config: Config = {
             };
             bump('', 1);
             bump('/lpmud', 0.9);
+            bump('/mudos-migration', 0.85);
             bump('/lpc', 0.9);
             bump('/start', 0.8);
             bump('/efun', 0.7);
@@ -332,6 +333,11 @@ const config: Config = {
               '/lpc-language',
               '/what-is-lpc',
               '/what-is-mudos',
+            ],
+            '/mudos-migration': [
+              '/driver-comparison',
+              '/fluffos-vs-mudos',
+              '/migrate-from-mudos',
             ],
             '/concepts/general/fluffos_driver': ['/concepts/general/MudOSdriver'],
             '/stdlib/db/database': ['/stdlib/db/database_zh'],

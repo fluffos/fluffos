@@ -1,9 +1,12 @@
 ---
-title: MudOS、LPMUD 与 LPC
+title: MudOS 后继 FluffOS — LPMUD 驱动下载、LPC 文档与在线试玩
+sidebar_label: MudOS、LPMUD、LPC
 slug: /lpmud
-description: FluffOS 是仍在维护的 MudOS 后继——编译并运行 LPC 的 LPMUD 驱动。解释 MudOS、LPMUD、LPC，以及怎么开始。
+description: 寻找 MudOS？FluffOS 是持续维护的 MudOS 后继驱动，兼容原有 mudlib 并支持 UTF-8/WebSocket/TLS。获取源码文档，或免安装浏览器试玩 285+ 经典 LPMUD。
 keywords:
   - MudOS
+  - MudOS 下载
+  - MudOS 后继
   - LPMUD
   - LPMud
   - LPC
@@ -44,7 +47,7 @@ TLS、异步数据库、Promise / `async` / `await`，以及现在的 CMake 构�
 |---|---|
 | MudOS 下载 / 源码 | [github.com/fluffos/fluffos](https://github.com/fluffos/fluffos) |
 | MudOS 文档 | 本站：[https://www.fluffos.info](https://www.fluffos.info) |
-| MudOS 和 FluffOS | 同一谱系。仍在发版的是 FluffOS。 |
+| MudOS 和 FluffOS | 同一谱系。仍在维护更新的是 FluffOS —— 详见 [驱动对比与 MudOS 迁移](/mudos-migration)。 |
 
 ## 什么是 LPC？
 
@@ -80,7 +83,7 @@ flowchart LR
 - **浏览器免安装试玩：**[mudlibs.fluffos.info](https://mudlibs.fluffos.info/zh/) — 285+ 经典中英文 Mudlib（侠客行、风云、泥潭、Dead Souls、Discworld、Lima、LPmud 2.4.5 …）
 - **跑起来：**[从零到一个能连上的 MUD](/start)
 - **语言：**[LPC](/lpc/) · [efun](/efun/) · [apply](/apply/)
-- **从 MudOS 升级：**在 `master` 上 [从源码构建](/build)，再把配置指向你的 mudlib。不要留在 v2017。
+- **从 MudOS 升级：**参考 [驱动对比与 MudOS 迁移](/mudos-migration) 并在 `master` 上 [从源码构建](/build)，再把配置指向你的 mudlib。不要留在 v2017。
 - **组织地图：**[生态](/ecosystem)
 
 ## 常见问题

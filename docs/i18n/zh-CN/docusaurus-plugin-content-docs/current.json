@@ -539,6 +539,10 @@
     "message": "MudOS、LPMUD、LPC",
     "description": "The label for the doc item 'MudOS, LPMUD, LPC' in sidebar 'docs', linking to the doc lpmud"
   },
+  "sidebar.docs.doc.Driver comparison & MudOS migration": {
+    "message": "驱动对比与 MudOS 迁移",
+    "description": "The label for the doc item 'Driver comparison & MudOS migration' in sidebar 'docs', linking to the doc driver-comparison"
+  },
   "sidebar.docs.doc.From zero to a running mud": {
     "message": "从零到一个能连上的 MUD",
     "description": "The label for the doc item 'From zero to a running mud' in sidebar 'docs', linking to the doc start"
