@@ -534,6 +534,10 @@ struct CompileState {
   // every scope error recovery discards, so this should stay 0; the clamps
   // stay as a backstop and the GTests check the count (test_compiler.cc).
   int locals_count_clamps = 0;
+
+  // High-water mark of __INIT's local slots across global initializers, so
+  // intervening functions/classes resetting max_num_locals don't alias LV0+.
+  int init_max_num_locals = 0;
 };
 extern CompileState g_compile;
 

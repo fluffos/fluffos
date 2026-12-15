@@ -33,6 +33,7 @@ typedef struct {
 // ============================================================================
 // grammar_rules.cc
 // ============================================================================
+int apply_global_modifiers(int mods);
 void rule_program(parse_node_t* program_node);
 bool rule_inheritence(parse_node_t** result_node, int type_mod,
                       const ScratchString* inherit_file_name);

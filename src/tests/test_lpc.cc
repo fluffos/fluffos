@@ -2062,3 +2062,258 @@ TEST_F(DriverTest, WritePromptDestructsUser) {
                                });
   }
 }
+
+TEST_F(DriverTest, FindLineOnZeroLengthProgramDoesNotOobRead) {
+  object_t* ob = nullptr;
+  RunGuarded([&] { ob = load_object_from_source("", "zero_prog_find_line", 0); });
+  ASSERT_NE(ob, nullptr);
+  ASSERT_NE(ob->prog, nullptr);
+
+  const char* file = nullptr;
+  int line = 99;
+  get_explicit_line_number_info(ob->prog->program, ob->prog, &file, &line);
+  ASSERT_NE(file, nullptr);
+  EXPECT_STREQ(file, "(no line numbers)");
+  EXPECT_EQ(line, 0);
+
+  RunGuarded([&] {
+    destruct_object(ob);
+    free_object(&ob, "FindLineOnZeroLengthProgramDoesNotOobRead");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+TEST_F(DriverTest, GlobalModifiersAndInheritedPrivateAndClassReturnRemap) {
+  std::string const base_path = std::string(TESTSUITE_DIR) + "/data/zz_priv_mod_base.lpc";
+  std::string const caller_path = std::string(TESTSUITE_DIR) + "/data/zz_priv_mod_caller.lpc";
+  auto write_file = [](const std::string& p, const char* src) {
+    std::ofstream f(p);
+    ASSERT_TRUE(f.good()) << p;
+    f << src;
+  };
+  object_t* base = nullptr;
+  object_t* caller = nullptr;
+  DEFER {
+    if (unlink(base_path.c_str()) != 0 && errno != ENOENT) {
+      ADD_FAILURE() << "unlink " << base_path << ": " << strerror(errno);
+    }
+    if (unlink(caller_path.c_str()) != 0 && errno != ENOENT) {
+      ADD_FAILURE() << "unlink " << caller_path << ": " << strerror(errno);
+    }
+    RunGuarded([&] {
+      if (caller) {
+        destruct_object(caller);
+        free_object(&caller, "GlobalModifiersAndInheritedPrivateAndClassReturnRemap");
+      }
+      if (base) {
+        destruct_object(base);
+        free_object(&base, "GlobalModifiersAndInheritedPrivateAndClassReturnRemap");
+      }
+      remove_destructed_objects();
+    });
+  };
+  write_file(base_path,
+             "class BaseBox { string tag; }\n"
+             "private int secret_var = 77;\n"
+             "private int secret_fn() { return 88; }\n"
+             "public:\n"
+             "private int hidden_override() { return 11; }\n"
+             "int pub_default() { return 22; }\n"
+             "private:\n"
+             "public int public_override() { return 33; }\n"
+             "int priv_default() { return 44; }\n"
+             "public class BaseBox make_box() {\n"
+             "  class BaseBox b = new(class BaseBox);\n"
+             "  b->tag = \"base\";\n"
+             "  return b;\n"
+             "}\n");
+  write_file(caller_path,
+             "mixed ext_call(object target, string fn) {\n"
+             "  return call_other(target, fn);\n"
+             "}\n");
+
+  RunGuarded([&] {
+    base = load_object("/data/zz_priv_mod_base", 1);
+    caller = load_object("/data/zz_priv_mod_caller", 1);
+  });
+  ASSERT_NE(base, nullptr);
+  ASSERT_NE(caller, nullptr);
+
+  // Verify external call_other respects explicit modifier overriding global modifier.
+  auto call_ext = [&](const char* fn) -> svalue_t* {
+    svalue_t* r = nullptr;
+    RunGuarded([&] {
+      push_object(base);
+      push_constant_string(fn);
+      r = apply("ext_call", caller, 2, ORIGIN_DRIVER);
+    });
+    return r;
+  };
+  svalue_t* r = call_ext("hidden_override");
+  ASSERT_NE(r, nullptr);
+  EXPECT_EQ(r->type, T_NUMBER);
+  EXPECT_EQ(r->u.number, 0);
+
+  r = call_ext("pub_default");
+  ASSERT_NE(r, nullptr);
+  EXPECT_EQ(r->type, T_NUMBER);
+  EXPECT_EQ(r->u.number, 22);
+
+  r = call_ext("public_override");
+  ASSERT_NE(r, nullptr);
+  EXPECT_EQ(r->type, T_NUMBER);
+  EXPECT_EQ(r->u.number, 33);
+
+  r = call_ext("priv_default");
+  ASSERT_NE(r, nullptr);
+  EXPECT_EQ(r->type, T_NUMBER);
+  EXPECT_EQ(r->u.number, 0);
+
+  // Inherited DECL_HIDDEN functions and variables must be rejected across
+  // functional refs, function constructors, and foreach loop variables.
+  const char* const bad_hidden_uses[] = {
+      "inherit \"/data/zz_priv_mod_base\";\nfunction f() { return (: secret_fn :); }\n",
+      "inherit \"/data/zz_priv_mod_base\";\nfunction f() { return (: secret_fn() :); }\n",
+      "inherit \"/data/zz_priv_mod_base\";\nfunction f() { return (: secret_var :); }\n",
+      "inherit \"/data/zz_priv_mod_base\";\nvoid f() { foreach (secret_var in ({ 1 })) {} }\n",
+  };
+  for (const char* src : bad_hidden_uses) {
+    program_t* bad = compile_file(src, "/zz_hidden_child", &g_driver_vm_context);
+    EXPECT_EQ(bad, nullptr) << src;
+    if (bad) deallocate_program(bad);
+  }
+
+  // Child defines its own class first so parent's BaseBox has a DIFFERENT
+  // class index in parent vs child; strict return-type check on make_box()->tag
+  // validates fix_class_type() remapping in validate_function_call(), and the
+  // untyped overload validates prog initialization when exact_types == 0.
+  program_t* good_child = compile_file(
+      "#pragma strict_types\n"
+      "class ChildFirst { int z; }\n"
+      "inherit \"/data/zz_priv_mod_base\";\n"
+      "string f() { return make_box()->tag; }\n",
+      "/zz_cls_remap_child", &g_driver_vm_context);
+  ASSERT_NE(good_child, nullptr);
+  deallocate_program(good_child);
+
+  object_t* untyped_child = nullptr;
+  RunGuarded([&] {
+    untyped_child = load_object_from_source(
+        "class ChildFirst { int z; }\n"
+        "inherit \"/data/zz_priv_mod_base\";\n"
+        "f() { return make_box()->tag; }\n",
+        "zz_cls_remap_untyped", 0);
+  });
+  ASSERT_NE(untyped_child, nullptr);
+  DEFER {
+    RunGuarded([&] {
+      destruct_object(untyped_child);
+      free_object(&untyped_child, "GlobalModifiersAndInheritedPrivateAndClassReturnRemap");
+      remove_destructed_objects();
+    });
+  };
+  svalue_t* ur = nullptr;
+  RunGuarded([&] { ur = apply("f", untyped_child, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(ur, nullptr);
+  ASSERT_EQ(ur->type, T_STRING);
+  EXPECT_STREQ(ur->u.string, "base");
+}
+
+TEST_F(DriverTest, ReturnFromForeachAndTimeExpressionRestoresTemporaries) {
+#ifdef DEBUG
+  extern int stack_in_use_as_temporary;
+#endif
+  object_t* ob = nullptr;
+  RunGuarded([&] {
+    ob = load_object_from_source(
+        "int ret_val() {\n"
+        "  foreach (int x in ({ 10, 20 })) return x;\n"
+        "  return -1;\n"
+        "}\n"
+        "int ret_ref() {\n"
+        "  int *a = ({ 7, 8 });\n"
+        "  foreach (int ref x in a) return x;\n"
+        "  return -1;\n"
+        "}\n"
+        "mapping ret_map() {\n"
+        "  mapping m = ([ \"k\": 99 ]);\n"
+        "  foreach (string k, int v in m) return m;\n"
+        "  return 0;\n"
+        "}\n"
+        "mapping ret_map_ref() {\n"
+        "  mapping m = ([ \"k\": 99 ]);\n"
+        "  foreach (string k, int ref v in m) return m;\n"
+        "  return 0;\n"
+        "}\n"
+        "int ret_catch() {\n"
+        "  foreach (int x in ({ 1, 2 })) { return 10 + catch { return 42; }; }\n"
+        "  return -1;\n"
+        "}\n"
+        "int ret_catch_div0() {\n"
+        "  int z = 0;\n"
+        "  foreach (int x in ({ 1, 2 })) {\n"
+        "    mixed e = catch { int q = 1 / z; return q; };\n"
+        "    return stringp(e) ? 77 : -1;\n"
+        "  }\n"
+        "  return -1;\n"
+        "}\n"
+        "int ret_foreach_te() {\n"
+        "  foreach (int x in ({ 1, 2 })) { time_expression { return 55; }; }\n"
+        "  return -1;\n"
+        "}\n"
+        "int ret_te_only() {\n"
+        "  time_expression { return 88; };\n"
+        "  return -1;\n"
+        "}\n"
+        "int ret_foreach_lam() {\n"
+        "  int s = 0;\n"
+        "  foreach (int x in ({ 1, 2 })) {\n"
+        "    function fn = (: catch { return 21; } :);\n"
+        "    s += evaluate(fn);\n"
+        "  }\n"
+        "  return s;\n"
+        "}\n"
+        "int mutate_returned_map() {\n"
+        "  mapping m = ret_map();\n"
+        "  m[\"extra\"] = 123;\n"
+        "  return m[\"extra\"];\n"
+        "}\n"
+        "int mutate_returned_map_ref() {\n"
+        "  mapping m = ret_map_ref();\n"
+        "  map_delete(m, \"k\");\n"
+        "  m[\"extra\"] = 123;\n"
+        "  return m[\"extra\"];\n"
+        "}\n",
+        "foreach_return_temps", 0);
+  });
+  ASSERT_NE(ob, nullptr);
+  DEFER {
+    RunGuarded([&] {
+      destruct_object(ob);
+      free_object(&ob, "ReturnFromForeachAndTimeExpressionRestoresTemporaries");
+      remove_destructed_objects();
+    });
+  };
+
+  struct Case {
+    const char* fn;
+    LPC_INT expected;
+  } const cases[] = {
+      {"ret_val", 10},      {"ret_ref", 7},     {"ret_catch", 42},
+      {"ret_catch_div0", 77}, {"ret_foreach_te", 55}, {"ret_te_only", 88},
+      {"ret_foreach_lam", 42}, {"mutate_returned_map", 123}, {"mutate_returned_map_ref", 123},
+  };
+#ifdef DEBUG
+  int const before = stack_in_use_as_temporary;
+#endif
+  for (const Case& c : cases) {
+    svalue_t* r = nullptr;
+    RunGuarded([&] { r = apply(c.fn, ob, 0, ORIGIN_DRIVER); });
+    ASSERT_NE(r, nullptr) << c.fn;
+    ASSERT_EQ(r->type, T_NUMBER) << c.fn;
+    EXPECT_EQ(r->u.number, c.expected) << c.fn;
+#ifdef DEBUG
+    EXPECT_EQ(stack_in_use_as_temporary, before) << c.fn;
+#endif
+  }
+}

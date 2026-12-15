@@ -38,10 +38,11 @@ x
 #define string(x) #x
 
 // The driver's macro-argument collector nests only the '(' character:
-// a comma inside x[...] really splits arguments (b becomes "y+3]"), while
+// a comma inside x[...] really splits arguments (`FB(x[1+2,y+3], 9)`
+// passes 3 arguments, where `b` becomes "y+3]" and `c` is "9"), while
 // a comma inside a functional literal does not ('(:'/':)' contain raw
 // parens).
-#define FB(a, b) #b
+#define FB(a, b, c) #b
 
 // A quote in a directive body is inert and never extends the directive
 // past its physical line (the next line must compile as ordinary code).
@@ -71,6 +72,6 @@ void do_tests() {
   ASSERT_EQ("1+2", DEAD(1+2));
   ASSERT_EQ("5+6", string(5+6));
   ASSERT_EQ("y+3]", FB(x[1+2,y+3], 9));
-  ASSERT_EQ("3+4", FB((: x, 1, 2 :), 3+4));
+  ASSERT_EQ("3+4", FB((: x, 1, 2 :), 3+4, 0));
   ASSERT_EQ("1+2", SQ(1+2));
 }
