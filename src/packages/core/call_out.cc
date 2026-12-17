@@ -190,10 +190,24 @@ LPC_INT new_call_out(object_t* ob, svalue_t* fun, std::chrono::milliseconds dela
   cop->state = CallOutState::Allocating;
   bool committed = false;
   bool in_handle_map = false;
+  bool in_object_map = false;
+  object_t* object_map_key = nullptr;
   DEFER {
     if (!committed) {
       if (in_handle_map) {
         g_callout_handle_map.erase(cop->handle);
+      }
+      /* Must erase the object map too: handles wrap and reuse, and a stale
+       * (owner, handle) pair would let remove_all_call_out / promise reject
+       * on a later object walk the wrong pending_call_t. */
+      if (in_object_map) {
+        auto range = g_callout_object_handle_map.equal_range(object_map_key);
+        for (auto it = range.first; it != range.second; ++it) {
+          if (it->second == cop->handle) {
+            g_callout_object_handle_map.erase(it);
+            break;
+          }
+        }
       }
       free_call(cop);
     }
@@ -255,7 +269,9 @@ LPC_INT new_call_out(object_t* ob, svalue_t* fun, std::chrono::milliseconds dela
 
   g_callout_handle_map.insert(std::make_pair(cop->handle, cop));
   in_handle_map = true;
-  g_callout_object_handle_map.insert(std::make_pair(callout_owner(cop), cop->handle));
+  object_map_key = callout_owner(cop);
+  g_callout_object_handle_map.insert(std::make_pair(object_map_key, cop->handle));
+  in_object_map = true;
 
   auto callback = [=] { return call_out(cop); };
   if (walltime) {
