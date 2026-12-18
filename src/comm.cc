@@ -481,17 +481,11 @@ void comm_ascii_received(interactive_t* ip, const char* data, size_t len) {
     ip->text_end += static_cast<int>(chunk);
     off += chunk;
 
+    /* Same end-of-line rules as telnet clean_buf(): overlong skip ends on
+     * \r or \n (and CRLF / SkippingTrailLf). Looking only for \n left
+     * SkippingOverlong stuck forever on \r-terminated ASCII lines. */
     if (input_buf_skipping(ip)) {
-      auto* nl = reinterpret_cast<char*>(
-          memchr(ip->text + ip->text_start, '\n', ip->text_end - ip->text_start));
-      if (!nl) {
-        ip->text_start = ip->text_end = 0;
-        continue;
-      }
-      ip->text_start = static_cast<int>((nl + 1) - ip->text);
-      ip->input_buf_state = InputBufState::Accumulating;
-      if (ip->text_start == ip->text_end) {
-        ip->text_start = ip->text_end = 0;
+      if (!clean_buf(ip)) {
         continue;
       }
     }

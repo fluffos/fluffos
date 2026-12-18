@@ -301,10 +301,22 @@ struct EdApplyGuard {
 
 struct EdStartGuard {
   ed_buffer_t* buf = nullptr;
+#ifdef OLD_ED
+  /* OLD_ED attaches interactive->ed_buffer early so nested ed() fails at the
+   * gate; on rollback we must detach before freeing. */
+  object_t* editor = nullptr;
+  explicit EdStartGuard(ed_buffer_t* b, object_t* ed = nullptr) : buf(b), editor(ed) {}
+#else
   explicit EdStartGuard(ed_buffer_t* b) : buf(b) {}
+#endif
   void dismiss() noexcept { buf = nullptr; }
   ~EdStartGuard() noexcept {
     if (buf) {
+#ifdef OLD_ED
+      if (editor && editor->interactive && editor->interactive->ed_buffer == buf) {
+        editor->interactive->ed_buffer = nullptr;
+      }
+#endif
       ed_buffer_t* const prev = current_ed_buffer;
       current_ed_buffer = buf;
       try {
@@ -2710,7 +2722,12 @@ void ed_start(const char* file_arg, const char* write_fn, const char* exit_fn, i
   std::memset(buf, 0, sizeof(ed_buffer_t));
   buf->state = EdSessionState::Initializing;
   buf->mode = EdMode::Command;
-  EdStartGuard start_guard(buf);
+  /* Attach before any LPC (master applies, doread chatter via add_message /
+   * HOOK_NET_WRITE). Deferred attach left a window after the last re-check
+   * where nested ed() could steal interactive->ed_buffer and then be
+   * overwritten/leaked when this start dismissed its guard. */
+  editor->interactive->ed_buffer = buf;
+  EdStartGuard start_guard(buf, editor);
 
   current_ed_buffer = buf;
   current_editor = editor;
@@ -2727,9 +2744,6 @@ void ed_start(const char* file_arg, const char* write_fn, const char* exit_fn, i
   regexp_user = ED_REGEXP;
   if ((editor->flags & O_DESTRUCTED) || !editor->interactive) {
     return;
-  }
-  if (editor->interactive->ed_buffer) {
-    error("Tried to start an ed session, when already active.\n");
   }
   if (setup.is(T_NUMBER) && setup->u.number) {
     ED_BUFFER->flags = setup->u.number & ALL_FLAGS_MASK;
@@ -2765,12 +2779,12 @@ void ed_start(const char* file_arg, const char* write_fn, const char* exit_fn, i
     if ((editor->flags & O_DESTRUCTED) || !editor->interactive) {
       return;
     }
-    if (editor->interactive->ed_buffer) {
-      error("Tried to start an ed session, when already active.\n");
-    }
     if (file_argv.is(T_STRING) && !doread(0, file_argv->u.string)) {
       setCurLn(1);
     }
+  }
+  if ((editor->flags & O_DESTRUCTED) || !editor->interactive) {
+    return;
   }
   if (file_argv.is(T_STRING)) {
     size_t n = strnlen(file_argv->u.string, MAXFNAME - 1);
@@ -2778,6 +2792,9 @@ void ed_start(const char* file_arg, const char* write_fn, const char* exit_fn, i
     P_FNAME[n] = '\0';
   } else {
     ED_OUTPUT(ED_DEST, "No file.\n");
+  }
+  if ((editor->flags & O_DESTRUCTED) || !editor->interactive) {
+    return;
   }
 
   if (write_fn) {
@@ -2794,7 +2811,6 @@ void ed_start(const char* file_arg, const char* write_fn, const char* exit_fn, i
   }
   ED_BUFFER->exit_ob = exit_ob;
   buf->state = EdSessionState::Active;
-  editor->interactive->ed_buffer = buf;
   start_guard.dismiss();
   set_prompt(":");
 }
@@ -2929,6 +2945,13 @@ void save_ed_buffer(object_t* who) {
   const char* fname;
   ed_buffer_t* const buf = who->interactive->ed_buffer;
   if (!buf) {
+    return;
+  }
+  /* Mid-start sessions are owned by EdStartGuard. Detach so a nested
+   * destruct cannot free the buffer out from under the guard (and so the
+   * guard's detach is a no-op). */
+  if (buf->state == EdSessionState::Initializing) {
+    who->interactive->ed_buffer = nullptr;
     return;
   }
 
