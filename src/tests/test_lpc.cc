@@ -15,6 +15,7 @@
 #include "vm/internal/base/vm_stack.h"
 #include "vm/internal/base/efun_args_inline.h"
 #include "packages/core/reclaim.h"
+#include "packages/core/call_out.h"
 
 namespace {
 // Runs `fn` (arbitrary LPC-triggering driver code -- load_object_from_source,
@@ -1549,6 +1550,13 @@ interactive_t* fabricate_telnet_interactive(object_t* ob, TransportLog* log) {
   return ip;
 }
 
+interactive_t* fabricate_ascii_interactive(object_t* ob, TransportLog* log) {
+  interactive_t* ip = fabricate_interactive(ob);
+  ip->connection_type = PORT_TYPE_ASCII;
+  ip->transport = new LoggingTransport(log);
+  return ip;
+}
+
 // Loads `src`, gives it a telnet connection, feeds `input` through `feed`
 // and checks the connection was torn down cleanly by the user's own
 // destruct.
@@ -1640,6 +1648,180 @@ TEST_F(DriverTest, EdSaveSurvivesUserDestructedByMaster) {
   EXPECT_TRUE(body->flags & O_DESTRUCTED);
 
   RunGuarded([&] { free_object(&body, "EdSaveSurvivesUserDestructedByMaster"); });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+#ifdef OLD_ED
+// OLD_ED used to attach interactive->ed_buffer only at the end of ed_start.
+// check_valid_path() / valid_read runs mid-start with command_giver still set,
+// so a probe could nest ed() and then be overwritten/leaked when the outer
+// start attached. Early attach makes the nested start fail at the gate.
+// (net:write handlers cannot reproduce this: hook_call clears command_giver,
+// so ed() silently returns.)
+TEST_F(DriverTest, EdStartNestedViaValidReadFailsAtGate) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "mixed nested_err;\n"
+        "mixed on_valid_read(string file, object ob, string func) {\n"
+        "  if (func == \"ed_start\" && strsrch(file, \"outer\") != -1) {\n"
+        "    nested_err = catch(ed(\"/data/pkg_sm/zz_ed_nested\"));\n"
+        "  }\n"
+        "  return 1;\n"
+        "}\n"
+        "void arm() {\n"
+        "  master()->set_valid_read_probe((: on_valid_read :));\n"
+        "}\n"
+        "void disarm() { master()->set_valid_read_probe(0); }\n"
+        "void go() { ed(\"/data/pkg_sm/zz_ed_outer\"); }\n"
+        "mixed query_nested_err() { return nested_err; }\n",
+        "ed_start_nest_valid_read", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  auto cleanup = [&] {
+    RunGuarded([&] { safe_apply("disarm", body, 0, ORIGIN_DRIVER); });
+    if (body->interactive) {
+      RunGuarded([&] { remove_interactive(body, 0); });
+    }
+    RunGuarded([&] {
+      if (!(body->flags & O_DESTRUCTED)) {
+        destruct_object(body);
+      }
+      free_object(&body, "EdStartNestedViaValidReadFailsAtGate");
+    });
+    RunGuarded([&] { remove_destructed_objects(); });
+  };
+
+  RunGuarded([&] { safe_apply("arm", body, 0, ORIGIN_DRIVER); });
+  RunGuarded([&] {
+    save_command_giver(body);
+    safe_apply("go", body, 0, ORIGIN_DRIVER);
+    restore_command_giver();
+  });
+
+  EXPECT_NE(ip->ed_buffer, nullptr);
+  svalue_t* r = nullptr;
+  RunGuarded([&] { r = safe_apply("query_nested_err", body, 0, ORIGIN_DRIVER); });
+  EXPECT_NE(r, nullptr);
+  if (r) {
+    EXPECT_EQ(r->type, T_STRING) << "nested_err type=" << r->type << " number=" << r->u.number;
+    if (r->type == T_STRING) {
+      EXPECT_NE(strstr(r->u.string, "already active"), nullptr) << r->u.string;
+    }
+  }
+  cleanup();
+}
+
+// Destruct during Initializing (net:write on "No file.\\n") must not run the
+// Active save_ed_buffer path: leave the buffer for EdStartGuard.
+TEST_F(DriverTest, EdStartDestructViaNetWriteLeavesGuard) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "#include <hooks.h>\n"
+        "void on_write(int id, object user, int len, string data) {\n"
+        "  if (strsrch(data, \"No file\") != -1) destruct(this_object());\n"
+        "}\n"
+        "void arm() {\n"
+        "  hook_attach(\"net:write\", (: on_write :),\n"
+        "              ([ \"label\": \"ed-init-dest\" ]), HOOK_BEFORE);\n"
+        "}\n"
+        "void go() { ed(); }\n",
+        "ed_start_destruct_net_write", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  uint32_t const ref_before = body->ref;
+  TransportLog log;
+  fabricate_telnet_interactive(body, &log);
+  RunGuarded([&] { safe_apply("arm", body, 0, ORIGIN_DRIVER); });
+  RunGuarded([&] {
+    save_command_giver(body);
+    safe_apply("go", body, 0, ORIGIN_DRIVER);
+    restore_command_giver();
+  });
+
+  EXPECT_TRUE(body->flags & O_DESTRUCTED);
+  EXPECT_EQ(body->interactive, nullptr);
+  EXPECT_EQ(body->ref, ref_before);
+  EXPECT_TRUE(users().empty());
+
+  RunGuarded([&] { free_object(&body, "EdStartDestructViaNetWriteLeavesGuard"); });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+#endif  // OLD_ED
+
+// ASCII SkippingOverlong used to search only for '\\n', so a '\\r' end-of-line
+// never cleared the skip and a following command sharing the same chunk was
+// discarded with the overlong residue. clean_buf() ends the skip on '\\r'.
+TEST_F(DriverTest, AsciiSkippingOverlongClearsOnCr) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "string got;\n"
+        "mixed process_input(string s) { got = s; return 1; }\n"
+        "string query_got() { return got; }\n",
+        "ascii_skip_cr", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_ascii_interactive(body, &log);
+  ip->input_buf_state = InputBufState::SkippingOverlong;
+
+  RunGuarded([&] { comm_ascii_received(ip, "\rlook\n", 6); });
+  EXPECT_EQ(ip->input_buf_state, InputBufState::Accumulating);
+
+  svalue_t* r = nullptr;
+  RunGuarded([&] { r = safe_apply("query_got", body, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(r, nullptr);
+  ASSERT_EQ(r->type, T_STRING);
+  EXPECT_STREQ(r->u.string, "look");
+
+  RunGuarded([&] { remove_interactive(body, 0); });
+  RunGuarded([&] {
+    destruct_object(body);
+    free_object(&body, "AsciiSkippingOverlongClearsOnCr");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// new_call_out inserts both maps before arming the tick. A failure after that
+// must erase the object-map entry too: a stale (owner, handle) would later let
+// remove_all_call_out walk a reused handle belonging to another object.
+TEST_F(DriverTest, CallOutObjectMapErasedOnScheduleFailure) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "void boom() {}\n"
+        "mixed err;\n"
+        "void go() { err = catch(call_out(\"boom\", 10)); }\n"
+        "mixed query_err() { return err; }\n",
+        "callout_map_rollback", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  g_callout_test_fail_after_maps = 1;
+  RunGuarded([&] {
+    current_object = body;
+    safe_apply("go", body, 0, ORIGIN_DRIVER);
+  });
+  g_callout_test_fail_after_maps = 0;
+
+  svalue_t* r = nullptr;
+  RunGuarded([&] { r = safe_apply("query_err", body, 0, ORIGIN_DRIVER); });
+  ASSERT_NE(r, nullptr);
+  ASSERT_EQ(r->type, T_STRING);
+  EXPECT_NE(strstr(r->u.string, "injected schedule failure"), nullptr) << r->u.string;
+  EXPECT_EQ(call_out_test_object_map_entries(body), 0);
+
+  RunGuarded([&] {
+    destruct_object(body);
+    free_object(&body, "CallOutObjectMapErasedOnScheduleFailure");
+  });
   RunGuarded([&] { remove_destructed_objects(); });
 }
 

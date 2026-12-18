@@ -61,4 +61,11 @@ int total_callout_size();
 void mark_call_outs(void);
 void reclaim_call_outs(void);
 
+/* Test-only: when non-zero, new_call_out() errors after both maps are updated
+ * (cleared on fire) so GTest can prove the DEFER rollback erases the object
+ * map. Production never sets this. */
+extern int g_callout_test_fail_after_maps;
+/* Test-only: how many g_callout_object_handle_map entries key on `ob`. */
+int call_out_test_object_map_entries(object_t* ob);
+
 #endif

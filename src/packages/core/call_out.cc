@@ -31,6 +31,12 @@ static CalloutObjectMapType g_callout_object_handle_map;
 // g_callout_handle_map on fire, tracked here for check_memory() until freed.
 static std::vector<pending_call_t*> g_running_call_outs;
 
+int g_callout_test_fail_after_maps = 0;
+
+int call_out_test_object_map_entries(object_t* ob) {
+  return static_cast<int>(g_callout_object_handle_map.count(ob));
+}
+
 static object_t* callout_owner(const pending_call_t* cop) {
   switch (cop->kind) {
     case CallOutKind::Funptr:
@@ -272,6 +278,11 @@ LPC_INT new_call_out(object_t* ob, svalue_t* fun, std::chrono::milliseconds dela
   object_map_key = callout_owner(cop);
   g_callout_object_handle_map.insert(std::make_pair(object_map_key, cop->handle));
   in_object_map = true;
+
+  if (g_callout_test_fail_after_maps) {
+    g_callout_test_fail_after_maps = 0;
+    error("call_out: injected schedule failure\n");
+  }
 
   auto callback = [=] { return call_out(cop); };
   if (walltime) {
