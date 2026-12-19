@@ -180,6 +180,10 @@ void arm_pause(const char* reason, const char* desc) {
   s.pause_desc = desc;
   if (s.is_resuming()) {
     s.run_state = RunState::kResumingPauseArmed;
+  } else if (s.run_state == RunState::kStopped) {
+    // Still inside the stop loop. Leaving kStopped would resume the VM before
+    // the client continues; remember the pause so continue keeps it.
+    s.run_state = RunState::kStoppedPauseArmed;
   } else if (!s.is_stopped()) {
     s.run_state = RunState::kPauseArmed;
   }
@@ -570,9 +574,14 @@ void handle_request(const djson& msg) try {
       send_response(msg, false, nullptr, "not stopped");
     } else {
       clear_step_state();
-      s.pause_reason = nullptr;
-      s.pause_desc = nullptr;
-      s.run_state = RunState::kResuming;
+      if (s.run_state == RunState::kStoppedPauseArmed) {
+        // debug_break() during this stop: stop again on the next instruction.
+        s.run_state = RunState::kResumingPauseArmed;
+      } else {
+        s.pause_reason = nullptr;
+        s.pause_desc = nullptr;
+        s.run_state = RunState::kResuming;
+      }
       update_flags();
       send_response(msg, true, djson{{"allThreadsContinued", true}}, nullptr);
     }
@@ -580,10 +589,22 @@ void handle_request(const djson& msg) try {
     if (!s.is_stopped()) {
       send_response(msg, false, nullptr, "not stopped");
     } else {
+      bool const keep_break = s.run_state == RunState::kStoppedPauseArmed;
+      const char* const saved_reason = s.pause_reason;
+      const char* const saved_desc = s.pause_desc;
       arm_step(cmd == "next" ? StepMode::kOver
                              : (cmd == "stepIn" ? StepMode::kIn : StepMode::kOut),
                json_str(args, "granularity", "") == "instruction");
-      s.run_state = RunState::kResuming;
+      if (keep_break) {
+        // Pause is checked before stepping, matching the old pause_pending
+        // flag: the next instruction stops, and the step is still armed.
+        s.pause_reason = saved_reason;
+        s.pause_desc = saved_desc;
+        s.run_state = RunState::kResumingPauseArmed;
+        update_flags();
+      } else {
+        s.run_state = RunState::kResuming;
+      }
       send_response(msg, true, djson::object(), nullptr);
     }
   } else if (cmd == "disassemble") {
@@ -984,7 +1005,7 @@ void enter_stopped(const char* reason, const std::vector<int>* hit_bp_ids, const
     }
   } stopped_guard(s, saved_eval);
   send_event("stopped", std::move(body));
-  while (s.run_state == RunState::kStopped && s.client && !s.is_closing()) {
+  while (s.is_stopped() && s.client && !s.is_closing()) {
     if (!transport_wait()) {
       break;
     }
@@ -1323,8 +1344,10 @@ int lpc_debugger_wants_local_names() { return CONFIG_INT(__RC_DEBUGGER_PORT__) >
 
 void lpc_debugger_break() {
   auto& s = dbg::g_session;
-  if (!s.is_attached() || s.in_stop_loop()) {
+  if (!s.is_attached()) {
     return;  // hard requirement: exact no-op when no debugger is attached
   }
+  // Also while stopped: evaluate can call debug_break(), and that has to
+  // survive continue. The instruction hook will not re-enter the stop loop.
   dbg::arm_pause("breakpoint", "debug_break()");
 }

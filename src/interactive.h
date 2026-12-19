@@ -63,7 +63,13 @@ enum class InputBufState : unsigned char { Accumulating = 0, SkippingOverlong, S
 
 enum class TlsState : unsigned char { Plain = 0, Accepting, Open, Failed };
 
-enum class LinemodeState : unsigned char { Unsupported = 0, Active, SuspendedForChar, Resuming };
+enum class LinemodeState : unsigned char {
+  Unsupported = 0,
+  Active,
+  SuspendedForChar,  // DONT LINEMODE sent, waiting for WONT
+  ResumeQueued,      // want line mode, but DO must wait until that WONT
+  Resuming           // DO LINEMODE sent, waiting for WILL
+};
 
 enum class TelnetCompressState : unsigned char { Off = 0, Starting, Active, PeerOnly, Failed };
 

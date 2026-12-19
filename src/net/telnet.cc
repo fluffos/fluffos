@@ -302,7 +302,17 @@ static inline void on_telnet_wont(unsigned char cmd, interactive_t* ip) {
       // do nothing.
       break;
     case TELNET_TELOPT_LINEMODE:
-      if (ip->linemode_state == LinemodeState::SuspendedForChar) {
+      if (ip->linemode_state == LinemodeState::ResumeQueued) {
+        // DONT is acked and Q_HIM is Q_NO, so DO is actually sent. Sending it
+        // earlier only queues Q_WANTNO_OP; libtelnet then emits EV_DO on this
+        // WONT without putting DO on the wire, and the client stays in char
+        // mode. That happens whenever get_char() returns before the WONT
+        // (typeahead, or remove_charmode in the same turn).
+        ip->iflags &= ~USING_LINEMODE;
+        ip->linemode_state = LinemodeState::Resuming;
+        telnet_negotiate(ip->telnet, TELNET_DO, TELNET_TELOPT_LINEMODE);
+        flush_message(ip);
+      } else if (ip->linemode_state == LinemodeState::SuspendedForChar) {
         // Expected peer ack for our DONT LINEMODE while get_char() is active;
         // remember peer LINEMODE support so set_linemode() can re-negotiate it.
         ip->iflags &= ~USING_LINEMODE;
@@ -822,10 +832,9 @@ void set_linemode(interactive_t* ip, bool flush) {
   if (ip->telnet) {
     switch (ip->linemode_state) {
       case LinemodeState::SuspendedForChar:
-        // Do LINEMODE negotiation first; SB LINEMODE MODE is deferred until
-        // on_telnet_will(TELNET_TELOPT_LINEMODE) confirms the peer re-enabled it.
-        ip->linemode_state = LinemodeState::Resuming;
-        telnet_negotiate(ip->telnet, TELNET_DO, TELNET_TELOPT_LINEMODE);
+        // DO is sent from on_telnet_wont once Q_HIM is Q_NO. SB LINEMODE MODE
+        // waits for on_telnet_will to confirm the peer re-enabled it.
+        ip->linemode_state = LinemodeState::ResumeQueued;
         break;
       case LinemodeState::Active: {
         const unsigned char sb_mode[] = {LM_MODE, MODE_EDIT | MODE_TRAPSIG};
@@ -833,6 +842,7 @@ void set_linemode(interactive_t* ip, bool flush) {
                               reinterpret_cast<const char*>(sb_mode), sizeof(sb_mode));
         break;
       }
+      case LinemodeState::ResumeQueued:
       case LinemodeState::Resuming:
         break;
       case LinemodeState::Unsupported:
@@ -853,6 +863,11 @@ void set_charmode(interactive_t* ip, bool flush) {
         ip->linemode_state = LinemodeState::SuspendedForChar;
         ip->iflags &= ~USING_LINEMODE;
         telnet_negotiate(ip->telnet, TELNET_DONT, TELNET_TELOPT_LINEMODE);
+        break;
+      case LinemodeState::ResumeQueued:
+        // DONT is already in flight. Drop the queued resume and stay in char
+        // mode; the WONT ack must not send DO.
+        ip->linemode_state = LinemodeState::SuspendedForChar;
         break;
       case LinemodeState::SuspendedForChar:
         break;

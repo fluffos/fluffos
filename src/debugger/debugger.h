@@ -126,6 +126,7 @@ enum class RunState : uint8_t {
   kRunning = 0,
   kPauseArmed,
   kStopped,
+  kStoppedPauseArmed,  // stopped, and debug_break() asked to stop again after resume
   kResuming,
   kResumingPauseArmed,
 };
@@ -305,13 +306,16 @@ struct Session {
   bool is_force_closing() const noexcept {
     return conn_state == ClientConnState::kDeferredForceClose;
   }
-  bool is_stopped() const noexcept { return run_state == RunState::kStopped; }
+  bool is_stopped() const noexcept {
+    return run_state == RunState::kStopped || run_state == RunState::kStoppedPauseArmed;
+  }
   bool in_stop_loop() const noexcept {
-    return run_state == RunState::kStopped || run_state == RunState::kResuming ||
-           run_state == RunState::kResumingPauseArmed;
+    return run_state == RunState::kStopped || run_state == RunState::kStoppedPauseArmed ||
+           run_state == RunState::kResuming || run_state == RunState::kResumingPauseArmed;
   }
   bool is_pause_armed() const noexcept {
-    return run_state == RunState::kPauseArmed || run_state == RunState::kResumingPauseArmed;
+    return run_state == RunState::kPauseArmed || run_state == RunState::kStoppedPauseArmed ||
+           run_state == RunState::kResumingPauseArmed;
   }
   bool is_resuming() const noexcept {
     return run_state == RunState::kResuming || run_state == RunState::kResumingPauseArmed;

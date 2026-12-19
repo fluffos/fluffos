@@ -1911,6 +1911,46 @@ TEST_F(DriverTest, TelnetDontTurnsOptionOff) {
   CONFIG_INT(__RC_ENABLE_GMCP__) = saved;
 }
 
+// get_char() that returns before the client's WONT (typeahead, or
+// remove_charmode in the same turn) must still send DO LINEMODE. Sending DO
+// while the DONT is unanswered only queues it inside libtelnet; the WONT
+// then reports EV_DO without a byte on the wire and the client stays in
+// character mode.
+TEST_F(DriverTest, TelnetLinemodeResumeWaitsForWont) {
+  constexpr char kLINEMODE = 34;
+  const std::string do_lm{kIAC, kDO, kLINEMODE};
+  WithTelnetUser(
+      "telnet_lm_resume", [] {},
+      [&](interactive_t* ip, TransportLog& log) {
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kWILL, kLINEMODE}); });
+        ASSERT_EQ(ip->linemode_state, LinemodeState::Active);
+        RunGuarded([&] { set_charmode(ip); });
+        ASSERT_EQ(ip->linemode_state, LinemodeState::SuspendedForChar);
+        const auto before = log.written.size();
+        RunGuarded([&] { set_linemode(ip); });
+        EXPECT_EQ(ip->linemode_state, LinemodeState::ResumeQueued);
+        EXPECT_EQ(log.written.size(), before);
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kWONT, kLINEMODE}); });
+        EXPECT_EQ(ip->linemode_state, LinemodeState::Resuming);
+        EXPECT_NE(log.written.find(do_lm, before), std::string::npos);
+      });
+  WithTelnetUser(
+      "telnet_lm_resume_cancelled", [] {},
+      [&](interactive_t* ip, TransportLog& log) {
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kWILL, kLINEMODE}); });
+        RunGuarded([&] { set_charmode(ip); });
+        RunGuarded([&] { set_linemode(ip); });
+        ASSERT_EQ(ip->linemode_state, LinemodeState::ResumeQueued);
+        const auto before = log.written.size();
+        // Another get_char before the WONT cancels the queued resume.
+        RunGuarded([&] { set_charmode(ip); });
+        EXPECT_EQ(ip->linemode_state, LinemodeState::SuspendedForChar);
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kWONT, kLINEMODE}); });
+        EXPECT_EQ(ip->linemode_state, LinemodeState::SuspendedForChar);
+        EXPECT_EQ(log.written.find(do_lm, before), std::string::npos);
+      });
+}
+
 // The PEER starting compression (SB COMPRESS2, which any client can send)
 // does not mark the driver's own output as compressed.
 TEST_F(DriverTest, TelnetPeerCompressionIsNotOurs) {

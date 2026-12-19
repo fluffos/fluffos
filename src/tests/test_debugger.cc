@@ -4502,6 +4502,45 @@ TEST_F(DebuggerTest, PipelinedRunControlPreservesPauseAndRejectsDuplicateResume)
   }
 }
 
+// debug_break() from an evaluate while already stopped has to survive
+// continue: the VM stops again on the next instruction.
+TEST_F(DebuggerTest, DebugBreakDuringStopSurvivesContinue) {
+  auto& s = dbg::g_session;
+  s.conn_state = dbg::ClientConnState::kAttached;
+  s.run_state = dbg::RunState::kStopped;
+  s.step_mode = dbg::StepMode::kNone;
+
+  lpc_debugger_break();
+  EXPECT_EQ(s.run_state, dbg::RunState::kStoppedPauseArmed);
+  EXPECT_STREQ(s.pause_reason, "breakpoint");
+  EXPECT_STREQ(s.pause_desc, "debug_break()");
+
+  s.outq.clear();
+  dbg::dispatch_message(
+      R"({"type":"request","seq":1,"command":"continue","arguments":{"threadId":1}})");
+  ASSERT_FALSE(s.outq.empty());
+  dbg::djson c1 = dbg::djson::parse(s.outq.back());
+  ASSERT_TRUE(c1["success"].get<bool>()) << c1.dump();
+  EXPECT_EQ(s.run_state, dbg::RunState::kResumingPauseArmed);
+  EXPECT_STREQ(s.pause_desc, "debug_break()");
+  EXPECT_TRUE(s.is_pause_armed());
+  EXPECT_TRUE(g_lpc_debug_flags & LPC_DEBUG_PAUSE_ARMED);
+
+  control_stack_t* saved_csp = csp;
+  csp = &control_stack[0] - 1;
+  s.run_state = dbg::RunState::kStoppedPauseArmed;
+  s.outq.clear();
+  dbg::dispatch_message(
+      R"({"type":"request","seq":2,"command":"stepIn","arguments":{"threadId":1}})");
+  csp = saved_csp;
+  ASSERT_FALSE(s.outq.empty());
+  dbg::djson step = dbg::djson::parse(s.outq.back());
+  ASSERT_TRUE(step["success"].get<bool>()) << step.dump();
+  EXPECT_EQ(s.run_state, dbg::RunState::kResumingPauseArmed);
+  EXPECT_STREQ(s.pause_desc, "debug_break()");
+  EXPECT_NE(s.step_mode, dbg::StepMode::kNone);
+}
+
 TEST_F(DebuggerTest, HeaderBreakpointsLeadingSlashRecompileInitAndReplaceProgram) {
   // Part A: leading-slash header in file_info & moved header line during recompile_object()
   const char* hfile = "data/dbgtest_hdr_recomp.h";
