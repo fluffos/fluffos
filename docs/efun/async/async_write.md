@@ -48,8 +48,32 @@ title: async / async_write
 
 
     With the callback OMITTED, returns a promise instead: fulfilled (with
-    undefined) on success, rejected with the negative int the callback
-    would have received on failure -- `await async_write(f, data, WRITE_OVERWRITE);`.
+    undefined) on success, rejected with -1 on failure. 'await' raises a
+    rejection as an error, so wrap it in acatch() to handle a failed write.
+    acatch() returns:
+
+        0                      - the data was written
+        -1                     - the write failed
+        "*permission denied\n" - valid_write() denied the path
+
+    Inside an async function:
+
+        #include <file.h>
+
+        async void save_report( string file, string data ) {
+            mixed err = acatch( await async_write( file, data, WRITE_OVERWRITE ) );
+
+            if( stringp( err ) )    // an error, such as "*permission denied\n"
+                write( "Could not save the report: " + err );
+            else if( err )          // -1
+                write( "Could not save the report: write failed.\n" );
+            else                    // 0
+                write( "Report saved.\n" );
+        }
+
+    Without acatch(), a failure ends the async function at the 'await', and
+    the function's own promise is rejected with the same value. A plain
+    catch() cannot be used: 'await' inside one is a compile error.
 
 ### NOTE
 

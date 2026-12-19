@@ -38,9 +38,32 @@ title: async / async_getdir
     rejected and never yields 0, so a missing directory and an empty one are
     indistinguishable here -- use file_size() to tell them apart.
 
-
     With the callback OMITTED, returns a promise fulfilled with the sorted
-    array of names -- `string *names = await async_getdir(dir);`.
+    array of names. The promise itself is never rejected, but the call raises
+    an error when valid_read() denies the path, so wrap it in acatch() to
+    handle that. acatch() returns:
+
+        0                      - the array was delivered, possibly empty
+        "*permission denied\n" - valid_read() denied the path
+
+    The names come from the 'await' itself, so assign them inside the
+    acatch():
+
+        async void list_dir( string dir ) {
+            string *names;
+            mixed err = acatch( names = await async_getdir( dir ) );
+
+            if( err )                       // "*permission denied\n"
+                write( "Could not list the directory: " + err );
+            else if( !sizeof( names ) )     // empty, or no such directory
+                write( "No files found.\n" );
+            else
+                write( implode( names, "\n" ) + "\n" );
+        }
+
+    Without acatch(), an error ends the async function at that point, and
+    the function's own promise is rejected with the same value. A plain
+    catch() cannot be used: 'await' inside one is a compile error.
 
 ### NOTE
 
