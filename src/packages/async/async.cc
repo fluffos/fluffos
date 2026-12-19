@@ -1,5 +1,6 @@
 #include "base/package_api.h"
 
+#include "include/file.h"  // LPC-visible write flags
 #include "packages/async/async.h"
 
 #include <chrono>
@@ -215,7 +216,8 @@ int aio_gzread(struct Request* req) {
 
 void* gzwritethread(struct Request* req) {
   int const fd = open(req->path.c_str(),
-                      req->flags & 1 ? O_CREAT | O_WRONLY | O_TRUNC : O_CREAT | O_WRONLY | O_APPEND,
+                      req->flags & WRITE_OVERWRITE ? O_CREAT | O_WRONLY | O_TRUNC
+                                                  : O_CREAT | O_WRONLY | O_APPEND,
                       S_IRWXU | S_IRWXG);
   if (fd < 0) {
     req->ret = -1;
@@ -243,7 +245,8 @@ int aio_gzwrite(struct Request* req) {
 
 void* writethread(struct Request* req) {
   int const fd = open(req->path.c_str(),
-                      req->flags & 1 ? O_CREAT | O_WRONLY | O_TRUNC : O_CREAT | O_WRONLY | O_APPEND,
+                      req->flags & WRITE_OVERWRITE ? O_CREAT | O_WRONLY | O_TRUNC
+                                                  : O_CREAT | O_WRONLY | O_APPEND,
                       S_IRWXU | S_IRWXG);
   if (fd < 0) {
     req->ret = -1;
@@ -458,7 +461,7 @@ int add_write(const char* fname, const char* buf, int size, char flags, function
   capture_command_giver(req);
   req->flags = flags;
   req->path = std::string(fname);
-  if (flags & 2) {
+  if (flags & WRITE_GZIP) {
     return aio_gzwrite(req);
   }
   return aio_write(req);
