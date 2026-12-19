@@ -1,9 +1,21 @@
+#include <file.h>
+
 void do_tests() {
   rm("/wf_test.txt");
   ASSERT_EQ(1, write_file("/wf_test.txt", "one\n"));
   ASSERT_EQ(1, write_file("/wf_test.txt", "two\n"));      // appends
   ASSERT_EQ("one\ntwo\n", read_file("/wf_test.txt"));
-  ASSERT_EQ(1, write_file("/wf_test.txt", "fresh\n", 1));  // flag overwrites
+  ASSERT_EQ(1, write_file("/wf_test.txt", "fresh\n", WRITE_OVERWRITE));  // flag overwrites
   ASSERT_EQ("fresh\n", read_file("/wf_test.txt"));
+
+#ifndef __WASM__  // built without zlib
+  // compressed on disk, and read_file() decompresses it
+  string text = repeat_string("compress me\n", 200);
+  ASSERT_EQ(1, write_file("/wf_test.txt", text, WRITE_OVERWRITE | WRITE_GZIP));
+  ASSERT(file_size("/wf_test.txt") < strlen(text));
+  ASSERT_EQ(text, read_file("/wf_test.txt"));
+  ASSERT_EQ(1, write_file("/wf_test.txt", "more\n", WRITE_APPEND | WRITE_GZIP));
+  ASSERT_EQ(text + "more\n", read_file("/wf_test.txt"));
+#endif
   rm("/wf_test.txt");
 }

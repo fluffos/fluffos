@@ -5,6 +5,7 @@
 #include "base/package_api.h"
 
 #include "base/internal/tracing.h"
+#include "include/file.h"  // LPC-visible write flags
 #include "packages/core/file.h"
 
 #include <iostream>
@@ -309,7 +310,7 @@ int write_file(const char* file, const char* str, int flags) {
 #ifdef HAVE_ZLIB
   gzFile gf;
 #else
-  if (flags & 2) {
+  if (flags & WRITE_GZIP) {
     error("write_file: compressed writes are not available on this driver build.\n");
   }
 #endif
@@ -320,11 +321,11 @@ int write_file(const char* file, const char* str, int flags) {
   }
   file = filev->u.string;
 #ifdef HAVE_ZLIB
-  if (flags & 2) {
-    gf = gzopen(file, (flags & 1) ? "wb" : "ab");
+  if (flags & WRITE_GZIP) {
+    gf = gzopen(file, (flags & WRITE_OVERWRITE) ? "wb" : "ab");
     if (!gf) {
       error("Wrong permissions for opening file /%s for %s.\n\"%s\"\n", file,
-            (flags & 1) ? "overwrite" : "append", strerror(errno));
+            (flags & WRITE_OVERWRITE) ? "overwrite" : "append", strerror(errno));
     }
     auto const len = strlen(str);
     int const written = len > 0 ? gzwrite(gf, str, len) : 0;
@@ -341,10 +342,10 @@ int write_file(const char* file, const char* str, int flags) {
     return 1;
   }
 #endif
-  f = fopen(file, (flags & 1) ? "wb" : "ab");
+  f = fopen(file, (flags & WRITE_OVERWRITE) ? "wb" : "ab");
   if (f == nullptr) {
     error("Wrong permissions for opening file /%s for %s.\n\"%s\"\n", file,
-          (flags & 1) ? "overwrite" : "append", strerror(errno));
+          (flags & WRITE_OVERWRITE) ? "overwrite" : "append", strerror(errno));
   }
   auto const len = strlen(str);
   // A short fwrite() or a failing fclose() (the buffered data is flushed
