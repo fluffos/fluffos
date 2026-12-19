@@ -216,8 +216,8 @@ int aio_gzread(struct Request* req) {
 
 void* gzwritethread(struct Request* req) {
   int const fd = open(req->path.c_str(),
-                      req->flags & WRITE_OVERWRITE ? O_CREAT | O_WRONLY | O_TRUNC
-                                                  : O_CREAT | O_WRONLY | O_APPEND,
+                      (req->flags & WRITE_OVERWRITE) ? O_CREAT | O_WRONLY | O_TRUNC
+                                                      : O_CREAT | O_WRONLY | O_APPEND,
                       S_IRWXU | S_IRWXG);
   if (fd < 0) {
     req->ret = -1;
@@ -245,8 +245,8 @@ int aio_gzwrite(struct Request* req) {
 
 void* writethread(struct Request* req) {
   int const fd = open(req->path.c_str(),
-                      req->flags & WRITE_OVERWRITE ? O_CREAT | O_WRONLY | O_TRUNC
-                                                  : O_CREAT | O_WRONLY | O_APPEND,
+                      (req->flags & WRITE_OVERWRITE) ? O_CREAT | O_WRONLY | O_TRUNC
+                                                      : O_CREAT | O_WRONLY | O_APPEND,
                       S_IRWXU | S_IRWXG);
   if (fd < 0) {
     req->ret = -1;
