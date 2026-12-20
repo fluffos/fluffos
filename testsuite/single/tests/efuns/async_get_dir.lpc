@@ -12,7 +12,12 @@
 #define DIR "/data/async_get_dir_test"
 
 mixed cb_result = "unset";
-void classic_cb(mixed res) { cb_result = res; }
+// the callback forms are awaited through this, not through a deadline
+mixed cb_done;
+void classic_cb(mixed res) {
+  cb_result = res;
+  promise_resolve(cb_done, 1);
+}
 
 async void run_cases() {
   string *specs = ({
@@ -63,12 +68,14 @@ async void run_cases() {
   ASSERT_EQ(({}), await async_get_dir(DIR + "/missing/", -1));
 
   // callback forms: the callback receives the same value
+  cb_done = promise_create();
   ASSERT_EQ(0, async_get_dir(DIR + "/", -1, (: classic_cb :)));
-  await call_out(2);
+  await cb_done;
   ASSERT_EQ(get_dir(DIR + "/", -1), cb_result);
   cb_result = "unset";
+  cb_done = promise_create();
   ASSERT_EQ(0, async_get_dir(DIR + "/*.txt", (: classic_cb :)));
-  await call_out(2);
+  await cb_done;
   ASSERT_EQ(({ "a.txt", "b.txt", "cc.txt" }), cb_result);
 
   rm(DIR + "/a.txt");
