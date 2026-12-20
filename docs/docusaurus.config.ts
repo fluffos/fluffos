@@ -475,6 +475,8 @@ const config: Config = {
       logo: {
         alt: 'FluffOS',
         src: 'img/favicon.svg',
+        width: 32,
+        height: 32,
       },
       items: [
         { to: '/start', label: 'Start', position: 'left' },
