@@ -34,7 +34,9 @@ title: promises / promise_resolve
 
     The driver follows the same rule for the promises it settles that you
     can also hold: the timer promise from `call_out(delay)`, the promise
-    forms of `async_read()`/`async_write()`/`async_getdir()`,
+    forms of the async package's efuns (`async_read()`,
+    `async_read_file()`, `async_write()`, `async_write_file()`,
+    `async_getdir()`, `async_get_dir()`),
     promise_then()'s chained promise and a combinator's result
     (promise_all() and friends). Whatever settles or commits such a
     promise first wins; a later result from the driver is dropped. A

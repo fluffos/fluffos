@@ -1691,7 +1691,7 @@ vm::Value f_secure_random(vm::EfunArgs&, LPC_INT n) {
  * Text still ends at the first NUL within that bound — same as before the
  * Coverity change. Do not call MSTR_SIZE(str) here: Coverity treats reading
  * the malloc header through a file-derived pointer as a tainted offset. */
-static vm::Value file_text_value(char* str, size_t cap) {
+vm::Value file_text_value(char* str, size_t cap) {
   size_t const len = strnlen(str, cap);
   if (u8_validate(reinterpret_cast<const uint8_t*>(str), len)) {
     str = extend_string(str, static_cast<int>(len)); /* counted size = text */

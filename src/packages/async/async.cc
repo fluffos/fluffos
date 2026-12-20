@@ -9,6 +9,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 #ifdef __linux__
 #include <csignal>
 #include <pthread.h>
@@ -46,7 +47,7 @@
 
 namespace {
 
-enum atypes { AREAD, AWRITE, AGETDIR, ADBEXEC, ADONE };
+enum atypes { AREAD, AREAD_FILE, AWRITE, AWRITE_FILE, AGETDIR, AGET_DIR, ADBEXEC, ADONE };
 
 enum astates { BUSY, DONE };
 
@@ -57,6 +58,16 @@ struct Request {
   int handle;
   uint32_t db_generation = 0; /* db_t::generation of `handle` at submit */
   std::string data;
+  /* async_get_dir(): the worker's listing, turned into the LPC result by
+     the main thread. It is empty where get_dir() returns 0. */
+  std::vector<DirEntry> entries;
+  int max_entries = 0;
+  /* async_read_file(): read_file()'s start line and line count, and the
+     size limit. The worker leaves the text in `data` (`ret` is -1 where
+     read_file() returns 0). */
+  LPC_INT start = 0;
+  LPC_INT lines = 0;
+  int max_size = 0;
   function_to_call_t* fun; /* callback form; null in the promise form */
   /* Promise form (issue #1319): settled at delivery instead of calling a
      callback -- fulfilled with the value the callback would have received,
@@ -264,6 +275,84 @@ int aio_write(struct Request* req) {
   return 0;
 }
 
+#ifdef F_ASYNC_READ_FILE
+void* read_file_thread(struct Request* req) {
+  /* read_file()'s buffer is 2 * max + 1 bytes; this request has its own */
+  req->data.resize(2 * static_cast<size_t>(req->max_size) + 1);
+  const char* why = nullptr;
+  const char* text =
+      read_file_text(req->path.c_str(), req->start, req->lines, req->max_size, req->data.data(), &why);
+  if (text) {
+    /* Keep the text only: the request waits for the main thread to deliver
+       it, and many finished reads each holding a whole buffer add up. */
+    size_t const len = strlen(text);
+    req->data.erase(0, text - req->data.data());
+    req->data.resize(len);
+    req->data.shrink_to_fit();
+    req->ret = 0;
+  } else {
+    std::string().swap(req->data);
+    req->ret = -1;
+  }
+  req->status = DONE;
+  return nullptr;
+}
+#endif
+
+#ifdef F_ASYNC_WRITE_FILE
+/* write_file()'s write, on a worker: same open modes ("wb" or "ab", created
+   with fopen()'s permissions), and like write_file() it only succeeds when
+   every byte was written AND the close succeeded. `ret` is what
+   async_write() delivers: 0, or -1 on failure.
+
+   Several workers can run at once (see current_works), so two requests for
+   one file are not ordered. A plain write therefore hands the kernel the
+   whole string in ONE write() on an O_APPEND descriptor, as async_write()
+   does: appends from concurrent requests land whole, never interleaved in
+   stdio-buffer-sized pieces. Only a short write loops. */
+void* write_file_thread(struct Request* req) {
+  const char* mode = (req->flags & 1) ? "wb" : "ab";
+  size_t const len = req->data.size();
+  bool ok = false;
+
+  if (req->flags & 2) {
+    gzFile gf = gzopen(req->path.c_str(), mode);
+    if (gf) {
+      int const written = len > 0 ? gzwrite(gf, req->data.data(), len) : 0;
+      ok = (written == static_cast<int>(len));
+      if (gzclose(gf) != Z_OK) {
+        ok = false;
+      }
+    }
+  } else {
+    int const fd = open(req->path.c_str(),
+                        O_CREAT | O_WRONLY | ((req->flags & 1) ? O_TRUNC : O_APPEND),
+                        S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH);
+    if (fd >= 0) {
+      size_t done = 0;
+      ok = true;
+      while (done < len) {
+        auto const n = write(fd, req->data.data() + done, len - done);
+        if (n < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          ok = false;
+          break;
+        }
+        done += n;
+      }
+      if (close(fd) != 0) {
+        ok = false;
+      }
+    }
+  }
+  req->ret = ok ? 0 : -1;
+  req->status = DONE;
+  return nullptr;
+}
+#endif
+
 void* readthread(struct Request* req) {
   int const fd = open(req->path.c_str(), O_RDONLY);
   if (fd < 0) {
@@ -387,6 +476,18 @@ int aio_getdir(struct Request* req) {
   return 0;
 }
 
+#endif
+
+#ifdef F_ASYNC_GET_DIR
+void* get_dir_thread(struct Request* req) {
+  ScopedTracer const work_tracer("get_dir", EventCategory::DEFAULT, [=] { return json{req->path}; });
+
+  if (!scan_dir(req->path.c_str(), req->flags, req->max_entries, &req->entries)) {
+    req->entries.clear();
+  }
+  req->status = DONE;
+  return nullptr;
+}
 #endif
 
 /* Denied valid_read/valid_write path, shared by the add_* helpers: no
@@ -542,6 +643,33 @@ void handle_getdir(struct Request* req) {
 }
 #endif
 
+#ifdef F_ASYNC_READ_FILE
+void handle_read_file(struct Request* req) {
+  /* delivered as async_read() delivers: the text, or -1 where read_file()
+     returns 0 -- to the callback as its argument, to the promise as a
+     rejection */
+  vm::Call result;
+  if (req->ret < 0) {
+    result.push(req->ret);
+    deliver_result(result, req, /*rejected=*/1);
+    return;
+  }
+  char* str = string_copy(req->data.c_str(), "async_read_file: result");
+  result.push(file_text_value(str, req->data.size()));
+  deliver_result(result, req, 0);
+}
+#endif
+
+#ifdef F_ASYNC_GET_DIR
+void handle_get_dir(struct Request* req) {
+  /* delivered as async_getdir() delivers: always an array, empty where
+     get_dir() returns 0 */
+  vm::Call result;
+  result.push(vm::Value::refed(dir_entries_to_array(req->entries, req->flags)));
+  deliver_result(result, req, 0);
+}
+#endif
+
 void handle_write(struct Request* req) {
   int const val = req->ret;
   vm::Call result;
@@ -602,6 +730,21 @@ void check_reqs() {
 #ifdef F_ASYNC_GETDIR
       case AGETDIR:
         handle_getdir(req);
+        break;
+#endif
+#ifdef F_ASYNC_READ_FILE
+      case AREAD_FILE:
+        handle_read_file(req);
+        break;
+#endif
+#ifdef F_ASYNC_WRITE_FILE
+      case AWRITE_FILE:
+        handle_write(req); /* delivered as async_write() delivers */
+        break;
+#endif
+#ifdef F_ASYNC_GET_DIR
+      case AGET_DIR:
+        handle_get_dir(req);
         break;
 #endif
 #ifdef F_ASYNC_DB_EXEC
@@ -739,6 +882,181 @@ vm::Value f_async_write(vm::EfunArgs& f, vm::StringArg file, vm::StringArg buf, 
   }
 
   add_write(path, buf.c_str(), buf.size(), flags, fun, prom);
+  if (prom) {
+    prom->ref++;
+    return vm::Value::refed(prom);
+  }
+  return 0;
+}
+#endif
+
+/* The "[flag,] [callback]" tail async_write_file() and async_get_dir()
+   share: `first` is the index of the argument that is either of them.
+   Returns the callback's argument index, or -1 for the promise form. */
+static int flag_and_callback(const char* efun, int first, const std::optional<vm::Arg>& flag_or_callback,
+                             const std::optional<funptr_t*>& callback, int* flags) {
+  *flags = 0;
+  if (callback) {
+    if (!flag_or_callback->is(T_NUMBER)) {
+      error("Bad argument %d to %s(): a callback is already given as argument %d.\n", first + 1, efun,
+            first + 2);
+    }
+    *flags = flag_or_callback->number();
+    return first + 1;
+  }
+  if (flag_or_callback) {
+    if (flag_or_callback->is(T_NUMBER)) {
+      *flags = flag_or_callback->number();
+      return -1;
+    }
+    return first;
+  }
+  return -1;
+}
+
+#ifdef F_ASYNC_READ_FILE
+vm::Value f_async_read_file(vm::EfunArgs& f, vm::StringArg file, std::optional<vm::Arg> a1,
+                            std::optional<vm::Arg> a2, std::optional<funptr_t*> a3) {
+  /* (file), (file, start), (file, start, lines), each with or without a
+     trailing callback: every argument before the callback is a number. */
+  LPC_INT start = 0, lines = 0;
+  int callback_index = -1;
+  const int given = a3 ? 3 : a2 ? 2 : a1 ? 1 : 0;
+  const std::optional<vm::Arg>* args[] = {&a1, &a2};
+  if (given == 3) {
+    callback_index = 3;
+  } else if (given > 0 && (*args[given - 1])->is(T_FUNCTION)) {
+    callback_index = given;
+  }
+  const int numbers = callback_index >= 0 ? given - 1 : given;
+  for (int i = 0; i < numbers; i++) {
+    if (!(*args[i])->is(T_NUMBER)) {
+      error("Bad argument %d to async_read_file(): only the last argument may be a callback.\n",
+            i + 2);
+    }
+    (i == 0 ? start : lines) = (*args[i])->number();
+  }
+
+  /* before any ownership is taken -- see f_async_read() */
+  vm::Value pathv = check_valid_path(file.c_str(), current_object, "read_file", 0);
+  if (!pathv.is(T_STRING)) {
+    error("permission denied\n");
+  }
+
+  function_to_call_t* fun = nullptr;
+  promise_t* prom = nullptr;
+  if (callback_index >= 0) {
+    std::unique_ptr<function_to_call_t> cb(new function_to_call_t);
+    f.process_callback(callback_index, cb.get());
+    cb->f.fp->hdr.ref++;
+    f.pop_back(1);
+    fun = cb.release();
+  } else {
+    prom = promise_alloc(PromiseKind::kIo);
+  }
+
+  auto* req = new Request();
+  req->fun = fun;
+  req->prom = prom;
+  req->type = AREAD_FILE;
+  req->start = start;
+  req->lines = lines;
+  req->max_size = CONFIG_INT(__MAX_READ_FILE_SIZE__);
+  capture_command_giver(req);
+  req->path = pathv->u.string;
+  req->status = BUSY;
+  do_stuff(read_file_thread, req);
+
+  if (prom) {
+    prom->ref++;
+    return vm::Value::refed(prom);
+  }
+  return 0;
+}
+#endif
+
+#ifdef F_ASYNC_WRITE_FILE
+vm::Value f_async_write_file(vm::EfunArgs& f, vm::StringArg file, vm::StringArg str,
+                             std::optional<vm::Arg> flag_or_callback, std::optional<funptr_t*> callback) {
+  /* (file, str), (file, str, flag), (file, str, callback),
+     (file, str, flag, callback) */
+  int flags;
+  int const callback_index = flag_and_callback("async_write_file", 2, flag_or_callback, callback, &flags);
+
+  /* before any ownership is taken -- see f_async_read() */
+  vm::Value pathv = check_valid_path(file.c_str(), current_object, "write_file", 1);
+  if (!pathv.is(T_STRING)) {
+    error("permission denied\n");
+  }
+
+  function_to_call_t* fun = nullptr;
+  promise_t* prom = nullptr;
+  if (callback_index >= 0) {
+    std::unique_ptr<function_to_call_t> cb(new function_to_call_t);
+    f.process_callback(callback_index, cb.get());
+    cb->f.fp->hdr.ref++;
+    f.pop_back(1);
+    fun = cb.release();
+  } else {
+    prom = promise_alloc(PromiseKind::kIo);
+  }
+
+  auto* req = new Request();
+  req->data = std::string(str.c_str(), str.size());
+  req->fun = fun;
+  req->prom = prom;
+  req->type = AWRITE_FILE;
+  req->flags = flags;
+  capture_command_giver(req);
+  req->path = pathv->u.string;
+  req->status = BUSY;
+  do_stuff(write_file_thread, req);
+
+  if (prom) {
+    prom->ref++;
+    return vm::Value::refed(prom);
+  }
+  return 0;
+}
+#endif
+
+#ifdef F_ASYNC_GET_DIR
+vm::Value f_async_get_dir(vm::EfunArgs& f, vm::StringArg spec, std::optional<vm::Arg> flag_or_callback,
+                          std::optional<funptr_t*> callback) {
+  /* (spec), (spec, flag), (spec, callback), (spec, flag, callback) */
+  int flags;
+  int const callback_index = flag_and_callback("async_get_dir", 1, flag_or_callback, callback, &flags);
+
+  /* before any ownership is taken -- see f_async_read(). get_dir() itself
+   * asks valid_read as "stat"; so does this. */
+  vm::Value pathv = check_valid_path(spec.c_str(), current_object, "stat", 0);
+  if (!pathv.is(T_STRING)) {
+    error("permission denied\n");
+  }
+
+  function_to_call_t* fun = nullptr;
+  promise_t* prom = nullptr;
+  if (callback_index >= 0) {
+    std::unique_ptr<function_to_call_t> cb(new function_to_call_t);
+    f.process_callback(callback_index, cb.get());
+    cb->f.fp->hdr.ref++;
+    f.pop_back(1);
+    fun = cb.release();
+  } else {
+    prom = promise_alloc(PromiseKind::kIo);
+  }
+
+  auto* req = new Request();
+  req->fun = fun;
+  req->prom = prom;
+  req->type = AGET_DIR;
+  req->flags = flags;
+  req->max_entries = CONFIG_INT(__MAX_ARRAY_SIZE__);
+  capture_command_giver(req);
+  req->path = pathv->u.string;
+  req->status = BUSY;
+  do_stuff(get_dir_thread, req);
+
   if (prom) {
     prom->ref++;
     return vm::Value::refed(prom);
