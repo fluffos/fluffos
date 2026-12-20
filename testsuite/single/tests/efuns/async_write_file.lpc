@@ -1,0 +1,93 @@
+// async_write_file() takes write_file()'s arguments -- the flag is
+// optional and means what it means there (0 append, 1 overwrite, 2 gzip)
+// -- and delivers what async_write() delivers: undefined on success, -1 on
+// failure (to the callback as its argument, to the promise as a rejection).
+//
+// The async package is off on wasm (worker threads), hence the guard.
+// run_cases() finishes long after do_tests() returns, so it is declared
+// with an EXIT LATCH (see async_pkg_await.lpc).
+
+#ifdef __PACKAGE_ASYNC__
+#define FILE "/data/async_write_file_test.txt"
+#define MISSING "/data/async_write_file_no_such_dir/x.txt"
+
+mixed *cb_args = ({});
+// the callback forms are awaited through this, not through a deadline
+mixed cb_done;
+void classic_cb(mixed *args...) {
+  cb_args = args;
+  promise_resolve(cb_done, 1);
+}
+
+async void run_cases() {
+  mixed err;
+
+  rm(FILE);
+
+  // no flag: append, as write_file() does
+  ASSERT(undefinedp(await async_write_file(FILE, "one\n")));
+  // the bytes as given: no newline translation (Windows), as write_file()
+  ASSERT_EQ(4, file_size(FILE));
+  ASSERT(undefinedp(await async_write_file(FILE, "two\n")));
+  ASSERT_EQ("one\ntwo\n", read_file(FILE));
+
+  // flag 0 is the same; flag 1 overwrites
+  ASSERT(undefinedp(await async_write_file(FILE, "three\n", 0)));
+  ASSERT_EQ("one\ntwo\nthree\n", read_file(FILE));
+  ASSERT(undefinedp(await async_write_file(FILE, "fresh\n", 1)));
+  ASSERT_EQ("fresh\n", read_file(FILE));
+
+  // an empty string still succeeds, and still truncates with flag 1
+  ASSERT(undefinedp(await async_write_file(FILE, "", 1)));
+  ASSERT_EQ(0, file_size(FILE));
+
+  // flag 2 compresses; read_file() reads it back transparently
+  ASSERT(undefinedp(await async_write_file(FILE, "zipped\n", 3)));
+  ASSERT_EQ("zipped\n", read_file(FILE));
+
+  // failure, promise form: rejected with -1, as async_write()'s is
+  err = acatch(await async_write_file(MISSING, "x"));
+  ASSERT_EQ(-1, err);
+  err = acatch(await async_write_file(MISSING, "x", 1));
+  ASSERT_EQ(-1, err);
+
+  // callback forms: undefined on success, -1 on failure
+  cb_done = promise_create();
+  ASSERT_EQ(0, async_write_file(FILE, "cb\n", 1, (: classic_cb :)));
+  await cb_done;
+  ASSERT_EQ(1, sizeof(cb_args));
+  ASSERT(undefinedp(cb_args[0]));
+  ASSERT_EQ("cb\n", read_file(FILE));
+
+  cb_args = ({});
+  cb_done = promise_create();
+  ASSERT_EQ(0, async_write_file(FILE, "more\n", (: classic_cb :)));
+  await cb_done;
+  ASSERT_EQ(1, sizeof(cb_args));
+  ASSERT(undefinedp(cb_args[0]));
+  ASSERT_EQ("cb\nmore\n", read_file(FILE));
+
+  cb_done = promise_create();
+  ASSERT_EQ(0, async_write_file(MISSING, "x", (: classic_cb :)));
+  await cb_done;
+  ASSERT_EQ(({ -1 }), cb_args);
+
+  rm(FILE);
+  RELEASE_LATCH("async_write_file matches write_file");
+}
+
+void do_tests() {
+  mixed p;
+
+  p = async_write_file(FILE, "", 1);
+  ASSERT_EQ("promise", typeof(p));
+
+  // two callbacks
+  ASSERT(catch(async_write_file(FILE, "x", (: classic_cb :), (: classic_cb :))));
+
+  EXPECT_LATCH("async_write_file matches write_file");
+  call_out(function() { run_cases(); }, 1);
+}
+#else
+void do_tests() { ASSERT(1); }
+#endif

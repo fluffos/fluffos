@@ -1,0 +1,109 @@
+// async_get_dir() takes get_dir()'s arguments -- a file specification and
+// an optional flag -- and delivers the listing get_dir() returns for them,
+// except that, like async_getdir(), it always delivers an array: an empty
+// one where get_dir() returns 0. Each case is compared against get_dir()
+// itself, so the two cannot drift apart.
+//
+// The async package is off on wasm (worker threads), hence the guard.
+// run_cases() finishes long after do_tests() returns, so it is declared
+// with an EXIT LATCH (see async_pkg_await.lpc).
+
+#ifdef __PACKAGE_ASYNC__
+#define DIR "/data/async_get_dir_test"
+
+mixed cb_result = "unset";
+// the callback forms are awaited through this, not through a deadline
+mixed cb_done;
+void classic_cb(mixed res) {
+  cb_result = res;
+  promise_resolve(cb_done, 1);
+}
+
+async void run_cases() {
+  string *specs = ({
+    DIR + "/",          // contents of the directory
+    DIR + "/.",         // the same
+    DIR,                // the directory itself, as one entry
+    DIR + "/a.txt",     // one plain file
+    DIR + "/sub",       // one subdirectory
+    DIR + "/*.txt",     // wildcards
+    DIR + "/?.txt",
+    DIR + "/sub/",      // an empty directory
+    DIR + "/nomatch*",  // a pattern matching nothing
+    DIR + "/missing/",  // no such directory
+  });
+  mixed got;
+
+  foreach (string spec in specs) {
+    foreach (int flag in ({ 0, -1 })) {
+      got = await async_get_dir(spec, flag);
+      ASSERT_EQ(get_dir(spec, flag) || ({}), got);
+    }
+    // the flag defaults to 0, as get_dir()'s does
+    got = await async_get_dir(spec);
+    ASSERT_EQ(get_dir(spec) || ({}), got);
+  }
+
+  // "/" lists the mudlib root. Other tests create and remove files there
+  // while this runs, so only its shape is checked, not its contents.
+  got = await async_get_dir("/");
+  ASSERT(arrayp(got));
+  ASSERT(sizeof(got) > 0);
+  ASSERT(stringp(got[0]));
+
+  // the shapes themselves, not only agreement with get_dir()
+  ASSERT_EQ(({ "a.txt", "b.txt", "cc.txt", "sub" }), await async_get_dir(DIR + "/"));
+  got = await async_get_dir(DIR + "/", -1);
+  ASSERT_EQ(4, sizeof(got));
+  ASSERT_EQ("a.txt", got[0][0]);
+  ASSERT_EQ(5, got[0][1]);
+  ASSERT(got[0][2] > 0);
+  ASSERT_EQ("sub", got[3][0]);
+  ASSERT_EQ(-2, got[3][1]);
+  got = await async_get_dir(DIR, -1);
+  ASSERT_EQ(1, sizeof(got));
+  ASSERT_EQ(({ "async_get_dir_test", -2 }), got[0][0..1]);
+  // no such directory: an empty array, as async_getdir() delivers
+  ASSERT_EQ(({}), await async_get_dir(DIR + "/missing/"));
+  ASSERT_EQ(({}), await async_get_dir(DIR + "/missing/", -1));
+
+  // callback forms: the callback receives the same value
+  cb_done = promise_create();
+  ASSERT_EQ(0, async_get_dir(DIR + "/", -1, (: classic_cb :)));
+  await cb_done;
+  ASSERT_EQ(get_dir(DIR + "/", -1), cb_result);
+  cb_result = "unset";
+  cb_done = promise_create();
+  ASSERT_EQ(0, async_get_dir(DIR + "/*.txt", (: classic_cb :)));
+  await cb_done;
+  ASSERT_EQ(({ "a.txt", "b.txt", "cc.txt" }), cb_result);
+
+  rm(DIR + "/a.txt");
+  rm(DIR + "/b.txt");
+  rm(DIR + "/cc.txt");
+  rmdir(DIR + "/sub");
+  rmdir(DIR);
+  RELEASE_LATCH("async_get_dir matches get_dir");
+}
+
+void do_tests() {
+  mixed p;
+
+  mkdir(DIR);
+  mkdir(DIR + "/sub");
+  write_file(DIR + "/a.txt", "alpha", 1);
+  write_file(DIR + "/b.txt", "beta", 1);
+  write_file(DIR + "/cc.txt", "gamma", 1);
+
+  p = async_get_dir(DIR + "/", -1);
+  ASSERT_EQ("promise", typeof(p));
+
+  // two callbacks, or a non-flag where the flag goes
+  ASSERT(catch(async_get_dir(DIR, (: classic_cb :), (: classic_cb :))));
+
+  EXPECT_LATCH("async_get_dir matches get_dir");
+  call_out(function() { run_cases(); }, 1);
+}
+#else
+void do_tests() { ASSERT(1); }
+#endif

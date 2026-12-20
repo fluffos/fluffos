@@ -1,0 +1,107 @@
+// async_get_dir() delivers on the main thread, some time after the worker
+// listed the directory, and `maximum array size` can be lowered in between
+// (set_config()). The delivery built an array of every entry the worker
+// found: over the new limit that raised "Illegal array size" outside any
+// error context and took the driver down. It is capped against the limit as
+// it stands at delivery now, as async_getdir()'s is.
+//
+// Driven from a call_out under an exit latch: the callback runs once the
+// event loop does. It runs once every other latch has cleared (see start()),
+// and the callback restores the limit. A fallback call_out
+// restores it (and fails the test) if the callback never arrives, so a lost
+// delivery cannot leave the rest of the run under the lowered limit.
+#ifdef __PACKAGE_ASYNC__
+#define DIR "/data/async_get_dir_limit/"
+#define MAX_ARRAY_SIZE_SLOT 267 // __MAX_ARRAY_SIZE__ (CFG_INT(11))
+#define LIMIT 4000
+#define COUNT (LIMIT + 1)
+#define LATCH "async_get_dir capped at delivery"
+// seconds; well inside the runner's wait for outstanding latches
+#define GIVE_UP 30
+// seconds to wait for the other tests' latches to clear before giving up
+#define WAIT_ALONE 20
+
+int orig_max = get_config(MAX_ARRAY_SIZE_SLOT);
+int finished;
+int waited;
+
+void cleanup() {
+  foreach (string f in get_dir(DIR)) {
+    rm(DIR + f);
+  }
+  rmdir(DIR);
+}
+
+// restores the limit, removes the fixture and releases the latch, once
+void finish() {
+  if (finished) {
+    return;
+  }
+  finished = 1;
+  set_config(MAX_ARRAY_SIZE_SLOT, orig_max);
+  remove_call_out("gave_up");
+  cleanup();
+  RELEASE_LATCH(LATCH);
+}
+
+void got(mixed names) {
+  if (finished) {
+    return;
+  }
+  set_config(MAX_ARRAY_SIZE_SLOT, orig_max);
+  ASSERT(arrayp(names));
+  if (arrayp(names)) {
+    ASSERT_EQ(LIMIT, sizeof(names));
+    ASSERT_EQ(get_dir(DIR)[0..LIMIT - 1], names);
+  }
+  finish();
+}
+
+void gave_up() {
+  if (finished) {
+    return;
+  }
+  ASSERT2(0, "async_get_dir() callback never arrived");
+  finish();
+}
+
+void run() {
+  if (file_size(DIR) == -2) {
+    cleanup();
+  }
+  mkdir(DIR);
+  for (int i = 0; i < COUNT; i++) {
+    write_file(DIR + "entry_" + i, "x");
+  }
+  ASSERT(orig_max > COUNT);
+  async_get_dir(DIR, (: got :));
+  set_config(MAX_ARRAY_SIZE_SLOT, LIMIT);
+  call_out("gave_up", GIVE_UP);
+}
+
+// The limit is global, and every other test's deferred work runs in this
+// same stretch after the suite: lowered under them, it fails whichever one
+// builds a larger array (the master's own include log is one). So this
+// waits until its latch is the only one outstanding, and only then touches
+// the limit.
+void start() {
+  if (sizeof("/single/master"->query_latches()) > 1) {
+    if (waited++ < WAIT_ALONE) {
+      call_out("start", 1);
+      return;
+    }
+    ASSERT2(0, "other tests never finished, so the limit was never lowered");
+    finish();
+    return;
+  }
+  run();
+}
+#endif
+
+void do_tests() {
+#ifdef __PACKAGE_ASYNC__
+  EXPECT_LATCH(LATCH);
+  call_out("start", 1);
+#endif
+  ASSERT(1);
+}

@@ -6,6 +6,16 @@
 mixed async_read(string, void | function);
 mixed async_write(string, string, int, void | function);
 mixed async_getdir(string, void | function);
+/* get_dir()'s file specification and flag:
+   `mixed *files = await async_get_dir("/dir/", -1);` */
+/* The next three take their sync efun's arguments (plus the optional
+   trailing callback) and deliver what async_read(), async_write() and
+   async_getdir() deliver.
+   read_file()'s optional start line and line count: */
+mixed async_read_file(string, void | int | function, void | int | function, void | function);
+/* write_file()'s optional flag: */
+mixed async_write_file(string, string, void | int | function, void | function);
+mixed async_get_dir(string, void | int | function, void | function);
 #ifdef PACKAGE_DB
 /* Same split as async_read(): callback present -> classic form, returns 0;
    callback omitted -> PROMISE fulfilled with the row count (the callback's

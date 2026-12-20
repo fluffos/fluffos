@@ -7,6 +7,7 @@
 #include "base/internal/tracing.h"
 #include "packages/core/file.h"
 
+#include <algorithm>
 #include <iostream>
 #include <string>
 #include <cerrno>
@@ -85,47 +86,11 @@ namespace fs = ghc::filesystem;
 
 static int match_string(char* /*match*/, char* /*str*/);
 static int do_move(const char* from, const char* to, int flag);
-static int pstrcmp(const void* /*p1*/, const void* /*p2*/);
-static int parrcmp(const void* /*p1*/, const void* /*p2*/);
-static void encode_stat(svalue_t* /*vp*/, int /*flags*/, char* /*str*/, struct stat* /*st*/);
 
 enum { MAX_LINES = 50 };
 
-/*
- * These are used by qsort in get_dir().
- */
-static int pstrcmp(const void* p1, const void* p2) {
-  auto* x = (svalue_t*)p1;
-  auto* y = (svalue_t*)p2;
-
-  return strcmp(x->u.string, y->u.string);
-}
-
-static int parrcmp(const void* p1, const void* p2) {
-  auto* x = (svalue_t*)p1;
-  auto* y = (svalue_t*)p2;
-
-  return strcmp(x->u.arr->item[0].u.string, y->u.arr->item[0].u.string);
-}
-
-static void encode_stat(svalue_t* vp, int flags, char* str, struct stat* st) {
-  if (flags == -1) {
-    array_t* v = allocate_empty_array(3);
-
-    v->item[0].type = T_STRING;
-    v->item[0].subtype = STRING_MALLOC;
-    v->item[0].u.string = string_copy(str, "encode_stat");
-    v->item[1].type = T_NUMBER;
-    v->item[1].u.number = ((st->st_mode & S_IFDIR) ? -2 : st->st_size);
-    v->item[2].type = T_NUMBER;
-    v->item[2].u.number = st->st_mtime;
-    vp->type = T_ARRAY;
-    vp->u.arr = v;
-  } else {
-    vp->type = T_STRING;
-    vp->subtype = STRING_MALLOC;
-    vp->u.string = string_copy(str, "encode_stat");
-  }
+static LPC_INT dir_entry_size(const struct stat* st) {
+  return (st->st_mode & S_IFDIR) ? -2 : st->st_size;
 }
 
 /*
@@ -149,14 +114,16 @@ static void encode_stat(svalue_t* vp, int flags, char* str, struct stat* st) {
  *    name of file,
  *    size of file,
  *    last update of file.
+ *
+ * The listing is split in two so async_get_dir() returns exactly what
+ * get_dir() does: scan_dir() does the filesystem work and touches no LPC
+ * state (it runs on an async worker thread), dir_entries_to_array() builds
+ * the LPC value on the main thread.
  */
 /* WIN32 should be fixed to do this correctly (i.e. no ifdefs for it) */
 enum { MAX_FNAME_SIZE = 255, MAX_PATH_LEN = 1024 };
-array_t* get_dir(const char* path, int flags) {
-  auto max_array_size = CONFIG_INT(__MAX_ARRAY_SIZE__);
-
-  array_t* v;
-  int i, count = 0;
+bool scan_dir(const char* path, int flags, int max_entries, std::vector<DirEntry>* out) {
+  int count = 0;
   DIR* dirp;
   int namelen, do_match = 0;
 
@@ -167,16 +134,8 @@ array_t* get_dir(const char* path, int flags) {
   char regexppath[MAX_FNAME_SIZE + MAX_PATH_LEN + 2];
   char* p;
 
-  if (!path) {
-    return nullptr;
-  }
-
-  vm::Value pathv = check_valid_path(path, current_object, "stat", 0);
-
-  if (!pathv.is(T_STRING)) {
-    return nullptr;
-  }
-  path = pathv->u.string;
+  out->clear();
+  memset(&st, 0, sizeof(st));
 
   if (strlen(path) < 2) {
     temppath[0] = path[0] ? path[0] : '.';
@@ -199,7 +158,7 @@ array_t* get_dir(const char* path, int flags) {
 
   if (stat(temppath, &st) < 0) {
     if (*p == '\0') {
-      return nullptr;
+      return false;
     }
     if (p != temppath) {
       strcpy(regexppath, p + 1);
@@ -213,40 +172,12 @@ array_t* get_dir(const char* path, int flags) {
     if (*p == '/' && *(p + 1) != '\0') {
       p++;
     }
-    v = allocate_empty_array(1);
-    encode_stat(&v->item[0], flags, p, &st);
-    return v;
+    out->push_back({p, dir_entry_size(&st), static_cast<LPC_INT>(st.st_mtime)});
+    return true;
   }
   if ((dirp = opendir(temppath)) == nullptr) {
-    return nullptr;
+    return false;
   }
-  /*
-   * Count files
-   */
-  for (de = readdir(dirp); de; de = readdir(dirp)) {
-    namelen = strlen(de->d_name);
-    if (!do_match && (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)) {
-      continue;
-    }
-    if (do_match && !match_string(regexppath, de->d_name)) {
-      continue;
-    }
-    count++;
-    if (count >= max_array_size) {
-      break;
-    }
-  }
-
-  /*
-   * Make array and put files on it.
-   */
-  v = allocate_empty_array(count);
-  if (count == 0) {
-    /* This is the easy case :-) */
-    closedir(dirp);
-    return v;
-  }
-  rewinddir(dirp);
   endtemp = temppath + strlen(temppath);
 
   // Append '/' only if it fits (leaving room for the terminator); the
@@ -256,7 +187,7 @@ array_t* get_dir(const char* path, int flags) {
     *endtemp = '\0';
   }
 
-  for (i = 0, de = readdir(dirp); i < count; de = readdir(dirp)) {
+  for (de = readdir(dirp); de && count < max_entries; de = readdir(dirp)) {
     namelen = strlen(de->d_name);
     if (!do_match && (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)) {
       continue;
@@ -264,7 +195,6 @@ array_t* get_dir(const char* path, int flags) {
     if (do_match && !match_string(regexppath, de->d_name)) {
       continue;
     }
-    de->d_name[namelen] = '\0';
     if (flags == -1) {
       /*
        * We'll have to .... sigh.... stat() the file to get some add'tl
@@ -279,13 +209,64 @@ array_t* get_dir(const char* path, int flags) {
         memset(&st, 0, sizeof(st));
       }
     }
-    encode_stat(&v->item[i], flags, de->d_name, &st);
-    i++;
+    out->push_back({de->d_name, dir_entry_size(&st), static_cast<LPC_INT>(st.st_mtime)});
+    count++;
   }
   closedir(dirp);
   /* Sort the names. */
-  qsort((void*)v->item, count, sizeof v->item[0], (flags == -1) ? parrcmp : pstrcmp);
+  std::sort(out->begin(), out->end(),
+            [](const DirEntry& x, const DirEntry& y) { return strcmp(x.name.c_str(), y.name.c_str()) < 0; });
+  return true;
+}
+
+array_t* dir_entries_to_array(const std::vector<DirEntry>& entries, int flags) {
+  array_t* v = allocate_empty_array(entries.size());
+
+  for (size_t i = 0; i < entries.size(); i++) {
+    const DirEntry& e = entries[i];
+    svalue_t* vp = &v->item[i];
+    char* name = new_string(e.name.size(), "encode_stat");
+    memcpy(name, e.name.c_str(), e.name.size() + 1);
+
+    if (flags == -1) {
+      array_t* info = allocate_empty_array(3);
+
+      info->item[0].type = T_STRING;
+      info->item[0].subtype = STRING_MALLOC;
+      info->item[0].u.string = name;
+      info->item[1].type = T_NUMBER;
+      info->item[1].subtype = 0;
+      info->item[1].u.number = e.size;
+      info->item[2].type = T_NUMBER;
+      info->item[2].subtype = 0;
+      info->item[2].u.number = e.mtime;
+      vp->type = T_ARRAY;
+      vp->u.arr = info;
+    } else {
+      vp->type = T_STRING;
+      vp->subtype = STRING_MALLOC;
+      vp->u.string = name;
+    }
+  }
   return v;
+}
+
+array_t* get_dir(const char* path, int flags) {
+  if (!path) {
+    return nullptr;
+  }
+
+  vm::Value pathv = check_valid_path(path, current_object, "stat", 0);
+
+  if (!pathv.is(T_STRING)) {
+    return nullptr;
+  }
+
+  std::vector<DirEntry> entries;
+  if (!scan_dir(pathv->u.string, flags, CONFIG_INT(__MAX_ARRAY_SIZE__), &entries)) {
+    return nullptr;
+  }
+  return dir_entries_to_array(entries, flags);
 }
 
 int remove_file(const char* path) {
@@ -374,13 +355,52 @@ char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
     return nullptr;
   }
 
-  const char* real_file;
-
   vm::Value real_filev = check_valid_path(file, current_object, "read_file", 0);
   if (!real_filev.is(T_STRING)) {
     return nullptr;
   }
-  real_file = real_filev->u.string;
+
+  /* Sized for the limit in force; the limit can be raised at run time
+     (set_config()), and read_file_text() reads up to twice the limit it is
+     given, so the buffer has to grow with it. */
+  static char* the_buff = nullptr;
+  static LPC_INT the_buff_limit = 0;
+  if (!the_buff || read_file_max_size > the_buff_limit) {
+    if (the_buff) {
+      FREE(the_buff);
+      the_buff = nullptr;
+    }
+    the_buff = reinterpret_cast<char*>(
+        DMALLOC(2 * static_cast<size_t>(read_file_max_size) + 1, TAG_PERMANENT, "read_file: theBuff"));
+    the_buff_limit = read_file_max_size;
+  }
+
+  const char* why = nullptr;
+  const char* text =
+      read_file_text(real_filev->u.string, start, lines, read_file_max_size, the_buff, &why);
+  if (!text) {
+    debug(file, "read_file: %s: %s.\n", why, file);
+    return nullptr;
+  }
+  return string_copy(text, "read_file: result");
+}
+
+/*
+ * read_file()'s file work, shared with async_read_file() so both return the
+ * same text. `real_file` has been through check_valid_path(); `buff` holds
+ * 2 * max_size + 1 bytes. Returns the NUL-terminated text, which lies inside
+ * `buff`, or nullptr with *why saying what went wrong. Touches no LPC state,
+ * so a worker thread may run it on a buffer of its own.
+ */
+const char* read_file_text(const char* real_file, LPC_INT start, LPC_INT lines, int max_size,
+                           char* buff, const char** why) {
+  const auto read_file_max_size = max_size;
+  char* const the_buff = buff;
+
+  if (lines < 0) {
+    *why = "trying to read negative lines";
+    return nullptr;
+  }
 
   try {
     auto fs_real_file = fs::u8path(real_file);
@@ -389,18 +409,18 @@ char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
      * file doesn't exist, or is really a directory
      */
     if (!fs::exists(fs_real_file) || fs::is_directory(fs_real_file)) {
+      *why = "no such file";
       return nullptr;
     }
 
     if (fs::is_empty(fs_real_file)) {
       /* zero length file */
-      char* result = new_string(0, "read_file: empty");
-      result[0] = '\0';
-      return result;
+      the_buff[0] = '\0';
+      return the_buff;
     }
 
   } catch (fs::filesystem_error& err) {
-    debug(file, "read_file: filesystem error: %s (%d).\n", err.what(), err.code().value());
+    *why = "filesystem error";
     return nullptr;
   }
 
@@ -413,14 +433,8 @@ char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
 #endif
 
   if (f == nullptr) {
-    debug(file, "read_file: fail to open: %s.\n", file);
+    *why = "fail to open";
     return nullptr;
-  }
-
-  static char* the_buff = nullptr;
-  if (!the_buff) {
-    the_buff = reinterpret_cast<char*>(
-        DMALLOC(2 * read_file_max_size + 1, TAG_PERMANENT, "read_file: theBuff"));
   }
 
 #ifdef HAVE_ZLIB
@@ -432,7 +446,7 @@ char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
 #endif
 
   if (total_bytes_read <= 0) {
-    debug(file, "read_file: read error: %s.\n", file);
+    *why = "read error";
     return nullptr;
   }
   the_buff[total_bytes_read] = '\0';
@@ -442,7 +456,7 @@ char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
     // skip forward until the "start"-th line
     while (start > 1 && ptr_start < the_buff + total_bytes_read) {
       if (*ptr_start == '\0') {
-        debug(file, "read_file: file contains '\\0': %s.\n", file);
+        *why = "file contains '\\0'";
         return nullptr;
       }
       if (*ptr_start == '\n') {
@@ -453,7 +467,7 @@ char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
 
     // not found
     if (start > 1) {
-      debug(file, "read_file: reached EOF searching for start: %s.\n", file);
+      *why = "reached EOF searching for start";
       return nullptr;
     }
   } else if (start < 0) {
@@ -467,7 +481,7 @@ char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
     while (start < 0 && ptr_start > the_buff) {
       ptr_start--;
       if (*ptr_start == '\0') {
-        debug(file, "read_file: file contains '\\0': %s.\n", file);
+        *why = "file contains '\\0'";
         return nullptr;
       }
       if (*ptr_start == '\n') {
@@ -511,14 +525,18 @@ char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
 
   *ptr_end = '\0';
 
-  bool const found_crlf = strchr(ptr_start, '\r') != nullptr;
-  if (found_crlf) {
-    // Deal with CRLF.
-    std::string content(ptr_start);
-    ReplaceStringInPlace(content, "\r\n", "\n");
-    return string_copy(content.c_str(), "read file: CRLF result");
+  if (strchr(ptr_start, '\r') != nullptr) {
+    // Deal with CRLF: drop the '\r' of each "\r\n", in place.
+    char* out = const_cast<char*>(ptr_start);
+    for (const char* in = ptr_start; *in; in++) {
+      if (in[0] == '\r' && in[1] == '\n') {
+        continue;
+      }
+      *out++ = *in;
+    }
+    *out = '\0';
   }
-  return string_copy(ptr_start, "read_file: result");
+  return ptr_start;
 }
 
 char* read_bytes(const char* file, LPC_INT start, LPC_INT len, int* rlen) {

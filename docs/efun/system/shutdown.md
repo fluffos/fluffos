@@ -26,7 +26,8 @@ title: system / shutdown
     valid_override(4) up (in master.c) to protect against efun::shutdown().
 
     Before exiting, the driver waits for asynchronous requests still in
-    progress (async_read(), async_write(), async_getdir(), async_db_exec())
+    progress (async_read(), async_read_file(), async_write(),
+    async_write_file(), async_getdir(), async_get_dir(), async_db_exec())
     and delivers their results, for up to 10 seconds; requests still running
     after that are reported in the debug log and abandoned.
 
