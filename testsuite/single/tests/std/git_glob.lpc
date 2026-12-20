@@ -398,6 +398,17 @@ private void test_git_glob_named_classes() {
     ASSERT_EQ(1, matches_git_glob("room7.lpc", "room[[:digit:]].lpc"));
   }
 
+  // a named class holds ASCII characters only
+  {
+    ASSERT_EQ(0, matches_git_glob("room３.lpc", "room[[:digit:]].lpc"));
+    ASSERT_EQ(0, matches_git_glob("é", "[[:alpha:]]"));
+    ASSERT_EQ(0, matches_git_glob("é", "[[:lower:]]"));
+    ASSERT_EQ(0, matches_git_glob("É", "[[:upper:]]"));
+    ASSERT_EQ(0, matches_git_glob("é", "[[:alnum:]]"));
+    ASSERT_EQ(0, matches_git_glob("\u00a0", "[[:space:]]"));
+    ASSERT_EQ(1, matches_git_glob("é", "[![:alpha:]]"));
+  }
+
   // every named class git knows is accepted
   {
     ASSERT_EQ(1, matches_git_glob("a", "[[:alnum:]]"));
@@ -529,6 +540,23 @@ private void test_git_glob_literal_characters() {
     ASSERT_EQ(1, matches_git_glob("^a$", "^a$"));
     ASSERT_EQ(0, matches_git_glob("a", "^a$"));
     ASSERT_EQ(1, matches_git_glob("a]", "a]"));
+  }
+
+  // a combining mark after a syntax character is a character of its own
+  {
+    ASSERT_EQ(1, matches_git_glob("a+\u0301", "a+\u0301"));
+    ASSERT_EQ(0, matches_git_glob("aa\u0301", "a+\u0301"));
+    ASSERT_EQ(1, matches_git_glob("(\u0301.txt", "(\u0301.txt"));
+    ASSERT_EQ(1, matches_git_glob("a.\u0301", "a.\u0301"));
+    ASSERT_EQ(0, matches_git_glob("aX\u0301", "a.\u0301"));
+    ASSERT_EQ(1, matches_git_glob("room\u0301.lpc", "*\u0301.lpc"));
+    ASSERT_EQ(1, matches_git_glob("ab\u0301", "a?\u0301"));
+    ASSERT_EQ(1, matches_git_glob("b\u0301", "[ab]\u0301"));
+    ASSERT_EQ(1, matches_git_glob("*\u0301", "\\*\u0301"));
+    ASSERT_EQ(0, matches_git_glob("x\u0301", "\\*\u0301"));
+    ASSERT_EQ(1, matches_git_glob("b\u0301", "[a\u0301b]\u0301"));
+    ASSERT_EQ(1, matches_git_glob("/d/\u0301x", "/d/\u0301x"));
+    ASSERT_EQ(0, matches_git_glob("/a/d/\u0301x", "d/\u0301x"));
   }
 
   // a leading ! or # is an ordinary character
@@ -757,6 +785,17 @@ private void test_git_globs_line_syntax() {
   }
 }
 
+private void test_git_globs_combining_marks() {
+  // a combining mark does not hide the line syntax it follows
+  {
+    ASSERT_EQ(0, matches_git_globs("#\u0301notes", ({ "#\u0301notes" })));
+    ASSERT_EQ(1, matches_git_globs("#\u0301notes", ({ "\\#\u0301notes" })));
+    ASSERT_EQ(0, matches_git_globs("\u0301keep", ({ "*", "!\u0301keep" })));
+    ASSERT_EQ(1, matches_git_globs("a \u0301", ({ "a \u0301" })));
+    ASSERT_EQ(1, matches_git_globs("a\u0301", ({ "a\u0301  " })));
+  }
+}
+
 private void test_git_globs_lines_git_never_matches() {
   // an invalid line is skipped and the rest still apply
   {
@@ -803,6 +842,7 @@ void do_tests() {
   test_git_globs_matching();
   test_git_globs_negation();
   test_git_globs_line_syntax();
+  test_git_globs_combining_marks();
   test_git_globs_lines_git_never_matches();
 }
 #endif
