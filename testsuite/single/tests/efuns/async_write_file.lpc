@@ -26,6 +26,8 @@ async void run_cases() {
 
   // no flag: append, as write_file() does
   ASSERT(undefinedp(await async_write_file(FILE, "one\n")));
+  // the bytes as given: no newline translation (Windows), as write_file()
+  ASSERT_EQ(4, file_size(FILE));
   ASSERT(undefinedp(await async_write_file(FILE, "two\n")));
   ASSERT_EQ("one\ntwo\n", read_file(FILE));
 
