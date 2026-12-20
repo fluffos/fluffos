@@ -23,6 +23,9 @@ inherit "std/percent";
 inherit "std/all_environment";
 inherit "std/present_clone";
 inherit "std/decimal";
+#ifdef __PACKAGE_PCRE__
+inherit "std/git_glob";  // requires: pcre_match
+#endif
 
 int same(mixed x, mixed y) {
   // Allow comparing array with buffer

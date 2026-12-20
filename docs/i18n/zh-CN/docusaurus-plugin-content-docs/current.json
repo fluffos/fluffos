@@ -467,6 +467,18 @@
     "message": "在物品清单和环境中定位与检查对象的 LPC 辅助函数。",
     "description": "The generated-index page description for category 'Objects' in sidebar 'docs'"
   },
+  "sidebar.docs.category.stdlib/paths": {
+    "message": "路径",
+    "description": "The label for category 'Paths' in sidebar 'docs'"
+  },
+  "sidebar.docs.category.stdlib/paths.link.generated-index.title": {
+    "message": "路径",
+    "description": "The generated-index page title for category 'Paths' in sidebar 'docs'"
+  },
+  "sidebar.docs.category.stdlib/paths.link.generated-index.description": {
+    "message": "将文件路径与模式进行匹配的 LPC 辅助函数，例如 .gitignore 风格的通配模式。",
+    "description": "The generated-index page description for category 'Paths' in sidebar 'docs'"
+  },
   "sidebar.docs.category.stdlib/string": {
     "message": "字符串",
     "description": "The label for category 'Strings' in sidebar 'docs'"
@@ -2578,6 +2590,14 @@
   "sidebar.docs.doc.stdlib/objects/present_clone": {
     "message": "present_clone",
     "description": "The label for the doc item 'present_clone' in sidebar 'docs', linking to the doc stdlib/objects/present_clone"
+  },
+  "sidebar.docs.doc.stdlib/paths/matches_git_glob": {
+    "message": "matches_git_glob",
+    "description": "The label for the doc item 'matches_git_glob' in sidebar 'docs', linking to the doc stdlib/paths/matches_git_glob"
+  },
+  "sidebar.docs.doc.stdlib/paths/matches_git_globs": {
+    "message": "matches_git_globs",
+    "description": "The label for the doc item 'matches_git_globs' in sidebar 'docs', linking to the doc stdlib/paths/matches_git_globs"
   },
   "sidebar.docs.doc.stdlib/string/base64decode": {
     "message": "base64decode",

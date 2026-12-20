@@ -164,6 +164,10 @@
     "label": "Objects",
     "description": "LPC helpers for locating and inspecting objects in inventories and environments."
   },
+  "stdlib/paths": {
+    "label": "Paths",
+    "description": "LPC helpers for matching file paths against patterns, such as .gitignore-style globs."
+  },
   "stdlib/string": {
     "label": "Strings",
     "description": "LPC helpers for string manipulation, including base64 encoding, word wrapping, and bitmap-font rendering."
