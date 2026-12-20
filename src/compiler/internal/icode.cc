@@ -38,7 +38,7 @@ static void i_generate_loop(int /*test_first*/, parse_node_t* /*block*/, parse_n
 static void i_update_branch_list(parse_node_t* /*bl*/, const char* /*what*/);
 static int try_to_push(int /*kind*/, int /*value*/);
 
-static int foreach_depth = 0;
+static bool g_codegen_aborted = false;
 
 static int current_num_values;
 
@@ -553,6 +553,7 @@ void i_generate_node(parse_node_t* expr) {
 
   if (++g_generate_node_depth > kMaxGenerateNodeDepth) {
     --g_generate_node_depth;
+    g_codegen_aborted = true;
     yyerror("Expression nested too deeply.");
     return;
   }
@@ -671,23 +672,16 @@ void i_generate_node(parse_node_t* expr) {
         ins_byte(expr->r.number);
       }
       break;
-    case NODE_RETURN: {
-      int n;
-      n = foreach_depth;
-      end_pushes();
-      while (n--) {
-        ins_byte(F_EXIT_FOREACH);
-      }
-
+    case NODE_RETURN:
       if (expr->r.expr) {
         i_generate_node(expr->r.expr);
         end_pushes();
         ins_byte(F_RETURN);
       } else {
+        end_pushes();
         ins_byte(F_RETURN_ZERO);
       }
       break;
-    }
     case NODE_STRING:
       if (try_to_push(PUSH_STRING, expr->v.number)) {
         break;
@@ -1075,9 +1069,7 @@ void i_generate_node(parse_node_t* expr) {
       break;
     case NODE_ANON_FUNC: {
       int addr;
-      int save_fd = foreach_depth;
 
-      foreach_depth = 0;
       end_pushes();
       ins_byte(F_FUNCTION_CONSTRUCTOR);
       if (expr->v.number & 0x10000) {
@@ -1091,7 +1083,6 @@ void i_generate_node(parse_node_t* expr) {
       ins_short(0);
       i_generate_node(expr->r.expr);
       upd_short(addr, CURRENT_PROGRAM_SIZE - addr - 2, "function pointer");
-      foreach_depth = save_fd;
       break;
     }
     case NODE_EFUN: {
@@ -1128,9 +1119,6 @@ static void i_generate_loop(int test_first, parse_node_t* block, parse_node_t* i
   int forever = node_always_true(test);
   int pos;
 
-  if (test_first == 2) {
-    foreach_depth++;
-  }
   branch_list[CJ_BREAK] = branch_list[CJ_CONTINUE] = nullptr;
   end_pushes();
   if (!forever && test_first) {
@@ -1145,19 +1133,22 @@ static void i_generate_loop(int test_first, parse_node_t* block, parse_node_t* i
   if (!forever && test_first) {
     i_update_forward_branch("loop");
   }
-  if (test && (test->v.number == F_LOOP_COND_LOCAL || test->v.number == F_LOOP_COND_NUMBER ||
-               test->v.number == F_NEXT_FOREACH)) {
+  if (test && ((test->kind == NODE_OPCODE_2 &&
+                (test->v.number == F_LOOP_COND_LOCAL || test->v.number == F_LOOP_COND_NUMBER)) ||
+               (test->kind == NODE_OPCODE && test->v.number == F_NEXT_FOREACH))) {
     i_generate_node(test);
-    ins_short(CURRENT_PROGRAM_SIZE - pos);
+    end_pushes();
+    int const back = CURRENT_PROGRAM_SIZE - pos;
+    if (back > USHRT_MAX) {
+      yyerror("Branch offset too large for loop");
+    }
+    ins_short(back);
   } else {
     i_branch_backwards(generate_conditional_branch(test), pos);
   }
   i_update_branch_list(branch_list[CJ_BREAK], "break");
   branch_list[CJ_BREAK] = save_breaks;
   branch_list[CJ_CONTINUE] = save_continues;
-  if (test_first == 2) {
-    foreach_depth--;
-  }
 }
 
 static void i_generate_if_branch(parse_node_t* node, int invert) {
@@ -1190,13 +1181,13 @@ static void i_generate_if_branch(parse_node_t* node, int invert) {
           }
           break;
         case F_LT:
-          if (!invert) {
+          if (!invert && node->l.expr->type == TYPE_NUMBER && node->r.expr->type == TYPE_NUMBER) {
             generate_both = 1;
             branch = F_BRANCH_GE;
           }
           break;
         case F_GT:
-          if (!invert) {
+          if (!invert && node->l.expr->type == TYPE_NUMBER && node->r.expr->type == TYPE_NUMBER) {
             generate_both = 1;
             branch = F_BRANCH_LE;
           }
@@ -1250,6 +1241,9 @@ void i_update_forward_branch_links(char kind, parse_node_t* link_start) {
 
   end_pushes();
   nforward_branches--;
+  if (g_codegen_aborted) {
+    return;
+  }
   upd_short(forward_branches[nforward_branches],
             CURRENT_PROGRAM_SIZE - forward_branches[nforward_branches], "&& or ||");
   do {
@@ -1266,7 +1260,11 @@ void i_branch_backwards(char b, int addr) {
     if (b != F_WHILE_DEC) {
       ins_byte(b);
     }
-    ins_short(CURRENT_PROGRAM_SIZE - addr);
+    int const back = CURRENT_PROGRAM_SIZE - addr;
+    if (back > USHRT_MAX) {
+      yyerror("Branch offset too large for loop");
+    }
+    ins_short(back);
   }
 }
 
@@ -1298,7 +1296,7 @@ void i_generate_else() {
 }
 
 void i_initialize_parser() {
-  foreach_depth = 0;
+  g_codegen_aborted = false;
 
   if (!forward_branches) {
     forward_branches =

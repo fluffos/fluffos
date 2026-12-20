@@ -91,6 +91,7 @@ int lpc_lex_accum_overflow(void* yyscanner, union YYSTYPE* yylval_param, bool in
 int lpc_lex_string_close(void* yyscanner, union YYSTYPE* yylval_param);
 int lpc_lex_template_head_or_middle(void* yyscanner, union YYSTYPE* yylval_param);
 int lpc_lex_template_tail_or_string(void* yyscanner, union YYSTYPE* yylval_param);
+void lpc_lex_close_file_templates(void* yyscanner, int file_depth);
 
 // ---------------------------------------------------------------------------
 // Character literal body: decodes directly into yylval.number (no
@@ -151,6 +152,6 @@ inline constexpr int kLpcLexFunctionParamRetry = -2;
 
 // Handles both "$" and "$N" (text/len covers whichever matched). Returns
 // the token to return, or kLpcLexFunctionParamRetry.
-int lpc_lex_function_param(union YYSTYPE* yylval_param, const char* text, int len);
+int lpc_lex_function_param(union YYSTYPE* yylval_param, const char* text, int len, void* yyscanner);
 
 #endif

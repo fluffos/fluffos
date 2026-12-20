@@ -252,6 +252,7 @@ WS_NO_NL    [ \t\r\v\f]
 %x SC_STRING_BODY
 %x SC_TEMPLATE_BODY
 %x SC_HEREDOC_TERM
+%x SC_HEREDOC_AFTER_TERM
 %x SC_COND_SKIP
 %x SC_DIRECTIVE
 %x SC_DIRECTIVE_WORD
@@ -316,7 +317,7 @@ WS_NO_NL    [ \t\r\v\f]
      * some other character is still recognized as its own two-character
      * unit and triggers the warning, rather than the slash being swept up
      * together with the preceding character by the catch-all run. */
-<SC_BLOCK_COMMENT>"/*"      { yywarn("/* found in comment."); }
+<SC_BLOCK_COMMENT>"/*"      { if (lpc_lex_emitting()) yywarn("/* found in comment."); }
 <SC_BLOCK_COMMENT>"*"+"/"   { yy_pop_state(yyscanner); }
 <SC_BLOCK_COMMENT>"*"+      { /* run of '*' not (yet) followed by the closing '/' */ }
 <SC_BLOCK_COMMENT>\n        { lpc_lex_newline(yyscanner); }
@@ -334,9 +335,10 @@ WS_NO_NL    [ \t\r\v\f]
               }
             }
 
-"0"[xX][0-9a-fA-F](_?[0-9a-fA-F])* { return lpc_lex_number_hex(yylval_param, yytext, yyleng); }
-"0"[bB][01](_?[01])* { return lpc_lex_number_bin(yylval_param, yytext, yyleng); }
+"0"[xX][0-9a-fA-F](_?[0-9a-fA-F])* { yyextra->is_char_literal = false; return lpc_lex_number_hex(yylval_param, yytext, yyleng); }
+"0"[bB][01](_?[01])* { yyextra->is_char_literal = false; return lpc_lex_number_bin(yylval_param, yytext, yyleng); }
 [0-9](_?[0-9])*"."(_?[0-9])+([eE][+-]?[0-9](_?[0-9])*)? { return lpc_lex_number_real(yylval_param, yytext, yyleng); }
+[0-9](_?[0-9])*"."[eE][+-]?[0-9](_?[0-9])* { return lpc_lex_number_real(yylval_param, yytext, yyleng); }
 %{
     /* Exponent WITHOUT a fraction ("1e3", "2E-5") is a float too. The
      * mandatory [eE] keeps this clear of integers, identifiers ("e3"
@@ -346,12 +348,18 @@ WS_NO_NL    [ \t\r\v\f]
 [0-9](_?[0-9])*[eE][+-]?[0-9](_?[0-9])* { return lpc_lex_number_real(yylval_param, yytext, yyleng); }
 %{
     /* A trailing '.' with no fraction digits (e.g. "1.") is still a valid
-     * float -- but only when NOT immediately followed by another '.', which
-     * must instead be left for the ".." range operator (e.g. "1..5" is
-     * NUMBER(1) RANGE NUMBER(5), not REAL(1.0) DOT NUMBER(5)). */
+     * float (including at EOF of a macro expansion buffer like #define ONE 1.).
+     * Match integer + ".." explicitly as a longer alternative that rewinds ".."
+     * so "1..5" stays NUMBER(1) RANGE NUMBER(5). */
 %}
-[0-9](_?[0-9])*"."/[^.] { return lpc_lex_number_real(yylval_param, yytext, yyleng); }
-[0-9](_?[0-9])* { return lpc_lex_number_dec(yylval_param, yytext, yyleng); }
+[0-9](_?[0-9])*".." {
+          yyextra->is_char_literal = false;
+          LPC_YYLESS(yyleng - 2);
+          yylloc_param->last_column = yycolumn;
+          return lpc_lex_number_dec(yylval_param, yytext, yyleng);
+        }
+[0-9](_?[0-9])*"." { return lpc_lex_number_real(yylval_param, yytext, yyleng); }
+[0-9](_?[0-9])* { yyextra->is_char_literal = false; return lpc_lex_number_dec(yylval_param, yytext, yyleng); }
 
     /* Note: '##' token pasting exists only INSIDE macro bodies (resolved
      * by substitute() before a body is ever spliced into the input); a
@@ -395,7 +403,12 @@ WS_NO_NL    [ \t\r\v\f]
      * back to INITIAL to scan the interpolated expression (the matching
      * '}' is found via the brace-depth tracking on the plain '{'/'}' rules
      * further below). */
-`      { yyextra->str_accum.clear(); yyextra->template_is_continuation = false; BEGIN(SC_TEMPLATE_BODY); }
+`      {
+          yyextra->str_accum.clear();
+          yyextra->template_stack.push_back(
+              TemplateFrame{0, lpc_lex_include_depth(), false, false});
+          BEGIN(SC_TEMPLATE_BODY);
+        }
 
 <SC_STRING_BODY>\r\n {
           lpc_lex_newline(yyscanner);
@@ -438,11 +451,15 @@ WS_NO_NL    [ \t\r\v\f]
           if (!lpc_lex_pop_splice_if_any(yyscanner)) {
             lexerror(YY_START == SC_TEMPLATE_BODY ? "End of file in template literal"
                                                    : "End of file in string");
+            if (YY_START == SC_TEMPLATE_BODY && !yyextra->template_stack.empty()) {
+              yyextra->template_stack.pop_back();
+            }
             BEGIN(INITIAL);
-            // At the end of an #include'd file the literal ends with the
-            // file and scanning goes on: the INITIAL <<EOF>> rule pops back
-            // to the includer. Only the end of all input ends the scan.
-            if (lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE) {
+            // At the end of an #include'd file or #if expression buffer the literal
+            // ends with the buffer and scanning goes on: the INITIAL <<EOF>> rule
+            // pops back cleanly. Only the end of all input ends the scan.
+            if (lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE &&
+                lpc_lex_top_buffer_kind() != LPC_BUF_IF_EXPR) {
               return YYEOF;
             }
           }
@@ -579,12 +596,21 @@ WS_NO_NL    [ \t\r\v\f]
      * 10 instead of 0). The non-EOF failure pushes the offending byte
      * back for the next scan, matching the original. */
 <SC_CHAR_BODY><<EOF>>  {
-          if (!lpc_lex_pop_splice_if_any(yyscanner)) { BEGIN(INITIAL); return lpc_lex_char_error(yylval_param); }
+          if (!lpc_lex_pop_splice_if_any(yyscanner)) {
+            yyextra->is_char_literal = false;
+            BEGIN(INITIAL);
+            return lpc_lex_char_error(yylval_param);
+          }
         }
 <SC_CHAR_CLOSE><<EOF>> {
-          if (!lpc_lex_pop_splice_if_any(yyscanner)) { BEGIN(INITIAL); return lpc_lex_char_error(yylval_param); }
+          if (!lpc_lex_pop_splice_if_any(yyscanner)) {
+            yyextra->is_char_literal = false;
+            BEGIN(INITIAL);
+            return lpc_lex_char_error(yylval_param);
+          }
         }
 <SC_CHAR_CLOSE>.|\n    {
+          yyextra->is_char_literal = false;
           LPC_YYLESS(0);
           BEGIN(INITIAL);
           return lpc_lex_char_error(yylval_param);
@@ -594,7 +620,7 @@ WS_NO_NL    [ \t\r\v\f]
      * grammar (an optional run of digits) needs no helper beyond decoding
      * the number. */
 "$"[0-9]+ {
-          int result = lpc_lex_function_param(yylval_param, yytext, yyleng);
+          int result = lpc_lex_function_param(yylval_param, yytext, yyleng, yyscanner);
           if (result != kLpcLexFunctionParamRetry) return result;
           /* Over-long $N (reported): no token produced; keep scanning in
            * THIS yylex() frame. Error reporting stops after a few parse
@@ -602,7 +628,7 @@ WS_NO_NL    [ \t\r\v\f]
            * retry let a run of consecutive bad $N tokens nest a C-stack
            * frame each. */
         }
-"$"     { return lpc_lex_function_param(yylval_param, yytext, yyleng); }
+"$"     { return lpc_lex_function_param(yylval_param, yytext, yyleng, yyscanner); }
 
     /* '(' compound tokens, reduced by 9.1/9.2 to just "(:" (one
      * function-pointer-open token; the named-vs-anonymous split lives in
@@ -622,14 +648,13 @@ WS_NO_NL    [ \t\r\v\f]
         }
 "("{WS}*":" {
           /* 9.2: "(:" is one token; the named-vs-anonymous split lives in
-           * the GRAMMAR now (shift-preference on the ':'/','' lookahead
-           * after a defined name). The function context is pushed here
-           * for every form and popped by whichever functional
-           * constructor reduces -- uniform, where the legacy lexer-side
-           * split pushed only for anon/override forms (and leaked the
-           * override's context). */
+           * the GRAMMAR now (shift-preference on the ':'/',' lookahead
+           * after a defined name). Only push a parser function context when
+           * driven by Bison (kNormalParse), never in #if or token dumps. */
           lpc_lex_count_newlines(yytext, yyleng);
-          push_function_context();
+          if (yyextra->scan_mode == LpcScanMode::kNormalParse) {
+            push_function_context();
+          }
           return L_FUNCTION_OPEN;
         }
 "("     { return '('; }
@@ -666,6 +691,7 @@ WS_NO_NL    [ \t\r\v\f]
      * #define / #if / #include parsing does not change. */
     yyextra->directive_accum.assign(yytext, yyleng);
     yyextra->directive_line = current_line;
+    yyextra->directive_template_braces.clear();
     yy_push_state(SC_DIRECTIVE, yyscanner);
 }
 
@@ -775,6 +801,23 @@ WS_NO_NL    [ \t\r\v\f]
     yyextra->directive_accum += '`';
     yy_push_state(SC_DIRECTIVE_TEMPLATE, yyscanner);
 }
+<SC_DIRECTIVE_DATA>"{" {
+    yyextra->directive_accum += '{';
+    if (!yyextra->directive_template_braces.empty()) {
+        yyextra->directive_template_braces.back()++;
+    }
+}
+<SC_DIRECTIVE_DATA>"}" {
+    yyextra->directive_accum += '}';
+    if (!yyextra->directive_template_braces.empty()) {
+        if (yyextra->directive_template_braces.back() == 0) {
+            yyextra->directive_template_braces.pop_back();
+            yy_pop_state(yyscanner);
+        } else {
+            yyextra->directive_template_braces.back()--;
+        }
+    }
+}
 <SC_DIRECTIVE_DATA>[^\n\x00] { yyextra->directive_accum += yytext[0]; }
 
 <SC_DIRECTIVE_STRING>\" {
@@ -785,6 +828,14 @@ WS_NO_NL    [ \t\r\v\f]
     yyextra->directive_accum += '`';
     yy_pop_state(yyscanner);
 }
+<SC_DIRECTIVE_TEMPLATE>"${" {
+    yyextra->directive_accum.append("${", 2);
+    yyextra->directive_template_braces.push_back(0);
+    yy_push_state(SC_DIRECTIVE_DATA, yyscanner);
+}
+<SC_DIRECTIVE_TEMPLATE>"$" {
+    yyextra->directive_accum += '$';
+}
 <SC_DIRECTIVE_STRING,SC_DIRECTIVE_TEMPLATE>"\\"\r?\n {
     lpc_lex_newline(yyscanner);
 }
@@ -794,7 +845,7 @@ WS_NO_NL    [ \t\r\v\f]
 <SC_DIRECTIVE_STRING>[^\\\"\n\x00]+ {
     yyextra->directive_accum.append(yytext, yyleng);
 }
-<SC_DIRECTIVE_TEMPLATE>[^\\`\n\x00]+ {
+<SC_DIRECTIVE_TEMPLATE>[^\\`$\n\x00]+ {
     yyextra->directive_accum.append(yytext, yyleng);
 }
 <SC_DIRECTIVE_STRING,SC_DIRECTIVE_TEMPLATE>"\\" {
@@ -809,6 +860,11 @@ WS_NO_NL    [ \t\r\v\f]
 }
 
 <SC_DIRECTIVE,SC_DIRECTIVE_WORD,SC_DIRECTIVE_DATA>\n {
+    while (!yyextra->directive_template_braces.empty()) {
+        yyextra->directive_template_braces.pop_back();
+        yy_pop_state(yyscanner);
+        yy_pop_state(yyscanner);
+    }
     yy_pop_state(yyscanner);
     lpc_lex_newline(yyscanner);
     LpcDirectiveAction act = lpc_lex_on_directive(
@@ -827,6 +883,11 @@ WS_NO_NL    [ \t\r\v\f]
      * BEGIN() between the three phases does not push, so one pop still
      * restores INITIAL / SC_COND_SKIP. */
 <SC_DIRECTIVE,SC_DIRECTIVE_WORD,SC_DIRECTIVE_DATA><<EOF>> {
+    while (!yyextra->directive_template_braces.empty()) {
+        yyextra->directive_template_braces.pop_back();
+        yy_pop_state(yyscanner);
+        yy_pop_state(yyscanner);
+    }
     yy_pop_state(yyscanner);
     LpcDirectiveAction act = lpc_lex_on_directive(
         yyextra->directive_accum.c_str(), (int)yyextra->directive_accum.size(),
@@ -838,80 +899,56 @@ WS_NO_NL    [ \t\r\v\f]
     }
 }
 
-    /* Dead-branch text, never tokenized -- but it must not swallow a line
-     * that starts a directive, or the #else/#endif that ends the branch is
-     * never seen. Flex takes the LONGEST match, so a whole-line rule beats
-     * the directive rule's short "#" opener; this one therefore cannot
-     * start at a '#'. The single-character fallback below can, but only
-     * ties with it, and the directive rule is written first. */
-<SC_COND_SKIP>^[ \t]*[^ \t#\n\x00][^\n\x00]* { /* dead-branch line */ }
-<SC_COND_SKIP>[^\n\x00] { /* dead-branch remainder */ }
+    /* Dead-branch text, never tokenized -- skips comments, string literals,
+     * and backslash line continuations so '#' on a continued/commented line
+     * cannot prematurely close a dead conditional branch. */
+<SC_COND_SKIP>^[ \t]+ { /* leading whitespace not followed by '#' (^[ \t]*"#" wins if '#' follows) */ }
+<SC_COND_SKIP>"/*" { yy_push_state(SC_BLOCK_COMMENT, yyscanner); }
+<SC_COND_SKIP>"//"([^\n\x00\\]|"\\"\r?\n|"\\")* { lpc_lex_count_newlines(yytext, yyleng); }
+<SC_COND_SKIP>\"([^\\\"\n\x00]|"\\"\r?\n|"\\"[^\n\x00])*\" { lpc_lex_count_newlines(yytext, yyleng); }
+<SC_COND_SKIP>"\\"\r?\n { lpc_lex_newline(yyscanner); yy_set_bol(0); }
+<SC_COND_SKIP>[^ \t/\"\\\n\x00#][^/\"\\\n\x00]* { /* dead-branch text */ }
+<SC_COND_SKIP>[^\n\x00] { /* dead-branch single char */ }
 <SC_COND_SKIP>\n { lpc_lex_newline(yyscanner); }
 
-    /* Heredoc "@"/"@@" prefix and terminator identifier: fully native, no
-     * outp access. "@@" (Robocoder's array-of-lines form) vs plain "@" is
-     * distinguished by yyleng; the terminator name is accumulated by the
-     * identifier rule below, cleared up front so an empty terminator
-     * (nothing alnum/underscore before the trailing whitespace/newline) is
-     * still detected even though that rule then never fires. */
+    /* Heredoc "@"/"@@" prefix and terminator identifier: split into
+     * SC_HEREDOC_TERM (before terminator) -> SC_HEREDOC_AFTER_TERM (after
+     * terminator, or after whitespace with missing terminator) so trailing
+     * content or leading whitespace cannot overwrite/supply a terminator. */
 "@""@"?  {
           yyextra->heredoc_terminator.clear();
           yyextra->heredoc_is_array = (yyleng == 2);
           BEGIN(SC_HEREDOC_TERM);
         }
-<SC_HEREDOC_TERM>[a-zA-Z0-9_]+ { yyextra->heredoc_terminator.assign(yytext, yyleng); }
-<SC_HEREDOC_TERM>{WS_NO_NL}*\n {
-          /* parseHeredoc() reads the body through lpc_lex_getc() (Flex's
-           * own stream), so no rewind/flush choreography is needed here
-           * anymore -- which also lets this newline count uniformly via
-           * lpc_lex_newline() (it was the one documented exception while
-           * the rewind still followed it). */
+<SC_HEREDOC_TERM>[a-zA-Z0-9_]+ {
+          yyextra->heredoc_terminator.assign(yytext, yyleng);
+          BEGIN(SC_HEREDOC_AFTER_TERM);
+        }
+<SC_HEREDOC_TERM>[ \t\v\f\r]+ {
+          BEGIN(SC_HEREDOC_AFTER_TERM);
+        }
+<SC_HEREDOC_TERM,SC_HEREDOC_AFTER_TERM>{WS_NO_NL}*\n {
           lpc_lex_newline(yyscanner);
           BEGIN(INITIAL);
           int tok = lpc_lex_start_heredoc(yylval_param, yylloc_param, yyscanner);
           if (tok != LPC_TOKEN_RESCAN) return tok;
-          /* Recoverable heredoc error (reported) or "@@" array splice
-           * pushed: no token; keep scanning in THIS yylex() frame
-           * (INITIAL was restored above). Falling through instead of a
-           * recursive yylex() keeps a run of malformed heredocs from
-           * nesting a C-stack frame per block. */
         }
-    /* Trailing whitespace NOT immediately followed by a newline (i.e. the
-     * rule above couldn't complete because EOF or non-whitespace content
-     * comes next instead) -- matches the original's is_wspace skip loop,
-     * which keeps consuming whitespace one character at a time regardless
-     * of what eventually follows it. Bug fixed here (found during a
-     * self-review pass, not present in the original): without this rule,
-     * the "." catch-all below -- being the only other option Flex can
-     * match when "[ \t\v\f\r]*\n" fails to complete -- would match just
-     * the FIRST whitespace character and incorrectly treat it as the
-     * first byte of the heredoc body, instead of skipping it like the
-     * original does. */
-<SC_HEREDOC_TERM>[ \t\v\f\r]+ { /* consumed; next scan decides via <<EOF>> or "." below */ }
-<SC_HEREDOC_TERM><<EOF>> {
+<SC_HEREDOC_AFTER_TERM>[ \t\v\f\r]+ { /* skip horizontal whitespace between terminator and body/EOF */ }
+<SC_HEREDOC_TERM,SC_HEREDOC_AFTER_TERM><<EOF>> {
           if (!lpc_lex_pop_splice_if_any(yyscanner)) {
-            // Matches the original: EOF anywhere before the trailing
-            // newline is "Illegal terminator", even if a well-formed
-            // terminator identifier was already read.
             lexerror("Illegal terminator");
             BEGIN(INITIAL);
-            if (lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE) {  // see the string rule
+            if (lpc_lex_top_buffer_kind() != LPC_BUF_INCLUDE &&
+                lpc_lex_top_buffer_kind() != LPC_BUF_IF_EXPR) {
               return YYEOF;
             }
           }
         }
-<SC_HEREDOC_TERM>. {
-          // Non-whitespace, non-newline byte right after the terminator
-          // name (or immediately after "@"/"@@"): the original leaves it
-          // unconsumed for the body scan to treat as its first byte --
-          // yyless(0) puts it back in Flex's buffer, where parseHeredoc's
-          // lpc_lex_getc() reads it first.
+<SC_HEREDOC_TERM,SC_HEREDOC_AFTER_TERM>. {
           LPC_YYLESS(0);
           BEGIN(INITIAL);
           int tok = lpc_lex_start_heredoc(yylval_param, yylloc_param, yyscanner);
           if (tok != LPC_TOKEN_RESCAN) return tok;
-          /* See the newline-terminated form above: no token, fall
-           * through and keep scanning iteratively. */
         }
 
 "++"    { yylval_param->number = '+'; return L_INC_DEC; }
@@ -1070,6 +1107,12 @@ WS_NO_NL    [ \t\r\v\f]
 int lpc_lex_getc(void *yyscanner) {
   struct yyguts_t *yyg = (struct yyguts_t *)yyscanner;
   for (;;) {
+    if (YY_CURRENT_BUFFER &&
+        yyg->yy_c_buf_p >= &YY_CURRENT_BUFFER_LVALUE->yy_ch_buf[yyg->yy_n_chars]) {
+      if (!lpc_lex_top_is_transparent()) return 0;
+      lpc_lex_pop_pushed_buffer(yyscanner);
+      continue;
+    }
     int c = yyinput(yyscanner);
     if (c > 0) {
       // yyinput() maintains yylineno but not yycolumn -- keep the raw
@@ -1081,7 +1124,7 @@ int lpc_lex_getc(void *yyscanner) {
       }
       return c;
     }
-    if (lpc_lex_pushed_depth() == 0) return c;
+    if (!lpc_lex_top_is_transparent()) return c;
     lpc_lex_pop_pushed_buffer(yyscanner);
   }
 }
@@ -1152,16 +1195,21 @@ void lpc_lex_push_prepared_buffer(char *base, size_t size, int kind, void *yysca
   YY_CURRENT_BUFFER_LVALUE->yy_buf_pos = yyg->yy_c_buf_p;
   YY_CURRENT_BUFFER_LVALUE->yy_n_chars = yyg->yy_n_chars;
   yyg->yy_buffer_stack_top++;
-  lpc_flex_alloc_arena = true;  // the yy_buffer_state struct is per-compile
-  YY_BUFFER_STATE nb = yy_scan_buffer(base, size, yyscanner);
-  lpc_flex_alloc_arena = false;
+  YY_BUFFER_STATE nb = nullptr;
+  {
+    FlexArenaAllocScope arena_scope;  // the yy_buffer_state struct is per-compile
+    nb = yy_scan_buffer(base, size, yyscanner);
+  }
   if (nb == NULL) {
     lpc_lex_fatal("lpc_lex_push_prepared_buffer: buffer missing sentinels");
     return;
   }
   /* yy_scan_buffer fills the buffer struct by hand and -- unlike
-   * yy_init_buffer() -- leaves yy_bs_lineno/column UNINITIALIZED;
-   * %option yylineno counting would start from garbage. */
+   * yy_init_buffer() -- leaves yy_bs_lineno/column UNINITIALIZED and
+   * unconditionally sets yy_at_bol = 1. Only #include buffers begin at
+   * BOL; splices, pushbacks, and #if expression buffers must NOT execute
+   * anchored '#' directives mid-line. */
+  nb->yy_at_bol = lpc_lex_buffer_traits(kind).starts_at_bol ? 1 : 0;
   yylineno = 1;
   yycolumn = 0;
   yyg->yy_did_buffer_switch_on_eof = 1;
@@ -1172,6 +1220,7 @@ void lpc_lex_push_prepared_buffer(char *base, size_t size, int kind, void *yysca
 int lpc_lex_ifexpr_next(union YYSTYPE *yylval_param, void *yyscanner) {
   struct yyguts_t *yyg = (struct yyguts_t *)yyscanner;
   int saved = YY_START;
+  int saved_start_stack_ptr = yyg->yy_start_stack_ptr;
   // The nested yylex() repoints yyg's yylval_r/yylloc_r at OUR
   // parameters; restore the suspended outer frame's pointers afterward
   // (rule actions write through their own parameters, but flex-internal
@@ -1181,6 +1230,7 @@ int lpc_lex_ifexpr_next(union YYSTYPE *yylval_param, void *yyscanner) {
   YYLTYPE lloc;
   BEGIN(INITIAL);
   int tok = yylex(yylval_param, &lloc, yyscanner);
+  yyg->yy_start_stack_ptr = saved_start_stack_ptr;
   BEGIN(saved);
   yyset_lval(saved_lval, yyscanner);
   yyset_lloc(saved_lloc, yyscanner);
@@ -1267,9 +1317,11 @@ void lpc_lex_set_source(char *base, size_t size, void *yyscanner) {
     yy_delete_buffer(YY_CURRENT_BUFFER, yyscanner);
     YY_CURRENT_BUFFER_LVALUE = NULL;
   }
-  lpc_flex_alloc_arena = true;  // the yy_buffer_state struct is per-compile
-  YY_BUFFER_STATE b = yy_scan_buffer(base, size, yyscanner);
-  lpc_flex_alloc_arena = false;
+  YY_BUFFER_STATE b = nullptr;
+  {
+    FlexArenaAllocScope arena_scope;  // the yy_buffer_state struct is per-compile
+    b = yy_scan_buffer(base, size, yyscanner);
+  }
   if (b == NULL) {
     lpc_lex_fatal("lpc_lex_set_source: buffer missing sentinels");
     return;
@@ -1297,6 +1349,7 @@ void lpc_lex_reset(void *yyscanner) {
     yylineno = 1;
     yycolumn = 0;
   }
+  yyg->yy_start_stack_ptr = 0;
   BEGIN(INITIAL);
   lpc_lex_reset_context(reinterpret_cast<compiler_context_t *>(yyget_extra(yyscanner)));
 }

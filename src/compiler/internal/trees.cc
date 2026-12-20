@@ -179,7 +179,8 @@ parse_node_t* binary_int_op(parse_node_t* l, parse_node_t* r, char op, const cha
           // of rejecting the constant, matching the runtime opcode
           // (f_lsh()/f_rsh() in ops.cc) so a folded and unfolded shift
           // by the same count always agree.
-          l->v.number <<= (r->v.number & 63);
+          l->v.number = static_cast<LPC_INT>(static_cast<uint64_t>(l->v.number)
+                                             << (static_cast<unsigned>(r->v.number) & 63u));
           break;
         case F_RSH:
           l->v.number >>= (r->v.number & 63);
@@ -199,6 +200,7 @@ parse_node_t* binary_int_op(parse_node_t* l, parse_node_t* r, char op, const cha
         default:
           fatal("Unknown opcode in binary_int_op()\n");
       }
+      l->type = TYPE_NUMBER;
       return l;
     }
     switch (op) {
@@ -452,11 +454,14 @@ parse_node_t* insert_pop_value(parse_node_t* expr) {
       }
       break;
     case NODE_ANON_FUNC: /* some dweeb threw away one? */
+      return nullptr;
     case NODE_FUNCTION_CONSTRUCTOR:
       if (g_keep_error_capable) {
         break; /* building it evaluates its $() captures, which can error */
       }
-      return nullptr;
+      /* Preserve side effects of $(...) captures and bound-argument expressions
+       * stored in expr->r.expr, just as CALL/EFUN nodes do. */
+      return expr->r.expr ? throw_away_call(expr) : nullptr;
     case NODE_PARAMETER:
       return nullptr;
     case NODE_NUMBER:
@@ -505,7 +510,6 @@ int is_boolean(parse_node_t* pn) {
       }
       return 0;
     case NODE_LAND_LOR:
-    case NODE_NULLISH:
     case NODE_BRANCH_LINK:
       return 1;
   }
@@ -528,7 +532,8 @@ parse_node_t* optimize_loop_test(parse_node_t* pn) {
       ret = pn;
     }
   } else if (IS_NODE(pn, NODE_UNARY_OP, F_POST_DEC) &&
-             IS_NODE(pn->r.expr, NODE_OPCODE_1, F_LOCAL_LVALUE)) {
+             IS_NODE(pn->r.expr, NODE_OPCODE_1, F_LOCAL_LVALUE) &&
+             pn->r.expr->type == TYPE_NUMBER) {
     LPC_INT lvar = pn->r.expr->l.number;
     CREATE_OPCODE_1(ret, F_WHILE_DEC, 0, lvar);
   } else {
