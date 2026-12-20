@@ -12,7 +12,12 @@
 #define MISSING "/data/async_write_file_no_such_dir/x.txt"
 
 mixed *cb_args = ({});
-void classic_cb(mixed *args...) { cb_args = args; }
+// the callback forms are awaited through this, not through a deadline
+mixed cb_done;
+void classic_cb(mixed *args...) {
+  cb_args = args;
+  promise_resolve(cb_done, 1);
+}
 
 async void run_cases() {
   mixed err;
@@ -45,21 +50,24 @@ async void run_cases() {
   ASSERT_EQ(-1, err);
 
   // callback forms: undefined on success, -1 on failure
+  cb_done = promise_create();
   ASSERT_EQ(0, async_write_file(FILE, "cb\n", 1, (: classic_cb :)));
-  await call_out(2);
+  await cb_done;
   ASSERT_EQ(1, sizeof(cb_args));
   ASSERT(undefinedp(cb_args[0]));
   ASSERT_EQ("cb\n", read_file(FILE));
 
   cb_args = ({});
+  cb_done = promise_create();
   ASSERT_EQ(0, async_write_file(FILE, "more\n", (: classic_cb :)));
-  await call_out(2);
+  await cb_done;
   ASSERT_EQ(1, sizeof(cb_args));
   ASSERT(undefinedp(cb_args[0]));
   ASSERT_EQ("cb\nmore\n", read_file(FILE));
 
+  cb_done = promise_create();
   ASSERT_EQ(0, async_write_file(MISSING, "x", (: classic_cb :)));
-  await call_out(2);
+  await cb_done;
   ASSERT_EQ(({ -1 }), cb_args);
 
   rm(FILE);

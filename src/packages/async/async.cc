@@ -2,6 +2,7 @@
 
 #include "packages/async/async.h"
 
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <memory>
@@ -45,6 +46,10 @@
 
 #include "packages/core/file.h"  // check_valid_path, FIXME
 
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
 namespace {
 
 enum atypes { AREAD, AREAD_FILE, AWRITE, AWRITE_FILE, AGETDIR, AGET_DIR, ADBEXEC, ADONE };
@@ -58,10 +63,12 @@ struct Request {
   int handle;
   uint32_t db_generation = 0; /* db_t::generation of `handle` at submit */
   std::string data;
+#ifdef F_ASYNC_GET_DIR
   /* async_get_dir(): the worker's listing, turned into the LPC result by
      the main thread. It is empty where get_dir() returns 0. */
   std::vector<DirEntry> entries;
   int max_entries = 0;
+#endif
   /* async_read_file(): read_file()'s start line and line count, and the
      size limit. The worker leaves the text in `data` (`ret` is -1 where
      read_file() returns 0). */
@@ -285,8 +292,9 @@ void* read_file_thread(struct Request* req) {
   if (text) {
     /* Keep the text only: the request waits for the main thread to deliver
        it, and many finished reads each holding a whole buffer add up. */
-    size_t const len = strlen(text);
-    req->data.erase(0, text - req->data.data());
+    size_t const offset = text - req->data.data();
+    size_t const len = strnlen(text, req->data.size() - offset);
+    req->data.erase(0, offset);
     req->data.resize(len);
     req->data.shrink_to_fit();
     req->ret = 0;
@@ -326,7 +334,7 @@ void* write_file_thread(struct Request* req) {
     }
   } else {
     int const fd = open(req->path.c_str(),
-                        O_CREAT | O_WRONLY | ((req->flags & 1) ? O_TRUNC : O_APPEND),
+                        O_CREAT | O_WRONLY | O_BINARY | ((req->flags & 1) ? O_TRUNC : O_APPEND),
                         S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH);
     if (fd >= 0) {
       size_t done = 0;
@@ -664,6 +672,13 @@ void handle_read_file(struct Request* req) {
 void handle_get_dir(struct Request* req) {
   /* delivered as async_getdir() delivers: always an array, empty where
      get_dir() returns 0 */
+  /* `maximum array size` may have been lowered since the worker listed the
+     directory (set_config()), and this runs outside any error context: cap
+     the listing against the limit as it is now, as handle_getdir() does. */
+  auto const max_array_size = static_cast<size_t>(std::max(CONFIG_INT(__MAX_ARRAY_SIZE__), 0));
+  if (req->entries.size() > max_array_size) {
+    req->entries.resize(max_array_size);
+  }
   vm::Call result;
   result.push(vm::Value::refed(dir_entries_to_array(req->entries, req->flags)));
   deliver_result(result, req, 0);
