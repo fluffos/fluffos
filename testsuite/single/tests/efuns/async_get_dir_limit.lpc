@@ -6,8 +6,8 @@
 // it stands at delivery now, as async_getdir()'s is.
 //
 // Driven from a call_out under an exit latch: the callback runs once the
-// event loop does. The limit stays above anything else the suite lists
-// while it is lowered, and the callback restores it. A fallback call_out
+// event loop does. It runs once every other latch has cleared (see start()),
+// and the callback restores the limit. A fallback call_out
 // restores it (and fails the test) if the callback never arrives, so a lost
 // delivery cannot leave the rest of the run under the lowered limit.
 #ifdef __PACKAGE_ASYNC__
@@ -18,9 +18,12 @@
 #define LATCH "async_get_dir capped at delivery"
 // seconds; well inside the runner's wait for outstanding latches
 #define GIVE_UP 30
+// seconds to wait for the other tests' latches to clear before giving up
+#define WAIT_ALONE 20
 
-int orig_max;
+int orig_max = get_config(MAX_ARRAY_SIZE_SLOT);
 int finished;
+int waited;
 
 void cleanup() {
   foreach (string f in get_dir(DIR)) {
@@ -62,7 +65,7 @@ void gave_up() {
   finish();
 }
 
-void start() {
+void run() {
   if (file_size(DIR) == -2) {
     cleanup();
   }
@@ -70,11 +73,28 @@ void start() {
   for (int i = 0; i < COUNT; i++) {
     write_file(DIR + "entry_" + i, "x");
   }
-  orig_max = get_config(MAX_ARRAY_SIZE_SLOT);
   ASSERT(orig_max > COUNT);
   async_get_dir(DIR, (: got :));
   set_config(MAX_ARRAY_SIZE_SLOT, LIMIT);
   call_out("gave_up", GIVE_UP);
+}
+
+// The limit is global, and every other test's deferred work runs in this
+// same stretch after the suite: lowered under them, it fails whichever one
+// builds a larger array (the master's own include log is one). So this
+// waits until its latch is the only one outstanding, and only then touches
+// the limit.
+void start() {
+  if (sizeof("/single/master"->query_latches()) > 1) {
+    if (waited++ < WAIT_ALONE) {
+      call_out("start", 1);
+      return;
+    }
+    ASSERT2(0, "other tests never finished, so the limit was never lowered");
+    finish();
+    return;
+  }
+  run();
 }
 #endif
 
