@@ -1,0 +1,848 @@
+// Tests for the matches_git_glob() and matches_git_globs() sefuns
+// (std/git_glob.lpc), which match paths the way git reads a .gitignore.
+
+#ifdef __PACKAGE_PCRE__
+
+// An undefined value, for the argument checks.
+private mixed undefined = ([])[0];
+
+private void test_git_glob_arguments() {
+  // a path that is not a string matches nothing
+  {
+    ASSERT_EQ(0, matches_git_glob(0, "*"));
+    ASSERT_EQ(0, matches_git_glob(undefined, "*"));
+    ASSERT_EQ(0, matches_git_glob(({ "room.lpc" }), "*"));
+  }
+
+  // a glob that is not a string matches nothing
+  {
+    ASSERT_EQ(0, matches_git_glob("room.lpc", 0));
+    ASSERT_EQ(0, matches_git_glob("room.lpc", undefined));
+    ASSERT_EQ(0, matches_git_glob("room.lpc", ({ "*" })));
+  }
+
+  // an empty glob matches nothing
+  {
+    ASSERT_EQ(0, matches_git_glob("room.lpc", ""));
+    ASSERT_EQ(0, matches_git_glob("", ""));
+  }
+
+  // a glob of only a slash matches nothing
+  {
+    ASSERT_EQ(0, matches_git_glob("room.lpc", "/"));
+    ASSERT_EQ(0, matches_git_glob("/", "/"));
+    ASSERT_EQ(0, matches_git_glob("/d/", "/"));
+  }
+
+  // an empty path is never matched
+  {
+    ASSERT_EQ(0, matches_git_glob("", "*"));
+    ASSERT_EQ(0, matches_git_glob("/", "*"));
+    ASSERT_EQ(0, matches_git_glob("", "**"));
+  }
+}
+
+private void test_git_glob_path_forms() {
+  // the path's leading slash is optional
+  {
+    ASSERT_EQ(1, matches_git_glob("/d/village/room.lpc", "room.lpc"));
+    ASSERT_EQ(1, matches_git_glob("d/village/room.lpc", "room.lpc"));
+    ASSERT_EQ(1, matches_git_glob("/d/room.lpc", "/d/room.lpc"));
+    ASSERT_EQ(1, matches_git_glob("d/room.lpc", "/d/room.lpc"));
+  }
+
+  // a newline in a name is an ordinary character
+  {
+    ASSERT_EQ(1, matches_git_glob("a\nb/file.lpc", "*.lpc"));
+    ASSERT_EQ(1, matches_git_glob("/d/a\nb/file.lpc", "**/file.lpc"));
+    ASSERT_EQ(1, matches_git_glob("/d/a\nb/file.lpc", "d/**"));
+    ASSERT_EQ(1, matches_git_glob("/d/a\nb/file.lpc", "d/**/file.lpc"));
+    ASSERT_EQ(1, matches_git_glob("a\nb", "**"));
+    ASSERT_EQ(1, matches_git_glob("a\nb", "a?b"));
+    ASSERT_EQ(1, matches_git_glob("a\nb", "a*b"));
+    ASSERT_EQ(0, matches_git_glob("file.lpc\n", "*.lpc"));
+  }
+
+  // matching is case-sensitive
+  {
+    ASSERT_EQ(1, matches_git_glob("Room.lpc", "Room.lpc"));
+    ASSERT_EQ(0, matches_git_glob("room.lpc", "Room.lpc"));
+    ASSERT_EQ(0, matches_git_glob("ROOM.LPC", "*.lpc"));
+    ASSERT_EQ(0, matches_git_glob("b", "[A-Z]"));
+  }
+
+  // a glob matches a whole name, not part of one
+  {
+    ASSERT_EQ(1, matches_git_glob("/d/room", "room"));
+    ASSERT_EQ(0, matches_git_glob("/d/bedroom", "room"));
+    ASSERT_EQ(0, matches_git_glob("/d/room.lpc", "room"));
+    ASSERT_EQ(0, matches_git_glob("/d/rooms", "room"));
+  }
+}
+
+private void test_git_glob_anchoring() {
+  // a glob with no slash matches at any depth
+  {
+    ASSERT_EQ(1, matches_git_glob("room.lpc", "*.lpc"));
+    ASSERT_EQ(1, matches_git_glob("/d/room.lpc", "*.lpc"));
+    ASSERT_EQ(1, matches_git_glob("/d/village/room.lpc", "*.lpc"));
+    ASSERT_EQ(0, matches_git_glob("/d/village/room.txt", "*.lpc"));
+  }
+
+  // a leading slash ties the glob to the top
+  {
+    ASSERT_EQ(1, matches_git_glob("/room.lpc", "/room.lpc"));
+    ASSERT_EQ(0, matches_git_glob("/d/room.lpc", "/room.lpc"));
+    ASSERT_EQ(1, matches_git_glob("/d/room.lpc", "/d/*.lpc"));
+    ASSERT_EQ(0, matches_git_glob("/d/village/room.lpc", "/d/*.lpc"));
+  }
+
+  // a slash in the middle ties the glob to the top
+  {
+    ASSERT_EQ(1, matches_git_glob("/d/village", "d/village"));
+    ASSERT_EQ(1, matches_git_glob("/d/village/room.lpc", "d/village"));
+    ASSERT_EQ(0, matches_git_glob("/x/d/village", "d/village"));
+    ASSERT_EQ(0, matches_git_glob("/x/d/village/room.lpc", "d/village"));
+  }
+
+  // a trailing slash alone does not tie the glob to the top
+  {
+    ASSERT_EQ(1, matches_git_glob("/village/", "village/"));
+    ASSERT_EQ(1, matches_git_glob("/d/village/", "village/"));
+    ASSERT_EQ(1, matches_git_glob("/d/village/", "d/village/"));
+    ASSERT_EQ(0, matches_git_glob("/x/d/village/", "d/village/"));
+  }
+}
+
+private void test_git_glob_directories() {
+  // a matched directory covers everything under it
+  {
+    ASSERT_EQ(1, matches_git_glob("/d/village/room.lpc", "village"));
+    ASSERT_EQ(1, matches_git_glob("/d/village/a/b/c.lpc", "village"));
+    ASSERT_EQ(1, matches_git_glob("/d/village/a/b/", "village"));
+    ASSERT_EQ(0, matches_git_glob("/d/town/room.lpc", "village"));
+  }
+
+  // a glob with no trailing slash matches files and directories
+  {
+    ASSERT_EQ(1, matches_git_glob("/d/village", "village"));
+    ASSERT_EQ(1, matches_git_glob("/d/village/", "village"));
+  }
+
+  // a trailing slash matches directories only
+  {
+    ASSERT_EQ(1, matches_git_glob("/d/village/", "village/"));
+    ASSERT_EQ(0, matches_git_glob("/d/village", "village/"));
+  }
+
+  // a directories-only glob still covers what is under it
+  {
+    ASSERT_EQ(1, matches_git_glob("/d/village/room.lpc", "village/"));
+    ASSERT_EQ(1, matches_git_glob("/d/village/a/room.lpc", "village/"));
+    ASSERT_EQ(0, matches_git_glob("/d/room.lpc/", "village/"));
+  }
+
+  // a directories-only wildcard skips a file of that shape
+  {
+    ASSERT_EQ(1, matches_git_glob("/d/build.d/", "*.d/"));
+    ASSERT_EQ(0, matches_git_glob("/d/build.d", "*.d/"));
+    ASSERT_EQ(1, matches_git_glob("/d/build.d/out.o", "*.d/"));
+  }
+}
+
+private void test_git_glob_star_and_question_mark() {
+  // a star matches any run of characters in a name
+  {
+    ASSERT_EQ(1, matches_git_glob("room.lpc", "r*.lpc"));
+    ASSERT_EQ(1, matches_git_glob("r.lpc", "r*.lpc"));
+    ASSERT_EQ(1, matches_git_glob("room.lpc", "*"));
+    ASSERT_EQ(1, matches_git_glob("room.lpc", "r*m.l*c"));
+    ASSERT_EQ(0, matches_git_glob("broom.lpc", "r*.lpc"));
+  }
+
+  // a star matches a leading dot
+  {
+    ASSERT_EQ(1, matches_git_glob(".hidden", "*"));
+    ASSERT_EQ(1, matches_git_glob(".hidden.lpc", "*.lpc"));
+  }
+
+  // a star stays within one path segment
+  {
+    ASSERT_EQ(0, matches_git_glob("/a/x/b", "a/*b"));
+    ASSERT_EQ(0, matches_git_glob("/a/x/room.lpc", "/a/*.lpc"));
+    ASSERT_EQ(1, matches_git_glob("/a/x/room.lpc", "/a/*/*.lpc"));
+    ASSERT_EQ(0, matches_git_glob("/a/room.lpc", "/a/*/*.lpc"));
+  }
+
+  // a question mark matches exactly one character
+  {
+    ASSERT_EQ(1, matches_git_glob("room.lpc", "roo?.lpc"));
+    ASSERT_EQ(0, matches_git_glob("roo.lpc", "roo?.lpc"));
+    ASSERT_EQ(0, matches_git_glob("rooms.lpc", "roo?.lpc"));
+    ASSERT_EQ(1, matches_git_glob("abc", "???"));
+    ASSERT_EQ(0, matches_git_glob("ab", "???"));
+  }
+
+  // a question mark never matches a slash
+  {
+    ASSERT_EQ(0, matches_git_glob("/a/b", "/a?b"));
+    ASSERT_EQ(1, matches_git_glob("/a-b", "/a?b"));
+  }
+
+  // a multibyte character counts as one character
+  {
+    ASSERT_EQ(1, matches_git_glob("café.lpc", "caf?.lpc"));
+    ASSERT_EQ(0, matches_git_glob("café.lpc", "caf??.lpc"));
+    ASSERT_EQ(1, matches_git_glob("日本語", "???"));
+    ASSERT_EQ(1, matches_git_glob("café.lpc", "caf[é].lpc"));
+  }
+}
+
+private void test_git_glob_double_star() {
+  // a leading double star matches at any depth
+  {
+    ASSERT_EQ(1, matches_git_glob("/room.lpc", "**/room.lpc"));
+    ASSERT_EQ(1, matches_git_glob("/a/room.lpc", "**/room.lpc"));
+    ASSERT_EQ(1, matches_git_glob("/a/b/c/room.lpc", "**/room.lpc"));
+    ASSERT_EQ(0, matches_git_glob("/a/bedroom.lpc", "**/room.lpc"));
+  }
+
+  // a leading double star keeps the rest of the glob together
+  {
+    ASSERT_EQ(1, matches_git_glob("/d/village/room.lpc", "**/village/room.lpc"));
+    ASSERT_EQ(1, matches_git_glob("/village/room.lpc", "**/village/room.lpc"));
+    ASSERT_EQ(0, matches_git_glob("/village/x/room.lpc", "**/village/room.lpc"));
+  }
+
+  // a trailing double star matches everything inside
+  {
+    ASSERT_EQ(1, matches_git_glob("/d/x", "d/**"));
+    ASSERT_EQ(1, matches_git_glob("/d/x/y/z.lpc", "d/**"));
+    ASSERT_EQ(0, matches_git_glob("/d", "d/**"));
+    ASSERT_EQ(0, matches_git_glob("/d/", "d/**"));
+    ASSERT_EQ(0, matches_git_glob("/x/d/y", "d/**"));
+  }
+
+  // a double star in the middle spans zero or more directories
+  {
+    ASSERT_EQ(1, matches_git_glob("/a/b", "a/**/b"));
+    ASSERT_EQ(1, matches_git_glob("/a/x/b", "a/**/b"));
+    ASSERT_EQ(1, matches_git_glob("/a/x/y/b", "a/**/b"));
+    ASSERT_EQ(0, matches_git_glob("/a/xb", "a/**/b"));
+    ASSERT_EQ(0, matches_git_glob("/ab", "a/**/b"));
+  }
+
+  // a double star alone matches every path
+  {
+    ASSERT_EQ(1, matches_git_glob("room.lpc", "**"));
+    ASSERT_EQ(1, matches_git_glob("/a/b/room.lpc", "**"));
+    ASSERT_EQ(1, matches_git_glob("/a/b/", "**"));
+  }
+
+  // a double star beside other characters is a single star
+  {
+    ASSERT_EQ(1, matches_git_glob("/aXYb", "a**b"));
+    ASSERT_EQ(1, matches_git_glob("/d/aXYb", "a**b"));
+    ASSERT_EQ(0, matches_git_glob("/a/b", "a**b"));
+    ASSERT_EQ(1, matches_git_glob("/d/room.lpc", "/d/**.lpc"));
+    ASSERT_EQ(0, matches_git_glob("/d/x/room.lpc", "/d/**.lpc"));
+  }
+
+  // a longer run of stars behaves as a double star
+  {
+    ASSERT_EQ(1, matches_git_glob("/a/x/y/b", "a/***/b"));
+    ASSERT_EQ(1, matches_git_glob("/a/b", "a/***/b"));
+  }
+}
+
+private void test_git_glob_character_sets() {
+  // a set matches one of its members
+  {
+    ASSERT_EQ(1, matches_git_glob("a.lpc", "[abc].lpc"));
+    ASSERT_EQ(1, matches_git_glob("c.lpc", "[abc].lpc"));
+    ASSERT_EQ(0, matches_git_glob("d.lpc", "[abc].lpc"));
+    ASSERT_EQ(0, matches_git_glob("ab.lpc", "[abc].lpc"));
+    ASSERT_EQ(0, matches_git_glob(".lpc", "[abc].lpc"));
+  }
+
+  // a range matches the characters it spans
+  {
+    ASSERT_EQ(1, matches_git_glob("a", "[a-c]"));
+    ASSERT_EQ(1, matches_git_glob("b", "[a-c]"));
+    ASSERT_EQ(1, matches_git_glob("c", "[a-c]"));
+    ASSERT_EQ(0, matches_git_glob("d", "[a-c]"));
+    ASSERT_EQ(1, matches_git_glob("room7", "room[0-9]"));
+    ASSERT_EQ(0, matches_git_glob("roomx", "room[0-9]"));
+  }
+
+  // a set mixes members and ranges
+  {
+    ASSERT_EQ(1, matches_git_glob("x", "[a-cx0-9]"));
+    ASSERT_EQ(1, matches_git_glob("5", "[a-cx0-9]"));
+    ASSERT_EQ(1, matches_git_glob("b", "[a-cx0-9]"));
+    ASSERT_EQ(0, matches_git_glob("y", "[a-cx0-9]"));
+  }
+
+  // a set opened with ! or ^ is negated
+  {
+    ASSERT_EQ(0, matches_git_glob("a", "[!abc]"));
+    ASSERT_EQ(1, matches_git_glob("d", "[!abc]"));
+    ASSERT_EQ(0, matches_git_glob("a", "[^abc]"));
+    ASSERT_EQ(1, matches_git_glob("d", "[^abc]"));
+    ASSERT_EQ(0, matches_git_glob("b", "[!a-c]"));
+    ASSERT_EQ(1, matches_git_glob("z", "[!a-c]"));
+  }
+
+  // a ! or ^ past the opening is a member
+  {
+    ASSERT_EQ(1, matches_git_glob("!", "[a!]"));
+    ASSERT_EQ(1, matches_git_glob("^", "[a^]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[a^]"));
+    ASSERT_EQ(0, matches_git_glob("b", "[a^]"));
+  }
+
+  // a set never matches a slash
+  {
+    ASSERT_EQ(0, matches_git_glob("/a/b", "/a[!x]b"));
+    ASSERT_EQ(1, matches_git_glob("/a-b", "/a[!x]b"));
+    ASSERT_EQ(0, matches_git_glob("/a/b", "/a[/]b"));
+    ASSERT_EQ(0, matches_git_glob("/a/b", "/a[.-0]b"));
+    ASSERT_EQ(1, matches_git_glob("/a.b", "/a[.-0]b"));
+  }
+
+  // a ] straight after the opening is a member
+  {
+    ASSERT_EQ(1, matches_git_glob("]", "[]]"));
+    ASSERT_EQ(0, matches_git_glob("a", "[]]"));
+    ASSERT_EQ(1, matches_git_glob("]", "[]a]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[]a]"));
+    ASSERT_EQ(0, matches_git_glob("]", "[!]]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[!]]"));
+  }
+
+  // a hyphen at either end of a set is a member
+  {
+    ASSERT_EQ(1, matches_git_glob("-", "[a-]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[a-]"));
+    ASSERT_EQ(0, matches_git_glob("b", "[a-]"));
+    ASSERT_EQ(1, matches_git_glob("-", "[-a]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[-a]"));
+    ASSERT_EQ(0, matches_git_glob("b", "[-a]"));
+  }
+
+  // a backslash makes a set member literal
+  {
+    ASSERT_EQ(1, matches_git_glob("]", "[\\]]"));
+    ASSERT_EQ(1, matches_git_glob("-", "[a\\-c]"));
+    ASSERT_EQ(1, matches_git_glob("c", "[a\\-c]"));
+    ASSERT_EQ(0, matches_git_glob("b", "[a\\-c]"));
+    ASSERT_EQ(1, matches_git_glob("\\", "[\\\\]"));
+    ASSERT_EQ(1, matches_git_glob("!", "[\\!a]"));
+  }
+
+  // regular expression syntax in a set is literal
+  {
+    ASSERT_EQ(1, matches_git_glob(".", "[.]"));
+    ASSERT_EQ(0, matches_git_glob("a", "[.]"));
+    ASSERT_EQ(1, matches_git_glob("[", "[[]"));
+    ASSERT_EQ(1, matches_git_glob("*", "[*?]"));
+    ASSERT_EQ(1, matches_git_glob("?", "[*?]"));
+    ASSERT_EQ(0, matches_git_glob("a", "[*?]"));
+    ASSERT_EQ(1, matches_git_glob("$", "[$(|)+]"));
+    ASSERT_EQ(1, matches_git_glob("w", "[\\w]"));
+    ASSERT_EQ(0, matches_git_glob("a", "[\\w]"));
+    ASSERT_EQ(0, matches_git_glob("5", "[\\d]"));
+  }
+
+  // a range written backwards makes the glob match nothing
+  {
+    ASSERT_EQ(0, matches_git_glob("a", "[c-a]"));
+    ASSERT_EQ(0, matches_git_glob("b", "[c-a]"));
+    ASSERT_EQ(0, matches_git_glob("c", "[c-a]"));
+    ASSERT_EQ(0, matches_git_glob("x", "[c-ax]"));
+    ASSERT_EQ(0, matches_git_glob("x", "[xc-a]"));
+    ASSERT_EQ(0, matches_git_glob("x", "[!c-a]"));
+    ASSERT_EQ(0, matches_git_glob("c", "[!c-a]"));
+    ASSERT_EQ(0, matches_git_glob("room5.lpc", "room[9-0].lpc"));
+  }
+
+  // a range of one character is not backwards
+  {
+    ASSERT_EQ(1, matches_git_glob("a", "[a-a]"));
+    ASSERT_EQ(0, matches_git_glob("b", "[a-a]"));
+  }
+
+  // an unclosed set matches nothing
+  {
+    ASSERT_EQ(0, matches_git_glob("a", "[abc"));
+    ASSERT_EQ(0, matches_git_glob("[abc", "[abc"));
+    ASSERT_EQ(0, matches_git_glob("[", "["));
+    ASSERT_EQ(0, matches_git_glob("]", "[]"));
+    ASSERT_EQ(0, matches_git_glob("[]", "[]"));
+    ASSERT_EQ(0, matches_git_glob("a", "[a\\"));
+    ASSERT_EQ(0, matches_git_glob("a", "[a-\\"));
+  }
+}
+
+private void test_git_glob_named_classes() {
+  // a named class matches its characters
+  {
+    ASSERT_EQ(1, matches_git_glob("5", "[[:digit:]]"));
+    ASSERT_EQ(0, matches_git_glob("a", "[[:digit:]]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[[:alpha:]]"));
+    ASSERT_EQ(0, matches_git_glob("5", "[[:alpha:]]"));
+    ASSERT_EQ(1, matches_git_glob("A", "[[:upper:]]"));
+    ASSERT_EQ(0, matches_git_glob("a", "[[:upper:]]"));
+    ASSERT_EQ(1, matches_git_glob("f", "[[:xdigit:]]"));
+    ASSERT_EQ(0, matches_git_glob("g", "[[:xdigit:]]"));
+    ASSERT_EQ(1, matches_git_glob("room7.lpc", "room[[:digit:]].lpc"));
+  }
+
+  // a named class holds ASCII characters only
+  {
+    ASSERT_EQ(0, matches_git_glob("room３.lpc", "room[[:digit:]].lpc"));
+    ASSERT_EQ(0, matches_git_glob("é", "[[:alpha:]]"));
+    ASSERT_EQ(0, matches_git_glob("é", "[[:lower:]]"));
+    ASSERT_EQ(0, matches_git_glob("É", "[[:upper:]]"));
+    ASSERT_EQ(0, matches_git_glob("é", "[[:alnum:]]"));
+    ASSERT_EQ(0, matches_git_glob("\u00a0", "[[:space:]]"));
+    ASSERT_EQ(1, matches_git_glob("é", "[![:alpha:]]"));
+  }
+
+  // every named class git knows is accepted
+  {
+    ASSERT_EQ(1, matches_git_glob("a", "[[:alnum:]]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[[:alpha:]]"));
+    ASSERT_EQ(1, matches_git_glob(" ", "[[:blank:]]"));
+    ASSERT_EQ(1, matches_git_glob("\t", "[[:cntrl:]]"));
+    ASSERT_EQ(1, matches_git_glob("1", "[[:digit:]]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[[:graph:]]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[[:lower:]]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[[:print:]]"));
+    ASSERT_EQ(1, matches_git_glob("!", "[[:punct:]]"));
+    ASSERT_EQ(1, matches_git_glob(" ", "[[:space:]]"));
+    ASSERT_EQ(1, matches_git_glob("A", "[[:upper:]]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[[:xdigit:]]"));
+  }
+
+  // a named class mixes with members and other classes
+  {
+    ASSERT_EQ(1, matches_git_glob("5", "[[:alpha:][:digit:]]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[[:alpha:][:digit:]]"));
+    ASSERT_EQ(0, matches_git_glob("_", "[[:alpha:][:digit:]]"));
+    ASSERT_EQ(1, matches_git_glob("_", "[_[:digit:]]"));
+    ASSERT_EQ(1, matches_git_glob("5", "[_[:digit:]]"));
+    ASSERT_EQ(0, matches_git_glob("a", "[_[:digit:]]"));
+  }
+
+  // a named class can be negated
+  {
+    ASSERT_EQ(0, matches_git_glob("5", "[![:digit:]]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[![:digit:]]"));
+    ASSERT_EQ(0, matches_git_glob("5", "[^[:digit:]]"));
+  }
+
+  // an unknown named class matches nothing
+  {
+    ASSERT_EQ(0, matches_git_glob("a", "[[:bogus:]]"));
+    ASSERT_EQ(0, matches_git_glob("b", "[[:bogus:]]"));
+    ASSERT_EQ(0, matches_git_glob("a", "[[:Alpha:]]"));
+    ASSERT_EQ(0, matches_git_glob("a", "[a[:bogus:]]"));
+  }
+
+  // a single-bracket [:name:] is a plain set of its characters
+  {
+    ASSERT_EQ(1, matches_git_glob(":", "[:alpha:]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[:alpha:]"));
+    ASSERT_EQ(1, matches_git_glob("l", "[:alpha:]"));
+    ASSERT_EQ(1, matches_git_glob("p", "[:alpha:]"));
+    ASSERT_EQ(1, matches_git_glob("h", "[:alpha:]"));
+    ASSERT_EQ(0, matches_git_glob("b", "[:alpha:]"));
+    ASSERT_EQ(0, matches_git_glob("5", "[:digit:]"));
+    ASSERT_EQ(1, matches_git_glob("d", "[:digit:]"));
+  }
+
+  // a set bounded by dots or equals signs is a plain set
+  {
+    ASSERT_EQ(1, matches_git_glob(".", "[.a.]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[.a.]"));
+    ASSERT_EQ(0, matches_git_glob("b", "[.a.]"));
+    ASSERT_EQ(1, matches_git_glob("=", "[=a=]"));
+    ASSERT_EQ(1, matches_git_glob("a", "[=a=]"));
+    ASSERT_EQ(0, matches_git_glob("b", "[=a=]"));
+    ASSERT_EQ(1, matches_git_glob("=", "[==]"));
+    ASSERT_EQ(1, matches_git_glob(":", "[::]"));
+  }
+
+  // no set shaped like a named class raises an error
+  {
+    ASSERT_EQ(0, catch(matches_git_glob("x", "[:alpha:]")));
+    ASSERT_EQ(0, catch(matches_git_glob("x", "[:digit:]*")));
+    ASSERT_EQ(0, catch(matches_git_glob("x", "[.a.]")));
+    ASSERT_EQ(0, catch(matches_git_glob("x", "[=a=]")));
+    ASSERT_EQ(0, catch(matches_git_glob("x", "[==]")));
+    ASSERT_EQ(0, catch(matches_git_glob("x", "[a-[:alpha:]]")));
+    ASSERT_EQ(0, catch(matches_git_glob("x", "\\[[:alpha:]]")));
+    ASSERT_EQ(0, catch(matches_git_glob("x", "[![:alpha:]")));
+    ASSERT_EQ(0, catch(matches_git_glob("x", "[[:alpha:]")));
+    ASSERT_EQ(0, catch(matches_git_glob("x", "[[:]")));
+    ASSERT_EQ(0, catch(matches_git_glob("x", "[[::]]")));
+  }
+}
+
+private void test_git_glob_backslash() {
+  // a backslash makes a wildcard literal
+  {
+    ASSERT_EQ(1, matches_git_glob("*.lpc", "\\*.lpc"));
+    ASSERT_EQ(0, matches_git_glob("a.lpc", "\\*.lpc"));
+    ASSERT_EQ(1, matches_git_glob("a?", "a\\?"));
+    ASSERT_EQ(0, matches_git_glob("ab", "a\\?"));
+    ASSERT_EQ(1, matches_git_glob("[a]", "\\[a]"));
+    ASSERT_EQ(0, matches_git_glob("a", "\\[a]"));
+  }
+
+  // a backslash before an ordinary character is dropped
+  {
+    ASSERT_EQ(1, matches_git_glob("abc", "a\\bc"));
+    ASSERT_EQ(1, matches_git_glob("a.lpc", "a\\.lpc"));
+    ASSERT_EQ(1, matches_git_glob("word", "\\word"));
+    ASSERT_EQ(0, matches_git_glob("5", "\\d"));
+    ASSERT_EQ(1, matches_git_glob("d", "\\d"));
+  }
+
+  // a doubled backslash is a literal backslash
+  {
+    ASSERT_EQ(1, matches_git_glob("a\\b", "a\\\\b"));
+    ASSERT_EQ(0, matches_git_glob("ab", "a\\\\b"));
+  }
+
+  // a trailing backslash matches nothing
+  {
+    ASSERT_EQ(0, matches_git_glob("abc", "abc\\"));
+    ASSERT_EQ(0, matches_git_glob("abc\\", "abc\\"));
+    ASSERT_EQ(0, matches_git_glob("\\", "\\"));
+  }
+}
+
+private void test_git_glob_literal_characters() {
+  // regular expression syntax in a glob is literal
+  {
+    ASSERT_EQ(1, matches_git_glob("a.b", "a.b"));
+    ASSERT_EQ(0, matches_git_glob("aXb", "a.b"));
+    ASSERT_EQ(1, matches_git_glob("a+b", "a+b"));
+    ASSERT_EQ(0, matches_git_glob("aab", "a+b"));
+    ASSERT_EQ(1, matches_git_glob("(a)", "(a)"));
+    ASSERT_EQ(0, matches_git_glob("a", "(a)"));
+    ASSERT_EQ(1, matches_git_glob("a|b", "a|b"));
+    ASSERT_EQ(0, matches_git_glob("a", "a|b"));
+    ASSERT_EQ(1, matches_git_glob("a{2}", "a{2}"));
+    ASSERT_EQ(0, matches_git_glob("aa", "a{2}"));
+    ASSERT_EQ(1, matches_git_glob("^a$", "^a$"));
+    ASSERT_EQ(0, matches_git_glob("a", "^a$"));
+    ASSERT_EQ(1, matches_git_glob("a]", "a]"));
+  }
+
+  // a combining mark after a syntax character is a character of its own
+  {
+    ASSERT_EQ(1, matches_git_glob("a+\u0301", "a+\u0301"));
+    ASSERT_EQ(0, matches_git_glob("aa\u0301", "a+\u0301"));
+    ASSERT_EQ(1, matches_git_glob("(\u0301.txt", "(\u0301.txt"));
+    ASSERT_EQ(1, matches_git_glob("a.\u0301", "a.\u0301"));
+    ASSERT_EQ(0, matches_git_glob("aX\u0301", "a.\u0301"));
+    ASSERT_EQ(1, matches_git_glob("room\u0301.lpc", "*\u0301.lpc"));
+    ASSERT_EQ(1, matches_git_glob("ab\u0301", "a?\u0301"));
+    ASSERT_EQ(1, matches_git_glob("b\u0301", "[ab]\u0301"));
+    ASSERT_EQ(1, matches_git_glob("*\u0301", "\\*\u0301"));
+    ASSERT_EQ(0, matches_git_glob("x\u0301", "\\*\u0301"));
+    ASSERT_EQ(1, matches_git_glob("b\u0301", "[a\u0301b]\u0301"));
+    ASSERT_EQ(1, matches_git_glob("/d/\u0301x", "/d/\u0301x"));
+    ASSERT_EQ(0, matches_git_glob("/a/d/\u0301x", "d/\u0301x"));
+  }
+
+  // a leading ! or # is an ordinary character
+  {
+    ASSERT_EQ(1, matches_git_glob("!keep", "!keep"));
+    ASSERT_EQ(0, matches_git_glob("keep", "!keep"));
+    ASSERT_EQ(1, matches_git_glob("#notes", "#notes"));
+    ASSERT_EQ(0, matches_git_glob("notes", "#notes"));
+  }
+
+  // spaces count, trailing ones included
+  {
+    ASSERT_EQ(1, matches_git_glob("a b", "a b"));
+    ASSERT_EQ(1, matches_git_glob("a ", "a "));
+    ASSERT_EQ(0, matches_git_glob("a", "a "));
+    ASSERT_EQ(0, matches_git_glob("a ", "a"));
+    ASSERT_EQ(1, matches_git_glob(" a", " a"));
+  }
+}
+
+private void test_git_globs_arguments() {
+  // a path that is not a string is not excluded
+  {
+    ASSERT_EQ(0, matches_git_globs(0, ({ "*" })));
+    ASSERT_EQ(0, matches_git_globs(undefined, ({ "*" })));
+    ASSERT_EQ(0, matches_git_globs(({ "a" }), ({ "*" })));
+  }
+
+  // globs that are not an array exclude nothing
+  {
+    ASSERT_EQ(0, matches_git_globs("a.lpc", 0));
+    ASSERT_EQ(0, matches_git_globs("a.lpc", undefined));
+    ASSERT_EQ(0, matches_git_globs("a.lpc", "*"));
+  }
+
+  // an empty list excludes nothing
+  {
+    ASSERT_EQ(0, matches_git_globs("a.lpc", ({})));
+  }
+
+  // an empty path is never excluded
+  {
+    ASSERT_EQ(0, matches_git_globs("", ({ "*" })));
+    ASSERT_EQ(0, matches_git_globs("/", ({ "*" })));
+  }
+
+  // entries that are not strings are skipped
+  {
+    ASSERT_EQ(1, matches_git_globs("a.lpc", ({ 0, 5, ({ "x" }), "*.lpc", ([]) })));
+    ASSERT_EQ(0, matches_git_globs("a.lpc", ({ 0, 5, ({ "*" }), ([]) })));
+  }
+}
+
+private void test_git_globs_matching() {
+  // a path is excluded when any line matches it
+  {
+    string *globs = ({ "*.o", "/tmp/", "notes.txt" });
+
+    ASSERT_EQ(1, matches_git_globs("/src/a.o", globs));
+    ASSERT_EQ(1, matches_git_globs("/tmp/", globs));
+    ASSERT_EQ(1, matches_git_globs("/tmp/x/y", globs));
+    ASSERT_EQ(1, matches_git_globs("/d/notes.txt", globs));
+    ASSERT_EQ(0, matches_git_globs("/src/a.lpc", globs));
+    ASSERT_EQ(0, matches_git_globs("/d/tmp/x", globs));
+  }
+
+  // each line reads as matches_git_glob reads it
+  {
+    ASSERT_EQ(1, matches_git_globs("/a/x/y/b", ({ "a/**/b" })));
+    ASSERT_EQ(1, matches_git_globs("room7.lpc", ({ "room[[:digit:]].lpc" })));
+    ASSERT_EQ(0, matches_git_globs("/d/village", ({ "village/" })));
+    ASSERT_EQ(1, matches_git_globs("/d/village/", ({ "village/" })));
+    ASSERT_EQ(1, matches_git_globs("*.lpc", ({ "\\*.lpc" })));
+    ASSERT_EQ(0, matches_git_globs("a.lpc", ({ "\\*.lpc" })));
+  }
+
+  // a newline in a name is an ordinary character
+  {
+    ASSERT_EQ(1, matches_git_globs("a\nb/file.lpc", ({ "*.lpc" })));
+    ASSERT_EQ(0, matches_git_globs("a\nb/keep.lpc", ({ "*.lpc", "!keep.lpc" })));
+    ASSERT_EQ(1, matches_git_globs("/d/a\nb/file.lpc", ({ "d/**" })));
+  }
+
+  // the path's leading slash is optional
+  {
+    ASSERT_EQ(1, matches_git_globs("data/notes.txt", ({ "/data/*" })));
+    ASSERT_EQ(1, matches_git_globs("/data/notes.txt", ({ "/data/*" })));
+  }
+}
+
+private void test_git_globs_negation() {
+  // a ! line takes back what it matches
+  {
+    string *globs = ({ "*.log", "!keep.log" });
+
+    ASSERT_EQ(1, matches_git_globs("/log/debug.log", globs));
+    ASSERT_EQ(0, matches_git_globs("/log/keep.log", globs));
+  }
+
+  // the last line that matches decides
+  {
+    ASSERT_EQ(1, matches_git_globs("keep.log", ({ "!keep.log", "*.log" })));
+    ASSERT_EQ(1, matches_git_globs("keep.log", ({ "*.log", "!keep.log", "keep.log" })));
+    ASSERT_EQ(0, matches_git_globs("keep.log", ({ "*.log", "!keep.log", "keep.log", "!*.log" })));
+  }
+
+  // a ! line alone excludes nothing
+  {
+    ASSERT_EQ(0, matches_git_globs("keep.log", ({ "!keep.log" })));
+    ASSERT_EQ(0, matches_git_globs("other.log", ({ "!keep.log" })));
+  }
+
+  // a ! line that matches nothing changes nothing
+  {
+    ASSERT_EQ(1, matches_git_globs("a.log", ({ "*.log", "!b.log" })));
+  }
+
+  // a ! line may itself be anchored or directories-only
+  {
+    string *globs = ({ "build", "!build/" });
+
+    ASSERT_EQ(1, matches_git_globs("/src/build", globs));
+    ASSERT_EQ(0, matches_git_globs("/src/build/", globs));
+    ASSERT_EQ(0, matches_git_globs("/src/build/out.o", globs));
+
+    globs = ({ "*.lpc", "!/std/*.lpc" });
+
+    ASSERT_EQ(0, matches_git_globs("/std/object.lpc", globs));
+    ASSERT_EQ(1, matches_git_globs("/d/std/object.lpc", globs));
+  }
+
+  // the contents of a directory can be taken back in part
+  {
+    string *globs = ({ "/data/*", "!/data/users/" });
+
+    ASSERT_EQ(1, matches_git_globs("/data/notes.txt", globs));
+    ASSERT_EQ(1, matches_git_globs("/data/cache/", globs));
+    ASSERT_EQ(1, matches_git_globs("/data/cache/a.dat", globs));
+    ASSERT_EQ(0, matches_git_globs("/data/users/", globs));
+    ASSERT_EQ(0, matches_git_globs("/data/users/g/gesslar/waypoints.txt", globs));
+    ASSERT_EQ(0, matches_git_globs("/data/", globs));
+  }
+
+  // a path under an excluded directory stays excluded
+  {
+    string *globs = ({ "/data/", "!/data/users/", "!waypoints.txt" });
+
+    ASSERT_EQ(1, matches_git_globs("/data/users/", globs));
+    ASSERT_EQ(1, matches_git_globs("/data/users/g/gesslar/waypoints.txt", globs));
+    ASSERT_EQ(0, matches_git_globs("/d/waypoints.txt", globs));
+  }
+
+  // everything but one kind of file can be excluded
+  {
+    string *globs = ({ "*", "!*/", "!*.lpc" });
+
+    ASSERT_EQ(1, matches_git_globs("/notes.txt", globs));
+    ASSERT_EQ(1, matches_git_globs("/d/village/notes.txt", globs));
+    ASSERT_EQ(0, matches_git_globs("/d/village/", globs));
+    ASSERT_EQ(0, matches_git_globs("/room.lpc", globs));
+    ASSERT_EQ(0, matches_git_globs("/d/village/room.lpc", globs));
+  }
+}
+
+private void test_git_globs_line_syntax() {
+  // a line that starts with # is a comment
+  {
+    ASSERT_EQ(0, matches_git_globs("a.lpc", ({ "#*.lpc" })));
+    ASSERT_EQ(0, matches_git_globs("#a.lpc", ({ "#a.lpc" })));
+    ASSERT_EQ(0, matches_git_globs("a.lpc", ({ "# *" })));
+    ASSERT_EQ(1, matches_git_globs("a.lpc", ({ "# objects", "*.lpc" })));
+  }
+
+  // a # past the start of a line is literal
+  {
+    ASSERT_EQ(1, matches_git_globs("a#b", ({ "a#b" })));
+    ASSERT_EQ(1, matches_git_globs("a#", ({ "*#" })));
+  }
+
+  // an escaped # or ! starts a literal name
+  {
+    ASSERT_EQ(1, matches_git_globs("#a.lpc", ({ "\\#a.lpc" })));
+    ASSERT_EQ(0, matches_git_globs("a.lpc", ({ "\\#a.lpc" })));
+    ASSERT_EQ(1, matches_git_globs("!a.lpc", ({ "\\!a.lpc" })));
+    ASSERT_EQ(0, matches_git_globs("a.lpc", ({ "\\!a.lpc" })));
+  }
+
+  // a negated line can name a literal ! or #
+  {
+    ASSERT_EQ(0, matches_git_globs("!a", ({ "*", "!\\!a" })));
+    ASSERT_EQ(0, matches_git_globs("!a", ({ "*", "!!a" })));
+    ASSERT_EQ(0, matches_git_globs("#a", ({ "*", "!#a" })));
+    ASSERT_EQ(1, matches_git_globs("a", ({ "*", "!!a" })));
+  }
+
+  // trailing spaces are dropped
+  {
+    ASSERT_EQ(1, matches_git_globs("a.lpc", ({ "a.lpc   " })));
+    ASSERT_EQ(0, matches_git_globs("a.lpc   ", ({ "a.lpc   " })));
+    ASSERT_EQ(0, matches_git_globs("keep.log", ({ "*.log", "!keep.log  " })));
+    ASSERT_EQ(1, matches_git_globs("/d/tmp/", ({ "tmp/  " })));
+    ASSERT_EQ(0, matches_git_globs("/d/tmp", ({ "tmp/  " })));
+  }
+
+  // a backslash keeps a trailing space
+  {
+    ASSERT_EQ(1, matches_git_globs("a ", ({ "a\\ " })));
+    ASSERT_EQ(0, matches_git_globs("a", ({ "a\\ " })));
+    ASSERT_EQ(1, matches_git_globs("a ", ({ "a\\   " })));
+    ASSERT_EQ(1, matches_git_globs("a  ", ({ "a\\ \\ " })));
+    ASSERT_EQ(0, matches_git_globs("a ", ({ "a\\ \\ " })));
+  }
+
+  // spaces at the start or in the middle are kept
+  {
+    ASSERT_EQ(1, matches_git_globs(" a", ({ " a" })));
+    ASSERT_EQ(0, matches_git_globs("a", ({ " a" })));
+    ASSERT_EQ(1, matches_git_globs("a b", ({ "a b  " })));
+    ASSERT_EQ(0, matches_git_globs("ab", ({ "a b" })));
+  }
+
+  // lines that say nothing are skipped
+  {
+    ASSERT_EQ(0, matches_git_globs("a.lpc", ({ "", "   ", "!", "/", "!/", "#" })));
+    ASSERT_EQ(1, matches_git_globs("a.lpc", ({ "", "   ", "!", "*.lpc", "/", "#" })));
+  }
+}
+
+private void test_git_globs_combining_marks() {
+  // a combining mark does not hide the line syntax it follows
+  {
+    ASSERT_EQ(0, matches_git_globs("#\u0301notes", ({ "#\u0301notes" })));
+    ASSERT_EQ(1, matches_git_globs("#\u0301notes", ({ "\\#\u0301notes" })));
+    ASSERT_EQ(0, matches_git_globs("\u0301keep", ({ "*", "!\u0301keep" })));
+    ASSERT_EQ(1, matches_git_globs("a \u0301", ({ "a \u0301" })));
+    ASSERT_EQ(1, matches_git_globs("a\u0301", ({ "a\u0301  " })));
+  }
+}
+
+private void test_git_globs_lines_git_never_matches() {
+  // an invalid line is skipped and the rest still apply
+  {
+    string *globs = ({ "*.o", "[abc", "name\\", "[[:bogus:]]", "[c-a]" });
+
+    ASSERT_EQ(1, matches_git_globs("a.o", globs));
+    ASSERT_EQ(0, matches_git_globs("a", globs));
+    ASSERT_EQ(0, matches_git_globs("c", globs));
+    ASSERT_EQ(0, matches_git_globs("name", globs));
+  }
+
+  // an invalid ! line takes nothing back
+  {
+    ASSERT_EQ(1, matches_git_globs("a.o", ({ "*.o", "![a" })));
+    ASSERT_EQ(1, matches_git_globs("a.o", ({ "*.o", "![!z-a].o" })));
+  }
+
+  // a set shaped like a named class raises no error
+  {
+    string *globs = ({ "*.o", "[:digit:]*", "[.a.]", "[=a=]" });
+
+    ASSERT_EQ(0, catch(matches_git_globs("x", globs)));
+    ASSERT_EQ(1, matches_git_globs("a.o", globs));
+    ASSERT_EQ(0, matches_git_globs("x", globs));
+    ASSERT_EQ(1, matches_git_globs("d1", globs));
+    ASSERT_EQ(1, matches_git_globs(":x", globs));
+    ASSERT_EQ(0, matches_git_globs("5x", globs));
+    ASSERT_EQ(1, matches_git_globs("=", globs));
+  }
+}
+
+void do_tests() {
+  test_git_glob_arguments();
+  test_git_glob_path_forms();
+  test_git_glob_anchoring();
+  test_git_glob_directories();
+  test_git_glob_star_and_question_mark();
+  test_git_glob_double_star();
+  test_git_glob_character_sets();
+  test_git_glob_named_classes();
+  test_git_glob_backslash();
+  test_git_glob_literal_characters();
+  test_git_globs_arguments();
+  test_git_globs_matching();
+  test_git_globs_negation();
+  test_git_globs_line_syntax();
+  test_git_globs_combining_marks();
+  test_git_globs_lines_git_never_matches();
+}
+#endif

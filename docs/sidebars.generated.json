@@ -3776,6 +3776,31 @@
       },
       {
         "type": "category",
+        "key": "stdlib/paths",
+        "label": "Paths",
+        "link": {
+          "type": "generated-index",
+          "title": "Paths",
+          "slug": "/stdlib/paths/",
+          "description": "LPC helpers for matching file paths against patterns, such as .gitignore-style globs."
+        },
+        "items": [
+          {
+            "type": "doc",
+            "id": "stdlib/paths/matches_git_glob",
+            "key": "stdlib/paths/matches_git_glob",
+            "label": "matches_git_glob"
+          },
+          {
+            "type": "doc",
+            "id": "stdlib/paths/matches_git_globs",
+            "key": "stdlib/paths/matches_git_globs",
+            "label": "matches_git_globs"
+          }
+        ]
+      },
+      {
+        "type": "category",
         "key": "stdlib/string",
         "label": "Strings",
         "link": {

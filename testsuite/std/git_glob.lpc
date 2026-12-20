@@ -1,0 +1,389 @@
+// Characters a regular expression reads as syntax, and the ones a
+// character class does. A class that opens with ":", "." or "=" reads as
+// a POSIX one, so those are escaped there too.
+#define GIT_GLOB_META "\\.^$+(){}|[]*?"
+#define GIT_GLOB_CLASS_META "\\]^[-:.="
+
+// The named classes a glob may use, as in [[:digit:]]
+#define GIT_GLOB_CLASSES ({ \
+  "alnum", "alpha", "blank", "cntrl", "digit", "graph", \
+  "lower", "print", "punct", "space", "upper", "xdigit", \
+})
+
+/**
+ * Gives a single glob character as the regular expression that matches it
+ * literally.
+ *
+ * @private
+ * @param {string} ch - The character
+ * @param {string} meta - The characters to escape
+ * @returns {string} The character, escaped if it is one of `meta`
+ */
+private string git_glob_literal(string ch, string meta) {
+  return strsrch(meta, ch) == -1 ? ch : "\\" + ch;
+}
+
+/**
+ * Splits a glob into its characters, one code point each. A combining mark
+ * is a character of its own here, so the syntax character it follows is
+ * still read as syntax.
+ *
+ * @private
+ * @param {string} glob - The glob
+ * @returns {string*} The characters, in order
+ */
+private string *git_glob_chars(string glob) {
+  return map(pcre_match_all(glob, "(?s)."), (: $1[0] :));
+}
+
+/**
+ * Translates a glob's character class, such as the `a-c` of `[a-c]`, into
+ * the regular expression for it. A class never matches a slash.
+ *
+ * @private
+ * @param {string*} glob - The characters of the glob holding the class
+ * @param {int} at - The index just past the opening `[`
+ * @returns {(string | int)*} The regular expression and the index of the
+ *  closing `]`, or 0 for a class that matches nothing: one that is left
+ *  unclosed, that names an unknown class, or that holds a range written
+ *  backwards
+ */
+private mixed *git_glob_class(string *glob, int at) {
+  int length = sizeof(glob);
+  int negated = at < length && (glob[at] == "!" || glob[at] == "^");
+
+  if (negated)
+    at++;
+
+  string members = "";
+
+  // A "]" straight after the opening is a member, not the close.
+  for (int seen = 0; at < length; at++, seen++) {
+    string low = glob[at];
+
+    if (low == "]" && seen)
+      return ({ "(?!/)[" + (negated ? "^" : "") + members + "]", at });
+
+    if (low == "[" && at + 1 < length && glob[at + 1] == ":") {
+      int stop = at + 2;
+
+      while (stop + 1 < length && (glob[stop] != ":" || glob[stop + 1] != "]"))
+        stop++;
+
+      if (stop + 1 < length) {
+        string name = implode(glob[at + 2..stop - 1], "");
+
+        if (member_array(name, GIT_GLOB_CLASSES) == -1)
+          return 0;
+
+        members += "[:" + name + ":]";
+        at = stop + 1;
+
+        continue;
+      }
+    }
+
+    if (low == "\\") {
+      if (++at >= length)
+        return 0;
+
+      low = glob[at];
+    }
+
+    string high = low;
+
+    if (at + 2 < length && glob[at + 1] == "-" && glob[at + 2] != "]") {
+      at += 2;
+
+      if (glob[at] == "\\" && ++at >= length)
+        return 0;
+
+      high = glob[at];
+    }
+
+    // A range written backwards is a mistake, and the class is invalid.
+    if (low > high)
+      return 0;
+
+    members += git_glob_literal(low, GIT_GLOB_CLASS_META);
+
+    if (high != low)
+      members += "-" + git_glob_literal(high, GIT_GLOB_CLASS_META);
+  }
+
+  return 0;
+}
+
+/**
+ * Translates a .gitignore pattern into a rule: the regular expression for
+ * the names it matches, written without a leading or trailing slash, and
+ * whether it matches directories only.
+ *
+ * @private
+ * @param {string*} glob - The characters of the pattern, without any
+ *  leading `!`
+ * @returns {(string | int)*} The regular expression and the
+ *  directories-only flag, or 0 for a pattern that matches nothing, such
+ *  as "", "/", or one that is invalid
+ */
+private mixed *git_glob_rule(string *glob) {
+  int dir_only = sizeof(glob) && glob[<1] == "/";
+
+  if (dir_only)
+    glob = glob[0..<2];
+
+  // A slash anywhere but the end ties the glob to the top of the tree.
+  int anchored = member_array("/", glob) != -1;
+
+  if (sizeof(glob) && glob[0] == "/")
+    glob = glob[1..];
+
+  int length = sizeof(glob);
+
+  if (!length)
+    return 0;
+
+  // (?s) lets "." cross a newline, which a name may hold.
+  string pattern = anchored ? "(?s)^" : "(?s)^(?:.*/)?";
+
+  for (int i = 0; i < length; i++) {
+    string ch = glob[i];
+
+    switch (ch) {
+      case "\\":
+        // A trailing backslash escapes nothing, and git never matches it.
+        if (++i >= length)
+          return 0;
+
+        pattern += git_glob_literal(glob[i], GIT_GLOB_META);
+
+        break;
+      case "?":
+        pattern += "[^/]";
+
+        break;
+      case "*": {
+        int run_end = i;
+
+        while (run_end + 1 < length && glob[run_end + 1] == "*")
+          run_end++;
+
+        // "**" spans directories only as a whole path segment.
+        int opens = i == 0 || glob[i - 1] == "/";
+        int closes = run_end + 1 == length || glob[run_end + 1] == "/";
+
+        if (run_end == i || !opens || !closes) {
+          pattern += "[^/]*";
+        } else if (run_end + 1 == length) {
+          pattern += ".*";
+        } else {
+          pattern += "(?:.*/)?";
+          run_end++;
+        }
+
+        i = run_end;
+
+        break;
+      }
+      case "[": {
+        mixed *class_part = git_glob_class(glob, i + 1);
+
+        if (!class_part)
+          return 0;
+
+        pattern += class_part[0];
+        i = class_part[1];
+
+        break;
+      }
+      default:
+        pattern += git_glob_literal(ch, GIT_GLOB_META);
+
+        break;
+    }
+  }
+
+  return ({ pattern + "\\z", dir_only });
+}
+
+/**
+ * Decides whether a path is excluded by a list of rules, the way git
+ * decides whether a path is ignored: the path is excluded when it or any
+ * directory above it is, and at each level the last rule that matches
+ * decides.
+ *
+ * @private
+ * @param {string} path - The path, where a trailing slash marks a directory
+ * @param {mixed*} rules - The rules, in order, each a regular expression,
+ *  a directories-only flag, and a negated flag
+ * @returns {int} 1 if the path is excluded, otherwise 0
+ */
+private int git_globs_cover(string path, mixed *rules) {
+  int is_dir = path[<1..] == "/";
+  string *segments = explode(path, "/") - ({ "" });
+  int count = sizeof(segments);
+  string name = "";
+
+  for (int i = 0; i < count; i++) {
+    name += (i ? "/" : "") + segments[i];
+
+    int dir = is_dir || i < count - 1;
+
+    for (int r = sizeof(rules) - 1; r >= 0; r--) {
+      mixed *rule = rules[r];
+
+      if (rule[1] && !dir)
+        continue;
+
+      // Without Unicode properties a named class holds ASCII only, as
+      // git's does.
+      if (!pcre_match(name, rule[0], ([ "no_ucp": 1 ])))
+        continue;
+
+      if (!rule[2])
+        return 1;
+
+      break;
+    }
+  }
+
+  return 0;
+}
+
+/**
+ * Removes the trailing spaces of a .gitignore line, keeping any that a
+ * backslash escapes.
+ *
+ * @private
+ * @param {string*} line - The characters of the line
+ * @returns {string*} The line without its unescaped trailing spaces
+ */
+private string *trim_git_glob(string *line) {
+  int length = sizeof(line);
+  int keep = 0;
+
+  for (int i = 0; i < length; i++) {
+    if (line[i] == "\\")
+      i++;
+    else if (line[i] == " ")
+      continue;
+
+    keep = i + 1;
+  }
+
+  return line[0..keep - 1];
+}
+
+/**
+ * Checks whether a path is covered by a single .gitignore pattern, the way
+ * git reads one.
+ *
+ * A pattern with no slash matches a name at any depth. A slash at the
+ * start or in the middle ties it to the top of the tree. A pattern with a
+ * trailing slash matches directories only. A pattern that matches a
+ * directory covers everything under it.
+ *
+ * `*` matches within one path segment, `?` matches one character of it,
+ * `[abc]`, `[a-z]` and `[!abc]` match one character from a set, and `**`
+ * as a whole segment spans any number of directories. A backslash makes
+ * the next character literal.
+ *
+ * The path is a plain string, so a trailing slash is what marks it as a
+ * directory: "/d/village/" is one and "/d/village" is not. Its leading slash
+ * is optional. Matching is case-sensitive.
+ *
+ * Two things differ from git on purpose. A multibyte character counts as
+ * one character, where git counts its bytes: `caf?.lpc` matches "café.lpc".
+ * A set holding a range written backwards, such as `[c-a]`, is invalid and
+ * the pattern matches nothing, where git still matches the range's first
+ * character.
+ *
+ * The pattern is read as it stands. A leading `!` or `#` is an ordinary
+ * character and trailing spaces count. That line syntax belongs to
+ * matches_git_globs().
+ *
+ * @public
+ * @param {string} path - The path to check
+ * @param {string} glob - The pattern to check it against
+ * @returns {int} 1 if the pattern covers the path, otherwise 0, including
+ *  when either is empty or not a string
+ * @example
+ * ```lpc
+ * matches_git_glob("/d/village/room.lpc", "*.lpc");      // 1
+ * matches_git_glob("/d/village/room.lpc", "/d/*.lpc");   // 0
+ * matches_git_glob("/d/village/room.lpc", "village");  // 1
+ * matches_git_glob("/d/village/", "village/");       // 1
+ * matches_git_glob("/d/village", "village/");        // 0
+ * ```
+ */
+public int matches_git_glob(string path, string glob) {
+  if (!stringp(path) || !stringp(glob))
+    return 0;
+
+  mixed *rule = git_glob_rule(git_glob_chars(glob));
+
+  if (!rule)
+    return 0;
+
+  return git_globs_cover(path, ({ rule + ({ 0 }) }));
+}
+
+/**
+ * Checks whether a path is excluded by a list of .gitignore lines, the way
+ * git decides whether a path is ignored.
+ *
+ * Each line is a pattern as matches_git_glob() reads it, with the
+ * line syntax of a .gitignore file on top:
+ *
+ * - A line that starts with `!` takes back what it matches. Write `\!` for
+ *   a name that starts with a literal `!`.
+ * - A line that starts with `#` is a comment. Write `\#` for a literal `#`.
+ * - Trailing spaces are dropped unless a backslash escapes them.
+ *
+ * The last line that matches a path decides. A path under an excluded
+ * directory stays excluded whatever later lines say, so to take back part
+ * of a directory, exclude its contents and not the directory itself.
+ *
+ * @public
+ * @param {string} path - The path to check, where a trailing slash marks a
+ *  directory
+ * @param {string*} globs - The lines, in order
+ * @returns {int} 1 if the path is excluded, otherwise 0
+ * @example
+ * ```lpc
+ * string *globs = ({ "/data/*", "!/data/users/" });
+ *
+ * matches_git_globs("/data/notes.txt", globs); // 1
+ * matches_git_globs("/data/users/g/gesslar/waypoints.txt", globs); // 0
+ * ```
+ */
+public int matches_git_globs(string path, string *globs) {
+  if (!stringp(path) || !pointerp(globs))
+    return 0;
+
+  mixed *rules = ({});
+
+  foreach (mixed glob in globs) {
+    if (!stringp(glob))
+      continue;
+
+    string *line = git_glob_chars(glob);
+
+    if (sizeof(line) && line[0] == "#")
+      continue;
+
+    line = trim_git_glob(line);
+
+    int negated = sizeof(line) && line[0] == "!";
+
+    if (negated)
+      line = line[1..];
+
+    mixed *rule = git_glob_rule(line);
+
+    if (rule)
+      rules += ({ rule + ({ negated }) });
+  }
+
+  return git_globs_cover(path, rules);
+}
