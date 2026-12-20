@@ -17,6 +17,8 @@ title: async / async_read
     Read  a  line  of text from a file into a string.  Normally, read_file
     takes a second and third arguments for start_line and number_of_lines to
     read, but async_read will return the entire file to the callback.
+    async_read_file(3) takes those arguments and delivers its result the
+    same way.
 
     The callback should follow this format:
 
@@ -40,6 +42,7 @@ title: async / async_read
 
 ### SEE ALSO
 
-    file_size(3), read_buffer(3), read_file(3), write_file(3), async_write(3),
+    async_read_file(3), file_size(3), read_buffer(3), read_file(3),
+    write_file(3), async_write(3),
     valid_read(4), valid_write(4)
 

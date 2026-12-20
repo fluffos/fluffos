@@ -405,7 +405,8 @@ timer you may need to cancel individually should use the classic form.
 
 The worker-thread I/O efuns of the async *package* follow the same
 pattern: `async_read(path)`, `async_write(path, str, flag)`,
-`async_getdir(path)` and `async_db_exec(handle, sql)` with the trailing
+`async_read_file(path)`, `async_write_file(path, str)`, `async_getdir(path)`,
+`async_get_dir(path, flag)` and `async_db_exec(handle, sql)` with the trailing
 callback **omitted** return a promise fulfilled with the value the callback
 would have received, or rejected with the failure value (`async_read`'s
 negative int, `async_db_exec`'s error string) —
@@ -511,7 +512,9 @@ mudlib code using them as identifiers must be renamed.
 
   A settle that happens *outside* gametick dispatch — which is how every
   `package/async` I/O completion arrives (`async_read`, `async_write`,
-  `async_getdir`, `async_db_exec`) — arms the drain through the event loop
+  `async_read_file`, `async_write_file`, `async_getdir`, `async_get_dir`,
+  `async_db_exec`) —
+  arms the drain through the event loop
   rather than the tick queue, so it is delivered on the loop's next pass
   instead of waiting for the next gametick.
 

@@ -480,7 +480,7 @@ python3 docs/gen_sidebar.py --check
 ### Async Package
 - **Documents:** Asynchronous I/O operations
 - **Location:** `docs/efun/async/`
-- **Functions:** async_read, async_write, async_getdir, async_db_exec
+- **Functions:** async_read, async_read_file, async_write, async_write_file, async_getdir, async_get_dir, async_db_exec
 
 ### Protocol Applies
 - **Location:** `docs/apply/interactive/`

@@ -60,8 +60,12 @@ title: promises / promise_info
                                                call_out_walltime(delay)
         PROMISE_KIND_YIELD       "yield"       async_yield()
         PROMISE_KIND_IO          "io"          the promise forms of
-                                               async_read(), async_write(),
-                                               async_getdir() and
+                                               async_read(),
+                                               async_read_file(),
+                                               async_write(),
+                                               async_write_file(),
+                                               async_getdir(),
+                                               async_get_dir() and
                                                async_db_exec()
         PROMISE_KIND_EXTERNAL    "external"    external_run(), and
                                                external_start() called

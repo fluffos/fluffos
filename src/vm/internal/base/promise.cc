@@ -321,8 +321,9 @@ void drain_promise_microtasks();
  * armed from a walltime callback or a socket read is not looked at again
  * until the next gametick -- up to a full second at the default 1000ms
  * period. That is precisely the path package/async's I/O completions take:
- * async_read, async_write, async_getdir and async_db_exec all settle their
- * promise from a walltime callback, so every one of them used to pay up to a
+ * async_read, async_write, async_getdir, their async_read_file /
+ * async_write_file / async_get_dir counterparts and async_db_exec all settle
+ * their promise from a walltime callback, so every one of them used to pay up to a
  * gametick of latency before its handler ran. Those settles arm a walltime
  * event instead, which the loop dispatches on its next pass.
  *
@@ -556,8 +557,9 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source);
  * committed to another promise (another reaction on the same source may
  * still have seen it; this route did not).
  * Renders the VALUE where it is cheap to, not just its type name: non-string
- * reasons are routine (the promise forms of async_read/async_write/
- * async_getdir reject with the callback convention's negative int), and a
+ * reasons are routine (the promise forms of async_read/async_write and
+ * async_read_file/async_write_file reject with the callback convention's
+ * negative int), and a
  * bare "(int)" tells the author nothing. Scalars only -- svalue_to_string()
  * lives in package/core, and this must stay allocation-light on a
  * deallocation path. */

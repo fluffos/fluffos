@@ -102,6 +102,12 @@
           },
           {
             "type": "doc",
+            "id": "efun/async/async_get_dir",
+            "key": "efun/async/async_get_dir",
+            "label": "async_get_dir"
+          },
+          {
+            "type": "doc",
             "id": "efun/async/async_getdir",
             "key": "efun/async/async_getdir",
             "label": "async_getdir"
@@ -114,9 +120,21 @@
           },
           {
             "type": "doc",
+            "id": "efun/async/async_read_file",
+            "key": "efun/async/async_read_file",
+            "label": "async_read_file"
+          },
+          {
+            "type": "doc",
             "id": "efun/async/async_write",
             "key": "efun/async/async_write",
             "label": "async_write"
+          },
+          {
+            "type": "doc",
+            "id": "efun/async/async_write_file",
+            "key": "efun/async/async_write_file",
+            "label": "async_write_file"
           }
         ]
       },

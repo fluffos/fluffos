@@ -28,6 +28,9 @@ title: async / async_write
         }
 
 
+    async_write_file(3) takes write_file's arguments, with the flag optional,
+    and delivers its result the same way.
+
     With the callback OMITTED, returns a promise instead: fulfilled (with
     undefined) on success, rejected with the negative int the callback
     would have received on failure -- `await async_write(f, data, 1);`.
@@ -40,6 +43,6 @@ title: async / async_write
 
 ### SEE ALSO
 
-    file_size(3), read_file(3), write_buffer(3), write_file(3), async_read(3),
-    valid_read(4), valid_write(4)
+    async_write_file(3), file_size(3), read_file(3), write_buffer(3),
+    write_file(3), async_read(3), valid_read(4), valid_write(4)
 

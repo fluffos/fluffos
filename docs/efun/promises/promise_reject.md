@@ -38,7 +38,9 @@ title: promises / promise_reject
 
     That refusal applies to `async` function promises only. The promises the
     driver hands out for a pending operation — `call_out(delay)`,
-    async_read(3)/async_write(3)/async_getdir(3), and the promise
+    async_read(3)/async_write(3)/async_getdir(3) and their
+    async_read_file(3)/async_write_file(3)/async_get_dir(3) counterparts,
+    and the promise
     promise_then(3) returns — stay settleable, which is what makes a
     consumer-side timeout possible (the wrapper idiom is in
     [the async execution model](../../concepts/general/async)). Settling one of those first

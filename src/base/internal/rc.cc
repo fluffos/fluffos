@@ -135,7 +135,7 @@ const FlagEntry INT_FLAGS[] = {
      "called."},
     {"this_player in call_out", __RC_THIS_PLAYER_IN_CALL_OUT__, 1, 0, INT_MAX, "Language Behavior",
      "Make this_player() usable from within call_out() callbacks, and from the callbacks of other "
-     "deferred efuns (resolve(), async_read(), async_write(), async_getdir(), async_db_exec())."},
+     "deferred efuns (resolve() and the async package's async_read(), async_write_file() etc.)."},
     {"trace", __RC_TRACE__, 1, 0, INT_MAX, "Diagnostics",
      "Enable the trace() and traceprefix() efuns (leaving it off runs slightly faster)."},
     {"trace code", __RC_TRACE_CODE__, 0, 0, INT_MAX, "Diagnostics",

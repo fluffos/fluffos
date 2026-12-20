@@ -23,7 +23,8 @@ title: async / async_getdir
     a wildcard is not a directory, so it yields an empty array. Filter the
     returned names in LPC instead. This efun also does not take an integer
     second argument to specify more information (filename, filesize, last
-    touched).
+    touched). async_get_dir(3) does all of these: it takes the same
+    arguments as get_dir and delivers its result the same way.
 
     The callback should follow this format:
 
@@ -50,5 +51,5 @@ title: async / async_getdir
 
 ### SEE ALSO
 
-    file_size(3), get_dir(3), stat(3), time(3)
+    async_get_dir(3), file_size(3), get_dir(3), stat(3), time(3)
 

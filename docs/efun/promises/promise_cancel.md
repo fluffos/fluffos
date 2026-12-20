@@ -71,8 +71,10 @@ async int worker() {
     Only a body has a "next await" for the cancellation to arrive at:
 
     * a `promise_create()` promise is already settleable by whoever owns it;
-    * an async_read(3)/async_write(3)/async_getdir(3) promise cannot stop the
-      worker thread that is already doing the I/O;
+    * a promise from the async package (async_read(3), async_read_file(3),
+      async_write(3), async_write_file(3), async_getdir(3),
+      async_get_dir(3)) cannot stop the worker thread that is already doing
+      the I/O;
     * a `call_out(delay)` promise is not cancellable — use the classic
       `call_out()` form and remove_call_out(3);
     * rejecting a promise_then(3) chain link cannot stop its upstream.
