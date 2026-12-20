@@ -115,78 +115,41 @@ bool g_promises_shut_down = false;
  * live only in a C++ local and would be invisible to the ref checker if LPC
  * called check_memory() from a handler (AGENTS.md section 3). */
 QueuedReaction* g_delivering = nullptr;
-/* The coroutine currently being resumed: still registered, but no longer
- * "suspended", so async_info() must not list it. */
-lpc_coroutine_t* g_resuming_coro = nullptr;
-/* The coroutine being torn down while its defer() handlers run: already
- * detached from its promise's reaction list and from the microtask queue,
- * yet it still holds its frame slice, result promise, objects and program
- * until the teardown finishes -- and a defer handler is arbitrary LPC that
- * can call check_memory(). Marked like g_resuming_coro. */
-lpc_coroutine_t* g_freeing_coro = nullptr;
+/* Coroutines currently mid-resume or mid-teardown (while their defer()
+ * handlers run as arbitrary LPC): still registered in g_live_coroutines, but
+ * no longer suspended, and marked explicitly for check_memory(). */
+std::vector<lpc_coroutine_t*> g_running_coros;
 
-/* How many registered coroutines are BOTH queued and abandoned -- dead frames
- * still owned by the microtask queue. Maintained as a counter, not derived by
- * scanning: suspended_coroutine_count() is on the `await` hot path and must
- * stay O(1).
- *
- * The invariant is deliberately tied to `queued`, not to registry membership:
- * suspended_coroutine_count() also discounts g_resuming_coro/g_freeing_coro,
- * and a coroutine that is abandoned AND being resumed would otherwise be
- * subtracted twice, wrapping the size_t. Note which way that fails, because
- * it is not the obvious one: LPC_INT is int64_t and size_t is 64-bit on the
- * native targets, so the wrapped count casts to a small NEGATIVE number and
- * `suspended >= limit` is simply false -- the `max suspended async
- * functions` runaway guard silently stops guarding. (It reads as a colossal
- * count only where size_t is 32 bits, i.e. wasm.) Clearing `queued` is
- * exactly the moment ownership leaves the queue for a resume or a free, i.e.
- * the moment the other discounts take over.
- *
- * One intended consequence: since an abandoned frame no longer occupies a
- * ceiling slot, a single synchronous stretch of LPC can hold more than the
- * configured maximum alive at once (park, settle, destruct the owner, repeat)
- * until the next drain frees them. They are dead frames awaiting collection,
- * which is precisely what the ceiling should not be counting; the eval-cost
- * limit bounds how many one execution can pile up. */
+/* How many registered coroutines are in CoroState::AbandonedQueued -- dead
+ * frames still owned by the microtask queue. Maintained as a counter, not
+ * derived by scanning: suspended_coroutine_count() is on the `await` hot
+ * path and must stay O(1). */
 static size_t g_abandoned_queued = 0;
 
 /* Ownership of `coro` is leaving the microtask queue (delivered, or dropped
- * undelivered). Keeps g_abandoned_queued in step with the flag. */
+ * undelivered). Transitions Queued/AbandonedQueued -> Parked and keeps
+ * g_abandoned_queued in step. */
 static void coroutine_clear_queued(lpc_coroutine_t* coro) {
-  coro->queued = false;
-  if (coro->abandoned) {
-    coro->abandoned = false;
+  if (coro->state == CoroState::AbandonedQueued) {
+    coro->state = CoroState::Parked;
     g_abandoned_queued--;
+  } else if (coro->state == CoroState::Queued) {
+    coro->state = CoroState::Parked;
   }
 }
 
-/* Not suspended, though still registered in g_live_coroutines: the one being
- * resumed, and the one being torn down while its defer() handlers run (both
- * can be the caller's own context). The count and the skip below MUST agree
- * exactly -- they are what keeps `i` inside the allocated array -- so they
- * share this predicate, which also covers the case where the two globals
- * point at the same coroutine. */
+/* Not suspended, though still registered in g_live_coroutines: resuming,
+ * or being torn down while its defer() handlers run. */
 static bool coroutine_is_running(const lpc_coroutine_t* coro) {
-  return coro == g_resuming_coro || coro == g_freeing_coro;
+  return coro->state == CoroState::Resuming || coro->state == CoroState::Freeing;
 }
 
-/* How many registered coroutines are actually suspended. At most two can be
- * "running", so derive this in O(1) rather than scanning the map: `await` is
- * a hot path, and a scan there made N parked coroutines cost O(N^2) overall.
- * Both globals are checked for membership because a coroutine is erased from
- * the map only at the end of free_coroutine(). */
+/* How many registered coroutines are actually suspended (CoroState::Parked
+ * or CoroState::Queued). Derived in O(1) because every running coroutine is
+ * in g_running_coros and every abandoned-queued coroutine is counted in
+ * g_abandoned_queued. */
 static size_t suspended_coroutine_count() {
-  size_t n = g_live_coroutines.size();
-  if (g_resuming_coro != nullptr && g_resuming_coro->registered) {
-    n--;
-  }
-  if (g_freeing_coro != nullptr && g_freeing_coro != g_resuming_coro && g_freeing_coro->registered) {
-    n--;
-  }
-  /* Frames whose owner was destructed while their delivery was already
-   * queued: still registered (the queue owns them), but dead. */
-  n -= g_abandoned_queued;
-  return n;
+  return g_live_coroutines.size() - g_running_coros.size() - g_abandoned_queued;
 }
 
 
@@ -494,7 +457,9 @@ void enqueue_reaction(promise_t* source, promise_reaction_t* r) {
                     r->coro,         r->comb,        r->comb_index, source};
   qr.adopts = r->adopts;
   if (qr.coro != nullptr) {
-    qr.coro->queued = true;
+    DEBUG_CHECK(qr.coro->state != CoroState::Parked,
+                "enqueue_reaction: expected Parked coroutine\n");
+    qr.coro->state = CoroState::Queued;
   }
   if (g_promises_shut_down) {
     free_queued_reaction(&qr);
@@ -547,8 +512,8 @@ bool invoke_handler(funptr_t* fp, svalue_t* arg, svalue_t* out) {
 }
 
 /* forward decl: resumes a parked async body when its awaited promise
- * settles; frees the coroutine. */
-void resume_coroutine(lpc_coroutine_t* coro, promise_t* source);
+ * settles; frees the coroutine and clears `coro_slot`. */
+void resume_coroutine(lpc_coroutine_t*& coro_slot, promise_t* source);
 
 /* Log a rejection that goes unobserved by its own route: "<what> (rejected
  * by <origin>): <reason>". Used at deallocation for an unhandled rejection,
@@ -603,13 +568,12 @@ void deliver_reaction(QueuedReaction* qr) {
      * left over -- and consecutive abandons would share one cumulatively-
      * draining budget, truncating a predictable fraction of cleanups. */
     set_eval(max_eval_cost);
-    /* hand the coroutine off before the call: resume_coroutine owns it from
-     * here (including on its own error paths), so the drain's recovery
-     * catch must not free it again */
-    lpc_coroutine_t* coro = qr->coro;
-    coroutine_clear_queued(coro);
-    qr->coro = nullptr;
-    resume_coroutine(coro, src);
+    /* Clear queue ownership, keeping qr->coro populated across resume_coroutine():
+     * if an error unwinds out before normal teardown, drain_promise_microtasks()
+     * needs qr->coro intact until restore_context(&econ) finishes popping its
+     * frames and then frees it cleanly. */
+    coroutine_clear_queued(qr->coro);
+    resume_coroutine(qr->coro, src);
     qr->source = nullptr;
     free_promise(src);
     return;
@@ -794,10 +758,25 @@ void drain_promise_microtasks() {
       deliver_reaction(&qr);
     } catch (const char*) {
       restore_context(&econ);
-      free_svalue(&catch_value, "drain_promise_microtasks");
+      svalue_t err = catch_value;
       catch_value = const0;
       eval_note_caught_error();
-      /* the delivery died mid-way: release whatever it still owned
+      /* Free any coroutine still attached to qr AFTER restore_context(&econ)
+       * has popped/torn down the resumed frames, so ob/prog/hook_target refs
+       * stay valid throughout stack unwind. */
+      if (qr.coro) {
+        lpc_coroutine_t* coro = qr.coro;
+        qr.coro = nullptr;
+        coroutine_clear_queued(coro);
+        svalue_t fallback;
+        fallback.type = T_STRING;
+        fallback.subtype = STRING_CONSTANT;
+        fallback.u.string = PROMISE_REASON_STACK_OVERFLOW;
+        svalue_t* reject_val = (err.type != T_NUMBER || err.u.number != 0) ? &err : &fallback;
+        free_coroutine(coro, reject_val, false);
+      }
+      free_svalue(&err, "drain_promise_microtasks");
+      /* the delivery died mid-way: release whatever else it still owned
        * (deliver_reaction nulls each field as ownership is consumed, so
        * this cannot double-free what the failed path already released) */
       free_queued_reaction(&qr);
@@ -1104,19 +1083,17 @@ void free_coroutine(lpc_coroutine_t* coro, svalue_t* reject_with, bool run_lpc,
        * refs visible to the Debug ref checker for the duration (its defer
        * lists are already detached above, so mark_coroutine() counts
        * exactly what is left). */
-      lpc_coroutine_t* const prev_freeing = g_freeing_coro;
-      g_freeing_coro = coro;
-      /* RAII, and the list handed over before anything that can throw:
-       * push_control_stack() errors on a full control stack, which would
-       * otherwise leak the whole gathered list AND leave g_freeing_coro
-       * dangling at a coroutine nothing frees -- biasing
-       * coroutine_is_running() for the rest of the run. That is the
-       * §13.13 shape: a fixed-size stack whose over-cap push throws after
-       * the caller has already handed ownership over. */
+      CoroState const prev_state = coro->state;
+      coro->state = CoroState::Freeing;
+      g_running_coros.push_back(coro);
       struct defer_list* pending = all;
       all = nullptr;
       DEFER {
-        g_freeing_coro = prev_freeing;
+        auto it = std::find(g_running_coros.begin(), g_running_coros.end(), coro);
+        if (it != g_running_coros.end()) {
+          g_running_coros.erase(it);
+        }
+        coro->state = prev_state;
         discard_defer_list(pending);
       };
       push_control_stack(FRAME_CATCH);
@@ -1149,14 +1126,10 @@ void free_coroutine(lpc_coroutine_t* coro, svalue_t* reject_with, bool run_lpc,
     free_object(&coro->command_giver, "free_coroutine");
   }
   free_prog(&coro->prog);
-  /* Checks `queued`, not `abandoned`: abandoned implies queued, and reaching
-   * the free path still queued is the fatal case either way -- it leaves a
-   * dangling QueuedReaction::coro in the deque. */
-  DEBUG_CHECK(coro->queued,
+  DEBUG_CHECK(coro->state == CoroState::Queued || coro->state == CoroState::AbandonedQueued,
               "free_coroutine: a coroutine reached the free path with its queue "
               "ownership still claimed\n");
   g_live_coroutines.erase(coro->id);
-  coro->registered = false;
   {
     auto owned = g_coroutines_by_owner.find(owner);
     if (owned != g_coroutines_by_owner.end()) {
@@ -1167,10 +1140,12 @@ void free_coroutine(lpc_coroutine_t* coro, svalue_t* reject_with, bool run_lpc,
       }
     }
   }
+  coro->state = CoroState::Freed;
   delete coro;
 }
 
-void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
+void resume_coroutine(lpc_coroutine_t*& coro_slot, promise_t* source) {
+  lpc_coroutine_t* const coro = coro_slot;
   bool rejected = promise_failed(source);
   /* -1 = "no resumed frame to account for"; see the frame restore below */
   int resumed_temp_base = -1;
@@ -1181,27 +1156,29 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
 
   /* Three ways the owner can invalidate the parked frame: destruction,
    * recompile_object() (bumps prog_generation), and replace_program()
-   * (swaps ob->prog to an inherited program and rewrites the variable
-   * block WITHOUT bumping the generation -- the pointer comparison against
-   * the OWNER's parked-time program is what catches it; note replace_program
-   * can make ob->prog equal coro->prog, the defining program, which is why
-   * that must not be the thing compared). Resuming past any of these would
+   * (bumps prog_generation and swaps ob->prog to an inherited program; the
+   * pointer comparison against the OWNER's parked-time program catches
+   * any stale frame as well). Resuming past any of these would
    * run old bytecode with a stale variable_index_offset against the new
    * block: a Debug "Illegal variable access" abort, or silent wrong-global
    * reads in release. */
-  if ((coro->ob->flags & O_DESTRUCTED) || coro->prog_generation != coro->ob->prog_generation ||
+  if ((coro->ob->flags & O_DESTRUCTED) || coro->abandon_reason != nullptr ||
+      coro->prog_generation != coro->ob->prog_generation ||
       coro->ob->prog != coro->object_prog) {
     svalue_t err;
     err.type = T_STRING;
     err.subtype = STRING_CONSTANT;
     if (coro->ob->flags & O_DESTRUCTED) {
       err.u.string = const_cast<char*>(kDestructedRejection);
+    } else if (coro->abandon_reason != nullptr) {
+      err.u.string = const_cast<char*>(coro->abandon_reason);
     } else if (coro->prog_generation != coro->ob->prog_generation) {
       err.u.string = PROMISE_REASON_RECOMPILED;
     } else {
       err.u.string = PROMISE_REASON_REPLACED_PROGRAM;
     }
     free_coroutine(coro, &err, true);
+    coro_slot = nullptr;
     return;
   }
 
@@ -1232,6 +1209,7 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
      * straight to the coroutine's own promise, no need to rebuild the
      * frame at all (no catch may span an await by construction). */
     free_coroutine(coro, reason, true, source->from_cancel || reason == &cancel_reason);
+    coro_slot = nullptr;
     return;
   }
 
@@ -1241,6 +1219,7 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
     err.subtype = STRING_CONSTANT;
     err.u.string = PROMISE_REASON_STACK_OVERFLOW;
     free_coroutine(coro, &err, true);
+    coro_slot = nullptr;
     return;
   }
 
@@ -1259,6 +1238,29 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
                 : nullptr;
   }
   save_command_giver(giver);
+
+  /* Claim the coroutine as Resuming BEFORE push_control_stack() /
+   * unwind_to_acatch_marker() / STACK_INC can throw or run defer() handlers:
+   * RAII guarantees g_running_coros cleanup and command_giver restoration on
+   * unwind while leaving coro_slot intact so drain_promise_microtasks() can
+   * free it cleanly after restore_context(&econ) pops the frames. */
+  coro->state = CoroState::Resuming;
+  g_running_coros.push_back(coro);
+  DEFER {
+    auto it = std::find(g_running_coros.begin(), g_running_coros.end(), coro);
+    if (it != g_running_coros.end()) {
+      g_running_coros.erase(it);
+    }
+    if (coro_slot != nullptr) {
+      coro->state = CoroState::Parked;
+#ifdef DEBUG
+      if (resumed_temp_base >= 0) {
+        stack_in_use_as_temporary = resumed_temp_base;
+      }
+#endif
+    }
+    restore_command_giver();
+  };
 
   /* Rebuild the async frame on the (top-level) stacks. FRAME_EXTERNAL is
    * set here, not left to eval_instruction()'s entry: acatch markers are
@@ -1343,43 +1345,6 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
     m.defers = nullptr;
   }
 
-  /* Claim the coroutine as "running" BEFORE anything below can enter LPC.
-   * The rejected path's unwind_to_acatch_marker() pops control frames,
-   * which runs the acatch region's defer() handlers -- arbitrary LPC that
-   * can call check_memory(). By this point the coroutine is detached from
-   * the microtask queue and from every reaction list, so if it is not
-   * claimed here nothing marks the refs it still holds (its frame slice,
-   * result promise, objects and program) and the Debug ref checker reports
-   * them as bad counts. Same hole g_resuming_coro and g_freeing_coro were
-   * introduced to close, in the one window neither covered. */
-  lpc_coroutine_t* const prev_resuming = g_resuming_coro;
-  g_resuming_coro = coro;
-
-  /* RAII, not tail statements, for the same reason run_coroutine_body()
-   * gives: run_coroutine_body() catches `const char*`, which covers every
-   * error()/throw() an LPC body can raise, but NOT a C++ exception from the
-   * allocations around it (std::bad_alloc out of `new svalue_t[n]`, a
-   * markers/vector push_back). If one ever escaped, a tail assignment would
-   * leave g_resuming_coro dangling at a coroutine nothing frees -- which also
-   * biases suspended_coroutine_count() forever, since coroutine_is_running()
-   * keeps matching the stale pointer -- and the command-giver stack one entry
-   * deep. Unreachable outside OOM today; this just stops it being a question.
-   *
-   * Armed BEFORE the entry-point computation below, not after it: STACK_INC
-   * expands to CHECK_STACK_OVERFLOW and can error(), and
-   * unwind_to_acatch_marker() runs pop_control_stack() -- arbitrary LPC
-   * defer handlers -- and ends in a STACK_INC of its own. An escape from
-   * either lands in the drain's catch with qr->coro already nulled, so
-   * nothing would free the coroutine: it would leak with its frame and refs,
-   * stay in g_live_coroutines, and leave g_resuming_coro pointing at it. The
-   * follow-on is worse than the leak -- the drain then releases qr->source,
-   * and build_async_info() reads coro->awaiting (deliberately not ref-held)
-   * for async_info(), i.e. a use-after-free from ordinary LPC. */
-  DEFER {
-    g_resuming_coro = prev_resuming;
-    restore_command_giver();
-  };
-
   char* entry;
   if (!rejected) {
     /* the await expression's value */
@@ -1402,6 +1367,14 @@ void resume_coroutine(lpc_coroutine_t* coro, promise_t* source) {
     lpc_debugger_on_coroutine_resumed(coro->id);  // a step over its await stops here
   }
   (void)run_coroutine_body(entry, coro->result_promise, async_frame, resumed_temp_base);
+  {
+    auto it = std::find(g_running_coros.begin(), g_running_coros.end(), coro);
+    if (it != g_running_coros.end()) {
+      g_running_coros.erase(it);
+    }
+  }
+  coro_slot = nullptr;
+  coro->state = CoroState::Parked;
   free_coroutine(coro, nullptr, false);
 }
 
@@ -2059,6 +2032,21 @@ int promise_request_cancel(promise_t* p) {
     return 0;
   }
 
+  /* Find the coroutine before setting p->cancelled so a frame already tearing
+   * down or abandoned-queued refuses cancellation cleanly without mutating
+   * p->cancelled. */
+  lpc_coroutine_t* coro = nullptr;
+  for (auto& entry : g_live_coroutines) {
+    if (entry.second->result_promise == p) {
+      coro = entry.second;
+      break;
+    }
+  }
+  if (coro != nullptr &&
+      (coro->state == CoroState::Freeing || coro->state == CoroState::AbandonedQueued)) {
+    return 0;
+  }
+
   p->cancelled = true;
   /* Do not stamp from_cancel or handled here. from_cancel is a settle-time
    * fact: a body that declines the raise and then faults (or returns) must
@@ -2067,25 +2055,13 @@ int promise_request_cancel(promise_t* p) {
    * still skips that report because dealloc_promise() keys on from_cancel
    * of the winning settle. */
 
-  /* Find the parked frame, if there is one. A linear scan over at most
-   * `max suspended async functions` entries, on a rare user-initiated efun.
-   * Deliberately NOT an index keyed by result promise: that would add two
-   * more sync points to the park/free pair, which is exactly the
-   * "one sibling path forgot" hazard of AGENTS.md section 13.15 -- and the
-   * owner index already needed a Debug sweep to police the two it has. */
-  lpc_coroutine_t* coro = nullptr;
-  for (auto& entry : g_live_coroutines) {
-    if (entry.second->result_promise == p && !entry.second->abandoned) {
-      coro = entry.second;
-      break;
-    }
-  }
   /* No frame parked on a promise right now: the body is running (its first
    * synchronous stretch, or after an acatch caught an earlier cancel), or it
    * is already queued for resumption. Both consume the flag at their own
    * boundary -- coroutine_await_pending() and resume_coroutine() -- so there
    * is no window where the request is lost. */
-  if (coro == nullptr || coro->queued || coroutine_is_running(coro)) {
+  if (coro == nullptr || coro->state == CoroState::Queued ||
+      coro->state == CoroState::Resuming) {
     return 1;
   }
 
@@ -2285,6 +2261,8 @@ void coroutine_await_pending(promise_t* awaited) {
 
   auto* coro = new lpc_coroutine_t{};
   coro->id = ++g_next_coroutine_id;
+  coro->state = CoroState::Parked;
+  coro->abandon_reason = nullptr;
   coro->awaiting = awaited;
   coro->result_promise = g_coroutine_promise;
   g_coroutine_promise->ref++;
@@ -2365,7 +2343,6 @@ void coroutine_await_pending(promise_t* awaited) {
 
   /* registered from the moment it exists: every free_coroutine() erases */
   g_live_coroutines[coro->id] = coro;
-  coro->registered = true;
   g_coroutines_by_owner[coro->ob].push_back(coro->id);
 
   /* A debugger step inside this body follows it across the await. Told
@@ -2409,32 +2386,11 @@ void free_coroutine_orphan(lpc_coroutine_t* coro) { free_coroutine(coro, nullptr
  * to be unhooked from there before being freed. Defers are NOT run: they are
  * funptrs owned by the object being destructed, and call_function_pointer()
  * refuses those -- see the note in docs/concepts/general/async.md. */
-void abandon_coroutines_of_object(object_t* ob) {
-  /* O(this object's frames), not O(every parked frame in the driver). The
-   * owner index answers "has this object any?" in one hash lookup, which is
-   * the answer for every destruct in a mud that does not use async at all --
-   * previously each of those walked the whole registry, so a 1000-clone
-   * reset sweep paid ~75ms at the default ceiling for nothing. */
+static void abandon_coroutines_impl(object_t* ob, const char* reason_str) {
   auto owned = g_coroutines_by_owner.find(ob);
   if (owned == g_coroutines_by_owner.end()) {
     return;
   }
-  /* Collect this object's parked frames in ONE pass, by id.
-   *
-   * The obvious shape -- re-scan for the next victim after each free -- is
-   * correct but quadratic, and reachably so: an object with 9000 parked
-   * frames (under the default 10000 ceiling) took 600ms to destruct, during
-   * which nothing else in the driver runs. That is the very property the
-   * drain's batching exists to guarantee, undone at destruct time. Equally,
-   * building the skip-set by scanning the whole microtask deque made EVERY
-   * destruct_object() in the driver pay O(pending deliveries) even when the
-   * object had no parked frame at all; the coroutine's own `queued` flag
-   * answers that in O(1).
-   *
-   * Ids, not pointers: freeing one frame settles its result promise, which
-   * can hand another of this object's frames to the microtask queue or free
-   * it outright through a dealloc cascade, so every candidate is re-validated
-   * against the registry immediately before it is touched. */
   std::vector<uint64_t> candidates;
   /* by value: freeing a frame can add to or erase from the owner's list */
   std::vector<uint64_t> const mine = owned->second;
@@ -2444,35 +2400,21 @@ void abandon_coroutines_of_object(object_t* ob) {
       continue;
     }
     lpc_coroutine_t* coro = entry->second;
-    if (coro->queued) {
-      /* Owned by the microtask queue; resume_coroutine() abandons it on
-       * arrival. Freeing it here would strand that delivery -- but it is
-       * dead as of now, so stop reporting it as suspended.
-       *
-       * The `!running` half is redundant today (ownership leaves the queue
-       * before either running global is set) and kept so that the mark stays
-       * disjoint from the other two discounts if that ever changes: marking a
-       * running frame would subtract it twice and underflow the counter for
-       * good. */
-      if (!coro->abandoned && !coroutine_is_running(coro)) {
-        coro->abandoned = true;
-        g_abandoned_queued++;
-      }
+    if (coro->state == CoroState::Queued) {
+      coro->state = CoroState::AbandonedQueued;
+      coro->abandon_reason = reason_str;
+      g_abandoned_queued++;
       continue;
     }
-    if (!coroutine_is_running(coro)) {
+    if (coro->state == CoroState::Parked) {
       candidates.push_back(cid);
     }
   }
 #ifdef DEBUG
-  /* The index is only as good as its two sync points. Cross-check it against
-   * the registry on debug builds: a missed entry here means a parked frame
-   * survives its object's destruct forever, which is exactly the bug this
-   * function exists to prevent and is otherwise silent. */
   for (auto& entry : g_live_coroutines) {
     DEBUG_CHECK(entry.second->ob == ob &&
                     std::find(mine.begin(), mine.end(), entry.first) == mine.end(),
-                "abandon_coroutines_of_object: owner index missed a parked frame\n");
+                "abandon_coroutines: owner index missed a parked frame\n");
   }
 #endif
 
@@ -2482,24 +2424,16 @@ void abandon_coroutines_of_object(object_t* ob) {
       continue; /* freed by a cascade since the scan */
     }
     lpc_coroutine_t* coro = it->second;
-    /* Re-check both conditions: a settle during this loop can have handed
-     * this frame to the queue (ownership moves with it, and its resume is
-     * already scheduled -- resume_coroutine() abandons a destructed owner on
-     * arrival), and the running/teardown state can have changed. */
-    if (coro->queued) {
-      if (!coro->abandoned && !coroutine_is_running(coro)) {
-        coro->abandoned = true;
-        g_abandoned_queued++;
-      }
+    if (coro->state == CoroState::Queued) {
+      coro->state = CoroState::AbandonedQueued;
+      coro->abandon_reason = reason_str;
+      g_abandoned_queued++;
       continue;
     }
-    if (coroutine_is_running(coro)) {
+    if (coro->state != CoroState::Parked) {
       continue;
     }
 
-    /* Unhook from the awaited promise's reaction list, which still owns it.
-     * (Had that promise settled, the entry would have moved to the queue and
-     * the guard above would have skipped this frame.) */
     promise_t* awaited = coro->awaiting;
     if (awaited != nullptr && awaited->reactions != nullptr) {
       for (auto rit = awaited->reactions->begin(); rit != awaited->reactions->end(); ++rit) {
@@ -2513,14 +2447,18 @@ void abandon_coroutines_of_object(object_t* ob) {
 
     svalue_t reason;
     reason.type = T_STRING;
-    reason.subtype = STRING_MALLOC;
-    reason.u.string = string_copy(kDestructedRejection, "abandon_coroutines_of_object");
-    /* No LPC runs here (promise_settle only queues, and defers are discarded
-     * -- see the note in docs/concepts/general/async.md), so no new frame can
-     * park and the candidate list cannot grow underneath us. */
+    reason.subtype = STRING_CONSTANT;
+    reason.u.string = const_cast<char*>(reason_str);
     free_coroutine(coro, &reason, false);
-    free_svalue(&reason, "abandon_coroutines_of_object");
   }
+}
+
+void abandon_coroutines_of_object(object_t* ob) {
+  abandon_coroutines_impl(ob, kDestructedRejection);
+}
+
+void abandon_coroutines_on_replace_program(object_t* ob) {
+  abandon_coroutines_impl(ob, PROMISE_REASON_REPLACED_PROGRAM);
 }
 
 
@@ -2554,15 +2492,17 @@ mapping_t* build_async_scheduler_info() {
 
 void visit_parked_coroutines(void (*visit)(lpc_coroutine_t* coro, void* ctx), void* ctx) {
   for (auto& entry : g_live_coroutines) {
-    if (!coroutine_is_running(entry.second) && !entry.second->abandoned) {
-      visit(entry.second, ctx);
+    lpc_coroutine_t* coro = entry.second;
+    if (!coroutine_is_running(coro) && coro->state != CoroState::AbandonedQueued) {
+      visit(coro, ctx);
     }
   }
 }
 
 lpc_coroutine_t* find_parked_coroutine(uint64_t id) {
   auto it = g_live_coroutines.find(id);
-  if (it == g_live_coroutines.end() || coroutine_is_running(it->second) || it->second->abandoned) {
+  if (it == g_live_coroutines.end() || coroutine_is_running(it->second) ||
+      it->second->state == CoroState::AbandonedQueued) {
     return nullptr;
   }
   return it->second;
@@ -2571,7 +2511,8 @@ lpc_coroutine_t* find_parked_coroutine(uint64_t id) {
 array_t* build_async_info() {
   size_t n = 0;
   for (auto& entry : g_live_coroutines) {
-    if (!coroutine_is_running(entry.second) && !entry.second->abandoned) {
+    lpc_coroutine_t* coro = entry.second;
+    if (!coroutine_is_running(coro) && coro->state != CoroState::AbandonedQueued) {
       n++;
     }
   }
@@ -2596,7 +2537,7 @@ array_t* build_async_info() {
 
   for (auto& entry : g_live_coroutines) {
     lpc_coroutine_t* coro = entry.second;
-    if (coroutine_is_running(coro) || coro->abandoned) {
+    if (coroutine_is_running(coro) || coro->state == CoroState::AbandonedQueued) {
       continue;  // running, being torn down, or dead awaiting its delivery
     }
     m = allocate_mapping(8);
@@ -2626,7 +2567,11 @@ array_t* build_async_info() {
     add_mapping_pair(m, "acatch_depth", static_cast<long>(coro->markers.size()));
 
     add_mapping_promise(m, "promise", coro->result_promise);
-    add_mapping_promise(m, "awaiting", coro->awaiting);
+    if (coro->awaiting && coro->awaiting->kind != PromiseKind::kInternal) {
+      add_mapping_promise(m, "awaiting", coro->awaiting);
+    } else {
+      add_mapping_pair(m, "awaiting", 0);
+    }
 
     v->item[i].type = T_MAPPING;
     v->item[i].u.map = m;
@@ -2790,7 +2735,9 @@ void mark_promise_queue() {
     if (qr.command_giver) {
       qr.command_giver->extra_ref++;
     }
-    if (qr.coro) {
+    if (qr.coro &&
+        std::find(g_running_coros.begin(), g_running_coros.end(), qr.coro) ==
+            g_running_coros.end()) {
       mark_coroutine(qr.coro);
     }
     qr.source->extra_ref++;
@@ -2799,20 +2746,16 @@ void mark_promise_queue() {
     mark_one(*g_delivering);
   }
   /* refs held only by C++ locals while an async body runs (see the
-   * declarations): first-run result promises, and the resuming coroutine
-   * (deliver_reaction nulls qr->coro before resume_coroutine, so the
-   * g_delivering mark above no longer covers it). mark_coroutine() is safe
-   * mid-run: frame and defers are nulled/transferred during resume, so it
-   * bumps exactly the outstanding result_promise/ob/prev_ob/command_giver/
-   * prog refs. */
+   * declarations): first-run result promises, and resuming/freeing
+   * coroutines (g_delivering skips any coro already in g_running_coros so
+   * it is never double-marked). mark_coroutine() is safe mid-run: frame
+   * and defers are nulled/transferred during resume, so it bumps exactly
+   * the outstanding result_promise/ob/prev_ob/command_giver/prog refs. */
   for (auto* p : g_active_body_promises) {
     p->extra_ref++;
   }
-  if (g_resuming_coro != nullptr) {
-    mark_coroutine(g_resuming_coro);
-  }
-  if (g_freeing_coro != nullptr && g_freeing_coro != g_resuming_coro) {
-    mark_coroutine(g_freeing_coro);
+  for (auto* coro : g_running_coros) {
+    mark_coroutine(coro);
   }
   for (auto& qr : g_promise_microtasks) {
     if (qr.on_fulfilled) {

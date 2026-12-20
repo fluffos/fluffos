@@ -112,6 +112,24 @@ struct LogPart {
 
 enum class BpHitAction : uint8_t { kSkip, kLog, kStop };
 
+enum class BpFreeAction : uint8_t { kNone = 0, kDrop, kRebind };
+
+enum class ClientConnState : uint8_t {
+  kDisconnected = 0,
+  kAuthenticating,
+  kAttached,
+  kDrainingClose,
+  kDeferredForceClose,
+};
+
+enum class RunState : uint8_t {
+  kRunning = 0,
+  kPauseArmed,
+  kStopped,
+  kResuming,
+  kResumingPauseArmed,
+};
+
 // One requested source breakpoint (per setBreakpoints entry).
 struct SrcBp {
   int id = 0;
@@ -120,8 +138,7 @@ struct SrcBp {
   bool verified = false;
   bool is_function = false;
   bool rebind_on_free = false;
-  bool pending_free_drop = false;
-  bool pending_free_rebind = false;
+  BpFreeAction free_action = BpFreeAction::kNone;
   int bound_count = 0;
   std::string canon;  // canonical source path for source breakpoints; empty for function bps
 
@@ -253,8 +270,8 @@ struct Session {
   struct event* tick_ev = nullptr;       // bounded-wait wakeup on the private base
   struct bufferevent* client = nullptr;  // the single connected client, if any
   std::string client_addr;               // peer IP string, for valid_debugger()
-  bool authed = false;
-  bool ever_authed = false;
+  ClientConnState conn_state = ClientConnState::kDisconnected;
+  bool was_authed_session = false;       // survives disconnect/draining for bad-token accounting
   int64_t connect_time_ms = 0;
   std::string inbuf;                      // TCP Content-Length framing buffer
   RawFrameState frame_state;              // cached header scan state for inbuf
@@ -262,27 +279,43 @@ struct Session {
   int pre_auth_msgs = 0;                  // messages received before a successful attach
   int bad_msgs_logged = 0;                // unparseable-message log lines this connection
   std::unordered_map<std::string, int64_t> bad_token_by_ip;
-  bool pending_close = false;          // close once buffered output drains
-  bool force_close = false;            // close immediately even if output buffer has bytes
-  int64_t pending_close_since_ms = 0;  // deadline anchor for pending_close drain
-  bool in_transport_callback = false;  // true while inside a bufferevent callback
+  int64_t pending_close_since_ms = 0;     // deadline anchor for closing drain
+  bool in_transport_callback = false;     // true while inside a bufferevent callback
 
   // ---- session ----
   bool enabled = false;  // "debugger port" configured and listener up
-  bool attached = false;
   bool client_supports_invalidated = false;
   std::string local_root;  // optional client-supplied local mudlib root
   int64_t out_seq = 1;
 
   // ---- run control ----
-  bool pause_pending = false;
+  RunState run_state = RunState::kRunning;
   const char* pause_reason = nullptr;  // DAP `stopped` reason for the armed pause
   const char* pause_desc = nullptr;    // optional description (e.g. "debug_break()")
-  bool stopped = false;  // sitting in the stop loop
   bool stopped_post_fetch = false;
-  bool resume = false;  // stop loop exit signal
   bool in_hook = false;
   bool in_error_hook = false;
+
+  bool is_connected() const noexcept { return conn_state != ClientConnState::kDisconnected; }
+  bool is_attached() const noexcept { return conn_state == ClientConnState::kAttached; }
+  bool is_closing() const noexcept {
+    return conn_state == ClientConnState::kDrainingClose ||
+           conn_state == ClientConnState::kDeferredForceClose;
+  }
+  bool is_force_closing() const noexcept {
+    return conn_state == ClientConnState::kDeferredForceClose;
+  }
+  bool is_stopped() const noexcept { return run_state == RunState::kStopped; }
+  bool in_stop_loop() const noexcept {
+    return run_state == RunState::kStopped || run_state == RunState::kResuming ||
+           run_state == RunState::kResumingPauseArmed;
+  }
+  bool is_pause_armed() const noexcept {
+    return run_state == RunState::kPauseArmed || run_state == RunState::kResumingPauseArmed;
+  }
+  bool is_resuming() const noexcept {
+    return run_state == RunState::kResuming || run_state == RunState::kResumingPauseArmed;
+  }
 
   StepMode step_mode = StepMode::kNone;
   // A step whose async body parked at an `await`: the coroutine id to stop in
@@ -398,6 +431,7 @@ void on_client_established(struct bufferevent* bev, const std::string& peer_addr
 void on_client_closed(struct bufferevent* bev);
 void debugger_tick();  // housekeeping: auth timeout
 void update_flags() noexcept;
+void clear_step_state() noexcept;
 void invalidate_bp_cache() noexcept;
 void invalidate_step_run_cache() noexcept;
 void invalidate_step_depth_cache() noexcept;

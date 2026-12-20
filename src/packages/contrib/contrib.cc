@@ -3093,21 +3093,11 @@ vm::Value f_remove_charmode(vm::EfunArgs&, object_t* ob) {
 #endif
 #ifdef F_REMOVE_GET_CHAR
 static int remove_get_char(object_t* ob) {
-  if (!ob || ob->interactive == nullptr) {
+  if (!ob || (ob->flags & O_DESTRUCTED) || ob->interactive == nullptr ||
+      conn_closing(ob->interactive)) {
     return -2;
   }
-
-  if (ob->interactive->input_to) {
-    free_sentence(ob->interactive->input_to);
-    if (ob->interactive->num_carry > 0) {
-      free_some_svalues(ob->interactive->carryover, ob->interactive->num_carry);
-    }
-    ob->interactive->carryover = nullptr;
-    ob->interactive->num_carry = 0;
-    ob->interactive->input_to = nullptr;
-    return 1;
-  }
-  return -1;
+  return comm_cancel_input_to(ob->interactive);
 }
 
 vm::Value f_remove_get_char(vm::EfunArgs&, object_t* ob) { return remove_get_char(ob); }

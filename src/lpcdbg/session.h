@@ -4,6 +4,7 @@
 #include "lpcdbg/syntax.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <list>
@@ -17,6 +18,14 @@ namespace lpcdbg {
 enum class LayoutMode { Src, Split, Asm, None };
 
 enum class MsgLevel { Normal, Prompt, Info, Success, Warn, Error, Accent };
+
+enum class SessionState : uint8_t {
+  kInit = 0,
+  kRunning,
+  kPaused,
+  kDetachedClean,
+  kDetachedError,
+};
 
 struct OutputLine {
   std::string text;
@@ -128,11 +137,16 @@ class DebugSession {
   const SessionOptions& options() const { return opts_; }
   bool is_connected() const { return client_.is_connected(); }
   bool has_pending_events() const { return client_.has_pending_events(); }
-  bool is_attached() const { return attached_; }
-  bool is_detached() const { return detached_; }
-  bool is_clean_detach() const { return clean_detach_; }
+  SessionState state() const { return state_; }
+  bool is_attached() const {
+    return state_ == SessionState::kRunning || state_ == SessionState::kPaused;
+  }
+  bool is_detached() const {
+    return state_ == SessionState::kDetachedClean || state_ == SessionState::kDetachedError;
+  }
+  bool is_clean_detach() const { return state_ == SessionState::kDetachedClean; }
   const std::string& disconnect_reason() const { return disconnect_reason_; }
-  bool is_paused() const { return paused_; }
+  bool is_paused() const { return state_ == SessionState::kPaused; }
   bool last_command_ok() const { return last_cmd_ok_; }
 
   LayoutMode layout() const { return layout_; }
@@ -156,6 +170,10 @@ class DebugSession {
   static std::vector<std::string> complete_command(std::string_view prefix);
 
  private:
+  void reset_session_state();
+  void clear_paused_state(bool clear_disasm = true);
+  void enter_detached_error(std::string reason);
+  bool ensure_paused_frames();
   void log(const std::string& text, MsgLevel level = MsgLevel::Normal);
   bool send_req(const std::string& cmd, const nlohmann::json& args, nlohmann::json& out_resp,
                 std::string& err);
@@ -169,7 +187,7 @@ class DebugSession {
   bool dispatch_inspect_cmd(const std::string& verb, const std::string& arg, bool& handled);
 
   bool refresh_threads();
-  void refresh_frames(int thread_id);
+  bool refresh_frames(int thread_id);
   bool refresh_disasm(int count, bool allow_cache, std::string& err);
   const CachedSource* ensure_source(const std::string& path, int source_ref,
                                     bool force_refresh = false);
@@ -209,10 +227,9 @@ class DebugSession {
   DapClient client_;
   LineSink line_sink_;
 
-  bool attached_ = false;
-  bool detached_ = false;
-  bool clean_detach_ = false;
-  bool paused_ = false;
+  SessionState state_ = SessionState::kInit;
+  bool stop_state_stale_ = false;
+  nlohmann::json pending_stop_body_;
   bool last_cmd_ok_ = true;
   bool show_pc_on_stop_ = false;
   bool eager_source_fetch_ = false;

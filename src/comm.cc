@@ -7,11 +7,13 @@
 
 #include "comm.h"
 
-#include <cstdarg>   // for va_end, va_list, va_copy, etc
-#include <cstdio>    // for snprintf, vsnprintf, fwrite, etc
-#include <cstring>   // for NULL, memcpy, strlen, etc
-#include <unistd.h>  // for gethostname
-#include <memory>    // for unique_ptr
+#include <algorithm>  // for std::min
+#include <cstdarg>    // for va_end, va_list, va_copy, etc
+#include <cstdio>     // for snprintf, vsnprintf, fwrite, etc
+#include <cstring>    // for NULL, memcpy, strlen, etc
+#include <unistd.h>   // for gethostname
+#include <memory>     // for unique_ptr
+#include <string_view>
 #include <vector>
 // Network stuff
 #ifndef _WIN32
@@ -29,6 +31,7 @@
 #include "net/transport.h"
 #include "user.h"
 #include "vm/vm.h"
+#include "vm/internal/base/efun_args.h"
 #include "vm/internal/base/vm_stack.h"
 #include "vm/internal/hooks.h"
 
@@ -91,15 +94,6 @@ void comm_run_scheduled_command(interactive_t* ip) {
 // Called upon user, when he's finished negotiations , and ready to logon
 void on_user_logon(interactive_t* user) {
   if (conn_closing(user)) {
-    /* Closed before its logon ran (conn_close() on a PreLogon connection):
-     * the transport is gone, no object was ever attached, and ip holds no
-     * object reference. This event is the last holder of ip. */
-    if (user->telnet != nullptr) {
-      telnet_free(user->telnet);
-      user->telnet = nullptr;
-    }
-    user_del(user);
-    FREE(user);
     return;
   }
 
@@ -149,7 +143,7 @@ void on_user_logon(interactive_t* user) {
    * assume the existance of write_prompt and process_input in user.c
    * until proven wrong (after trying to call them).
    */
-  ob->interactive->iflags |= (HAS_WRITE_PROMPT | HAS_PROCESS_INPUT);
+  comm_reset_apply_cache(ob->interactive);
 
   free_object(&master, "new_user");
 
@@ -174,15 +168,25 @@ void on_user_logon(interactive_t* user) {
   }
 
   // Call logon() on the object.
+  std::string const logon_obname = ob->obname ? ob->obname : "<unknown>";
   set_eval(max_eval_cost);
   ret = safe_apply(APPLY_LOGON, ob, 0, ORIGIN_DRIVER);
   if (ret == nullptr) {
-    debug_message("new_conn_handler: logon() on object %s has failed, the user is disconnected.\n",
-                  ob->obname);
-    remove_interactive(ob, false);
-  } else if (ob->flags & O_DESTRUCTED) {
+    debug_message(
+        "new_conn_handler: logon() on object %s has failed, the user is disconnected.\n",
+        (!conn_closing(user) && user->ob && user->ob->obname) ? user->ob->obname
+                                                              : logon_obname.c_str());
+    if (!conn_closing(user)) {
+      conn_close(user);
+    }
+  } else if (!conn_closing(user) && user->ob && (user->ob->flags & O_DESTRUCTED)) {
     // logon() may decide not to allow user connect by destroying objects.
-    remove_interactive(ob, true);
+    remove_interactive(user->ob, true);
+  }
+  // Must run even when `ob` itself self-destructed after `exec()`ing the
+  // interactive onto a new user body (as login.lpc does).
+  if (!conn_closing(user) && user->ob && !(user->ob->flags & O_DESTRUCTED) && user->transport) {
+    user->transport->on_attached();
   }
   set_command_giver(nullptr);
 }
@@ -362,6 +366,10 @@ void flush_message_all() {
  * transport (socket, websocket, WASM JS bridge).
  */
 size_t comm_reserve_input_space(interactive_t* ip, size_t min_space) {
+  if (ip->text_end < ip->text_start) {
+    DEBUG_CHECK(true, "input buffer text_end < text_start\n");
+    ip->text_end = ip->text_start;
+  }
   size_t text_space = sizeof(ip->text) - ip->text_end;
   if (text_space < min_space) {
     if (ip->text_start > 0) {
@@ -371,7 +379,8 @@ size_t comm_reserve_input_space(interactive_t* ip, size_t min_space) {
       ip->text_start = 0;
     }
     if (text_space < min_space) {
-      ip->iflags |= SKIP_COMMAND;
+      ip->input_buf_state = InputBufState::SkippingOverlong;
+      ip->iflags &= ~CMD_IN_BUF;
       ip->text_start = ip->text_end = 0;
       text_space = sizeof(ip->text);
     }
@@ -380,6 +389,45 @@ size_t comm_reserve_input_space(interactive_t* ip, size_t min_space) {
 }
 
 static int clean_buf(interactive_t* ip) {
+  /*
+   * Check overlong-command skip state BEFORE trimming leading NULs or looking for
+   * commands so neither SINGLE_CHAR nor split CRLF delivers discarded bytes.
+   */
+  if (ip->input_buf_state == InputBufState::SkippingTrailLf) {
+    if (ip->text_start >= ip->text_end) {
+      ip->text_start = ip->text_end = 0;
+      return 0;
+    }
+    if (ip->text[ip->text_start] == '\n') {
+      ip->text_start++;
+    }
+    ip->input_buf_state = InputBufState::Accumulating;
+    return clean_buf(ip);
+  }
+
+  if (ip->input_buf_state == InputBufState::SkippingOverlong) {
+    for (char* p = ip->text + ip->text_start; p < ip->text + ip->text_end; p++) {
+      if (*p == '\r' || *p == '\n') {
+        char const eol = *p;
+        char* next = p + 1;
+        if (next < ip->text + ip->text_end) {
+          if ((eol == '\r' && *next == '\n') || (eol == '\n' && *next == '\r')) {
+            next++;
+          }
+          ip->text_start = static_cast<int>(next - ip->text);
+          ip->input_buf_state = InputBufState::Accumulating;
+          return clean_buf(ip);
+        }
+        ip->text_start = ip->text_end = 0;
+        ip->input_buf_state =
+            (eol == '\r') ? InputBufState::SkippingTrailLf : InputBufState::Accumulating;
+        return 0;
+      }
+    }
+    ip->text_start = ip->text_end = 0;
+    return 0;
+  }
+
   /* skip null input */
   while (ip->text_start < ip->text_end && !*(ip->text + ip->text_start)) {
     ip->text_start++;
@@ -388,20 +436,6 @@ static int clean_buf(interactive_t* ip) {
   /* if we've advanced beyond the end of the buffer, reset it */
   if (ip->text_start >= ip->text_end) {
     ip->text_start = ip->text_end = 0;
-  }
-
-  /* if we're skipping the current command, check to see if it has been
-   completed yet.  if it has, flush it and clear the skip bit */
-  if (ip->iflags & SKIP_COMMAND) {
-    char* p;
-
-    for (p = ip->text + ip->text_start; p < ip->text + ip->text_end; p++) {
-      if (*p == '\r' || *p == '\n') {
-        ip->text_start += p - (ip->text + ip->text_start) + 1;
-        ip->iflags &= ~SKIP_COMMAND;
-        return clean_buf(ip);
-      }
-    }
   }
 
   return (ip->text_end > ip->text_start);
@@ -424,6 +458,73 @@ void comm_text_received(interactive_t* ip, const char* data, size_t len) {
     ip->iflags |= CMD_IN_BUF;
 
     maybe_schedule_user_command(ip);
+  }
+}
+
+void comm_ascii_received(interactive_t* ip, const char* data, size_t len) {
+  if (!len || !ip || conn_closing(ip)) {
+    return;
+  }
+  InteractiveScope const scope;
+
+  size_t off = 0;
+  while (off < len) {
+    if (conn_closing(ip)) {
+      return;
+    }
+    size_t const space = comm_reserve_input_space(ip, 1);
+    size_t const chunk = std::min(len - off, space);
+    if (chunk == 0) {
+      break;
+    }
+    memcpy(ip->text + ip->text_end, data + off, chunk);
+    ip->text_end += static_cast<int>(chunk);
+    off += chunk;
+
+    if (input_buf_skipping(ip)) {
+      auto* nl = reinterpret_cast<char*>(
+          memchr(ip->text + ip->text_start, '\n', ip->text_end - ip->text_start));
+      if (!nl) {
+        ip->text_start = ip->text_end = 0;
+        continue;
+      }
+      ip->text_start = static_cast<int>((nl + 1) - ip->text);
+      ip->input_buf_state = InputBufState::Accumulating;
+      if (ip->text_start == ip->text_end) {
+        ip->text_start = ip->text_end = 0;
+        continue;
+      }
+    }
+
+    char* nl;
+    while (ip->text_start < ip->text_end &&
+           (nl = reinterpret_cast<char*>(
+                memchr(ip->text + ip->text_start, '\n', ip->text_end - ip->text_start)))) {
+      char* p = ip->text + ip->text_start;
+      ip->text_start = static_cast<int>((nl + 1) - ip->text);
+
+      *nl = 0;
+      // A '\n' as the very first byte of the line leaves nl == p, so the CR
+      // check must stay >= p rather than stepping behind the line start.
+      if (nl > p && *(nl - 1) == '\r') {
+        *--nl = 0;
+      }
+
+      if (ip->ob && !(ip->ob->flags & O_DESTRUCTED)) {
+        char* str = new_string(nl - p, "PORT_ASCII");
+        memcpy(str, p, nl - p + 1);
+        push_malloced_string(str);
+        set_eval(max_eval_cost);
+        safe_apply(APPLY_PROCESS_INPUT, ip->ob, 1, ORIGIN_DRIVER);
+        if (conn_closing(ip)) {
+          return;
+        }
+      }
+    }
+
+    if (ip->text_start == ip->text_end) {
+      ip->text_start = ip->text_end = 0;
+    }
   }
 }
 
@@ -477,11 +578,12 @@ static const int ANSI_SUBSTITUTE = 0x20;
  * keystrokes); comm_remove_charmode() re-reads such bytes through here.
  * A backspace never erases below `floor`.
  */
-static void put_line_mode_byte(interactive_t* ip, unsigned char c, int floor = 0) {
+static void put_line_mode_byte(interactive_t* ip, unsigned char c, int floor) {
   switch (c) {
     case 0x08:  // BACKSPACE
     case 0x7f:  // DEL
-      if (ip->text_end > floor) {
+      if (ip->text_end > floor && ip->text[ip->text_end - 1] != '\n' &&
+          ip->text[ip->text_end - 1] != '\r') {
         ip->text_end--;
       }
       break;
@@ -509,7 +611,7 @@ void on_user_input(interactive_t* ip, const char* data, size_t len) {
     }
   }
   for (int i = 0; i < len; i++) {
-    if (ip->text_end == sizeof(ip->text) - 1) {
+    if (ip->text_end >= static_cast<int>(sizeof(ip->text)) - 1) {
       // No more space
       break;
     }
@@ -519,7 +621,7 @@ void on_user_input(interactive_t* ip, const char* data, size_t len) {
       // intact (arrow and function keys).
       ip->text[ip->text_end++] = c;
     } else {
-      put_line_mode_byte(ip, c);
+      put_line_mode_byte(ip, c, ip->text_start);
     }
   }
 }
@@ -667,12 +769,6 @@ static char* get_user_command(interactive_t* ip) {
   debug(connections, "get_user_command: user_command = (%s)\n", user_command);
   save_command_giver(ip->ob);
 
-  if ((ip->iflags & NOECHO)) {
-    /* must not enable echo before the user input is received */
-    set_localecho(command_giver->interactive, true);
-    ip->iflags &= ~NOECHO;
-  }
-
   ip->last_time = get_current_time();
   return user_command;
 } /* get_user_command() */
@@ -681,22 +777,31 @@ static int escape_command(interactive_t* ip, const char* user_command) {
   if (user_command[0] != '!') {
     return 0;
   }
+  if (ip->iflags & NOESC) {
+    return 0;
+  }
 #ifdef OLD_ED
   if (ip->ed_buffer) {
     return 1;
   }
 #endif
 #if defined(F_INPUT_TO) || defined(F_GET_CHAR)
-  if (ip->input_to && (!(ip->iflags & NOESC) && !(ip->iflags & I_SINGLE_CHAR))) {
+  DEBUG_CHECK((ip->input_owner != InputOwner::None) != (ip->input_to != nullptr),
+              "input_owner out of sync with input_to");
+  if (ip->input_owner == InputOwner::InputTo && !(ip->iflags & I_SINGLE_CHAR)) {
     return 1;
   }
 #endif
   return 0;
 }
 
-static void process_input(interactive_t* ip, char* user_command) {
-  svalue_t* ret;
+void comm_reset_apply_cache(interactive_t* ip) {
+  if (ip && !conn_closing(ip)) {
+    ip->iflags |= (HAS_PROCESS_INPUT | HAS_WRITE_PROMPT);
+  }
+}
 
+static void process_input(interactive_t* ip, char* user_command) {
   if (!(ip->iflags & HAS_PROCESS_INPUT)) {
     safe_parse_command(user_command, command_giver);
     return;
@@ -707,33 +812,29 @@ static void process_input(interactive_t* ip, char* user_command) {
    * support for things like command history and mud shell
    * programming languages.
    */
-  copy_and_push_string(user_command);
-  ret = safe_apply(APPLY_PROCESS_INPUT, command_giver, 1, ORIGIN_DRIVER);
+  vm::CallResult r = vm::Call(std::string_view(user_command))
+                         .safe_apply(APPLY_PROCESS_INPUT, command_giver, ORIGIN_DRIVER);
   if (!IP_VALID(ip, command_giver)) {
     return;
   }
-  if (!ret) {
-    if (outoftime) {
-      // process_input() ran out of eval budget: the command is over. The
-      // apply is not broken, so it stays enabled, and the command is not
-      // re-run through the parser on the exhausted budget (whose first
-      // opcode would only fail again, blamed on whatever it reached).
-      return;
-    }
+  if (r.status() == vm::CallResult::kNotFound) {
     ip->iflags &= ~HAS_PROCESS_INPUT;
     safe_parse_command(user_command, command_giver);
     return;
   }
+  if (!r.ok()) {
+    // process_input() errored (runtime error or exhausted eval budget): keep
+    // HAS_PROCESS_INPUT armed and do not bypass the filter via add_action.
+    return;
+  }
 
 #ifndef NO_ADD_ACTION
-  if (ret->type == T_STRING) {
-    auto* command = string_copy(ret->u.string, "current_command: " __CURRENT_FILE_LINE__);
+  if (r.is(T_STRING)) {
+    auto* command = string_copy(r->u.string, "current_command: " __CURRENT_FILE_LINE__);
     DEFER { FREE_MSTR(command); };
     safe_parse_command(command, command_giver);
-  } else {
-    if (ret->type != T_NUMBER || !ret->u.number) {
-      safe_parse_command(user_command, command_giver);
-    }
+  } else if (!r.is(T_NUMBER) || !r->u.number) {
+    safe_parse_command(user_command, command_giver);
   }
 #endif
 }
@@ -818,8 +919,12 @@ exit:
   /*
    * Print a prompt if user is still here.
    */
-  if (IP_VALID(ip, command_giver) && ip->input_to == nullptr) {
-    print_prompt(ip);
+  if (IP_VALID(ip, command_giver)) {
+    DEBUG_CHECK((ip->input_owner != InputOwner::None) != (ip->input_to != nullptr),
+                "input_owner out of sync with input_to");
+    if (ip->input_owner == InputOwner::None) {
+      print_prompt(ip);
+    }
   }
   /* write_prompt() is LPC: check again. */
   if (IP_VALID(ip, command_giver)) {
@@ -834,6 +939,24 @@ exit:
   restore_command_giver();
   return 1;
 }
+
+#if defined(F_INPUT_TO) || defined(F_GET_CHAR)
+static void release_input_to_sentence(interactive_t* ip, const char* tag) {
+  if (!ip->input_to) {
+    ip->input_owner = InputOwner::None;
+    return;
+  }
+  free_object(&ip->input_to->ob, tag);
+  free_sentence(ip->input_to);
+  if (ip->num_carry > 0) {
+    free_some_svalues(ip->carryover, ip->num_carry);
+  }
+  ip->carryover = nullptr;
+  ip->num_carry = 0;
+  ip->input_to = nullptr;
+  ip->input_owner = InputOwner::None;
+}
+#endif
 
 /*
  * Remove an interactive user immediately.
@@ -892,10 +1015,7 @@ void remove_interactive(object_t* ob, int dested) {
   }
 
 #ifndef NO_SNOOP
-  if (ip->snooped_by) {
-    ip->snooped_by->flags &= ~O_SNOOP;
-    ip->snooped_by = nullptr;
-  }
+  comm_detach_snooped(ip);
 #endif
   // Tear down the byte transport (socket/TLS buffers, websocket handle,
   // command timer, or the WASM JS bridge).
@@ -914,16 +1034,7 @@ void remove_interactive(object_t* ob, int dested) {
   clear_notify(ip->ob);
 
 #if defined(F_INPUT_TO) || defined(F_GET_CHAR)
-  if (ip->input_to) {
-    free_object(&ip->input_to->ob, "remove_interactive");
-    free_sentence(ip->input_to);
-    if (ip->num_carry > 0) {
-      free_some_svalues(ip->carryover, ip->num_carry);
-    }
-    ip->carryover = nullptr;
-    ip->num_carry = 0;
-    ip->input_to = nullptr;
-  }
+  release_input_to_sentence(ip, "remove_interactive");
 #endif
 
   user_del(ip);
@@ -951,13 +1062,21 @@ void conn_close(interactive_t* ip) {
     case ConnPhase::Closing:
       return;
     case ConnPhase::PreLogon:
-      /* Close the transport now; the pending logon event, which still holds
-       * ip, frees the rest (on_user_logon()). */
+      /* Close the transport now (cancelling any pending logon/command timers), detach
+       * from users(), and free via InteractiveScope or immediately; PreLogon
+       * held no ref on master_ob. */
       ip->phase = ConnPhase::Closing;
       if (ip->transport != nullptr) {
         ip->transport->close();
         delete ip->transport;
         ip->transport = nullptr;
+      }
+      user_del(ip);
+      ip->ob = nullptr;
+      if (g_interactive_scopes > 0) {
+        g_closed_interactives.push_back(ip);
+      } else {
+        free_interactive(ip);
       }
       return;
     case ConnPhase::Attached:
@@ -978,7 +1097,9 @@ static void free_interactive(interactive_t* ip) {
   }
   object_t* ob = ip->ob;
   FREE(ip);
-  free_object(&ob, "remove_interactive");
+  if (ob != nullptr) {
+    free_object(&ob, "remove_interactive");
+  }
 }
 
 InteractiveScope::InteractiveScope() { g_interactive_scopes++; }
@@ -1047,6 +1168,7 @@ void comm_leave_charmode(interactive_t* ip) {
   input_mode_check(ip);
   ip->text_start = ip->text_end = 0;
   ip->text[0] = '\0';
+  ip->input_buf_state = InputBufState::Accumulating;
   ip->iflags &= ~CMD_IN_BUF;
   set_linemode(ip, true);
 }
@@ -1064,6 +1186,9 @@ void comm_remove_charmode(interactive_t* ip) {
   input_mode_check(ip);
   bool const was_char = ip->iflags & SINGLE_CHAR;
   ip->iflags &= ~(SINGLE_CHAR | WAS_SINGLE_CHAR);
+  if (ip->input_owner == InputOwner::GetChar) {
+    ip->input_owner = InputOwner::InputTo;
+  }
   if (!was_char) {
     return;
   }
@@ -1071,6 +1196,9 @@ void comm_remove_charmode(interactive_t* ip) {
   std::string const raw(ip->text + ip->text_start, ip->text_end - ip->text_start);
   ip->text_end = ip->text_start;
   for (unsigned char const c : raw) {
+    if (ip->text_end >= static_cast<int>(sizeof(ip->text)) - 1) {
+      break;
+    }
     put_line_mode_byte(ip, c, ip->text_start);
   }
   ip->text[ip->text_end] = '\0';
@@ -1083,6 +1211,7 @@ static void comm_escape_charmode(interactive_t* ip) {
   ip->iflags = (ip->iflags & ~(SINGLE_CHAR | CMD_IN_BUF)) | WAS_SINGLE_CHAR;
   ip->text_start = ip->text_end = 0;
   ip->text[0] = '\0';
+  ip->input_buf_state = InputBufState::Accumulating;
   set_linemode(ip, true);
 }
 
@@ -1091,6 +1220,29 @@ static void comm_resume_charmode(interactive_t* ip) {
   input_mode_check(ip);
   ip->iflags = (ip->iflags & ~WAS_SINGLE_CHAR) | SINGLE_CHAR;
   set_charmode(ip, true);
+}
+
+int comm_cancel_input_to(interactive_t* ip) {
+  if (!ip || conn_closing(ip)) {
+    return -2;
+  }
+#if defined(F_INPUT_TO) || defined(F_GET_CHAR)
+  DEBUG_CHECK((ip->input_owner != InputOwner::None) != (ip->input_to != nullptr),
+              "input_owner out of sync with input_to");
+  if (ip->input_owner == InputOwner::None || !ip->input_to) {
+    return -1;
+  }
+  release_input_to_sentence(ip, "remove_get_char");
+  ip->iflags &= ~NOESC;
+  if (ip->iflags & NOECHO) {
+    ip->iflags &= ~NOECHO;
+    set_localecho(ip, true);
+  }
+  comm_remove_charmode(ip);
+  return 1;
+#else
+  return -1;
+#endif
 }
 
 #if defined(F_INPUT_TO) || defined(F_GET_CHAR)
@@ -1105,10 +1257,14 @@ static int call_function_interactive(interactive_t* i, char* str) {
   int was_noecho = 0;
   int ret = 0;
 
-  i->iflags &= ~NOESC;
-  if (!(sent = i->input_to)) {
-    return (0);
+  InteractiveScope const scope;
+
+  DEBUG_CHECK((i->input_owner != InputOwner::None) != (i->input_to != nullptr),
+              "input_owner out of sync with input_to");
+  if (i->input_owner == InputOwner::None || !(sent = i->input_to)) {
+    return 0;
   }
+  i->iflags &= ~NOESC;
 
   ob = sent->ob;
   /*
@@ -1144,24 +1300,10 @@ static int call_function_interactive(interactive_t* i, char* str) {
   }
 
   if ((ob->flags & O_DESTRUCTED) || bad_init_call) {
-    bool const ob_destructed = (ob->flags & O_DESTRUCTED) != 0;
-    /* Sorry, the object has selfdestructed (or the call is disallowed)! */
-    free_object(&sent->ob, "call_function_interactive");
-    free_sentence(sent);
-    if (i->num_carry) {
-      free_some_svalues(i->carryover, i->num_carry);
-    }
-    i->carryover = nullptr;
-    i->num_carry = 0;
-    i->input_to = nullptr;
-    if (ob_destructed) {
-      /* The sentence ref freed above may have been the destructed target's
-       * LAST reference (its creation ref was released by an earlier
-       * destruct sweep) -- `ob` can be freed memory now, so we must not
-       * reach the mode-restore code below that reads ob->flags. It would
-       * be a no-op for a destructed object anyway. */
-      return 0;
-    }
+    /* Sorry, the object has selfdestructed (or the call is disallowed)!
+     * Do not touch `ob` after releasing `sent->ob`; fall through to restore
+     * charmode/echo directly on the connection `i`. */
+    release_input_to_sentence(i, "call_function_interactive");
     ret = 0;
   } else {
     /*
@@ -1201,6 +1343,7 @@ static int call_function_interactive(interactive_t* i, char* str) {
     }
 
     i->input_to = nullptr;
+    i->input_owner = InputOwner::None;
 
     copy_and_push_string(str);
     /*
@@ -1218,15 +1361,14 @@ static int call_function_interactive(interactive_t* i, char* str) {
     } else {
       safe_call_function_pointer(funp, num_arg + 1);
     }
-    // NOTE: we can't use "i" here anymore, it is possible that it
-    // has been freed.
+    // `i` remains valid until InteractiveScope exits even if the callback
+    // destructed its object or exec()'d it to a different body.
     pop_stack(); /* remove `function' from stack */
 
     ret = 1;
   }
 
-  if (!(ob->flags & O_DESTRUCTED) && ob->interactive) {
-    i = ob->interactive;
+  if (!conn_closing(i)) {
     if (was_single && !(i->iflags & SINGLE_CHAR)) {
       comm_leave_charmode(i);
     }
@@ -1242,10 +1384,16 @@ int set_call(object_t* ob, sentence_t* sent, int flags) {
     return (0);
   }
   auto* ip = ob->interactive;
-  if (ip == nullptr || ip->input_to) {
+  if (ip == nullptr || conn_closing(ip)) {
+    return (0);
+  }
+  DEBUG_CHECK((ip->input_owner != InputOwner::None) != (ip->input_to != nullptr),
+              "input_owner out of sync with input_to");
+  if (ip->input_owner != InputOwner::None || ip->input_to) {
     return (0);
   }
   ip->input_to = sent;
+  ip->input_owner = (flags & I_SINGLE_CHAR) ? InputOwner::GetChar : InputOwner::InputTo;
   ip->iflags |= (flags & (I_NOECHO | I_NOESC));
   if (flags & I_NOECHO) {
     set_localecho(ip, false);
@@ -1293,11 +1441,13 @@ static void print_prompt(interactive_t* ip) {
       tell_object(ip->ob, ip->prompt, strlen(ip->prompt));
     }
 #endif
-    /* write_prompt() is LPC and may remove the user before failing. */
-    else if (object_t* ob = ip->ob;
-             !safe_apply(APPLY_WRITE_PROMPT, ob, 0, ORIGIN_DRIVER) && IP_VALID(ip, ob)) {
-      ip->iflags &= ~HAS_WRITE_PROMPT;
-      tell_object(ip->ob, ip->prompt, strlen(ip->prompt));
+    /* write_prompt() is LPC and may remove the user or error. */
+    else if (object_t* ob = ip->ob) {
+      vm::CallResult r = vm::Call().safe_apply(APPLY_WRITE_PROMPT, ob, ORIGIN_DRIVER);
+      if (IP_VALID(ip, ob) && r.status() == vm::CallResult::kNotFound) {
+        ip->iflags &= ~HAS_WRITE_PROMPT;
+        tell_object(ip->ob, ip->prompt, strlen(ip->prompt));
+      }
     }
   } catch (const char*) {
     restore_context(&econ);
@@ -1337,6 +1487,43 @@ static void receive_snoop(const char* buf, int len, object_t* snooper) {
  * 0 or 1 depending on success.
  */
 #ifndef NO_SNOOP
+void comm_detach_snooper(object_t* by) {
+  if (!by || !(by->flags & O_SNOOP)) {
+    return;
+  }
+  users_foreach([by](interactive_t* user) {
+    if (user->snooped_by == by) {
+      user->snooped_by = nullptr;
+    }
+  });
+  by->flags &= ~O_SNOOP;
+}
+
+void comm_detach_snooped(interactive_t* ip) {
+  if (ip && ip->snooped_by) {
+    ip->snooped_by->flags &= ~O_SNOOP;
+    ip->snooped_by = nullptr;
+  }
+}
+
+void comm_snoop_on_exec(object_t* to, object_t* from) {
+  if (!to || !from || !from->interactive || !from->interactive->snooped_by) {
+    return;
+  }
+  // Moving `from->interactive` onto `to` would make `cur -> ... -> to` a cycle if `to`
+  // is an ancestor of `from` in the snoop forest.
+  object_t* cur = from->interactive->snooped_by;
+  size_t const limit = users().size() + 1;
+  size_t steps = 0;
+  while (cur && steps++ < limit) {
+    if (cur == to) {
+      comm_detach_snooped(from->interactive);
+      return;
+    }
+    cur = cur->interactive ? cur->interactive->snooped_by : nullptr;
+  }
+}
+
 int new_set_snoop(object_t* by, object_t* victim) {
   interactive_t* ip;
   object_t* tmp;
@@ -1353,18 +1540,14 @@ int new_set_snoop(object_t* by, object_t* victim) {
       error("Second argument of snoop() is not interactive!\n");
     }
     ip = victim->interactive;
+    if (conn_closing(ip)) {
+      return 0;
+    }
   } else {
     /*
      * Stop snoop.
      */
-    if (by->flags & O_SNOOP) {
-      users_foreach([by](interactive_t* user) {
-        if (user->snooped_by == by) {
-          user->snooped_by = nullptr;
-        }
-      });
-      by->flags &= ~O_SNOOP;
-    }
+    comm_detach_snooper(by);
     return 1;
   }
 
@@ -1372,8 +1555,10 @@ int new_set_snoop(object_t* by, object_t* victim) {
    * Protect against snooping loops.
    */
   tmp = by;
+  size_t const limit = users().size() + 1;
+  size_t steps = 0;
   while (tmp) {
-    if (tmp == victim) {
+    if (tmp == victim || steps++ >= limit) {
       return 0;
     }
 
@@ -1384,12 +1569,10 @@ int new_set_snoop(object_t* by, object_t* victim) {
   /*
    * Terminate previous snoop, if any.
    */
-  new_set_snoop(by, nullptr);
+  comm_detach_snooper(by);
 
   // setup new snoop
-  if (ip->snooped_by) {
-    ip->snooped_by->flags &= ~O_SNOOP;
-  }
+  comm_detach_snooped(ip);
   by->flags |= O_SNOOP;
   ip->snooped_by = by;
 

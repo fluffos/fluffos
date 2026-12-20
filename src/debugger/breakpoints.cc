@@ -361,7 +361,7 @@ void bind_fbps_in_program(program_t* p, std::vector<djson>* changed_events) {
       bool const was_verified = fb.bp.verified;
       if (register_addr(p, f.address, fb.bp.id)) {
         fb.bp.verified = true;
-        if (changed_events && !was_verified && s.attached) {
+        if (changed_events && !was_verified && s.is_attached()) {
           changed_events->push_back(
               {{"reason", "changed"}, {"breakpoint", {{"id", fb.bp.id}, {"verified", true}}}});
         }
@@ -619,7 +619,7 @@ void collect_changed_source_bp_events(const std::unordered_set<std::string>& can
                                       const std::map<int, std::pair<bool, int>>& before,
                                       std::vector<djson>& events) {
   auto& s = g_session;
-  if (!s.attached) {
+  if (!s.is_attached()) {
     return;
   }
   for (const std::string& canon : canons) {
@@ -1180,7 +1180,7 @@ void breakpoints_on_program_loaded(program_t* prog) {
       if (bound_any) {
         bp.verified = true;
         bp.actual_line = best;
-        if ((!was_verified || prev_line != best) && s.attached) {
+        if ((!was_verified || prev_line != best) && s.is_attached()) {
           changed_events.push_back(
               {{"reason", "changed"},
                {"breakpoint", {{"id", bp.id}, {"verified", true}, {"line", bp.actual_line}}}});
@@ -1192,7 +1192,7 @@ void breakpoints_on_program_loaded(program_t* prog) {
   invalidate_bp_cache();
   update_flags();
   for (auto& ev : changed_events) {
-    if (!s.attached) {
+    if (!s.is_attached()) {
       break;
     }
     send_event("breakpoint", std::move(ev));
@@ -1222,12 +1222,11 @@ void breakpoints_on_program_freed(program_t* prog) {
         if (--bpit->second->bound_count <= 0) {
           bpit->second->bound_count = 0;
           s.bp_bound_addrs.erase(id);
-          bpit->second->pending_free_drop = true;
-          bpit->second->pending_free_rebind = false;
+          bpit->second->free_action = BpFreeAction::kDrop;
         } else if (bpit->second->rebind_on_free && !bpit->second->is_function &&
                    !bpit->second->canon.empty()) {
           bpit->second->rebind_on_free = false;
-          bpit->second->pending_free_rebind = true;
+          bpit->second->free_action = BpFreeAction::kRebind;
         }
       }
     }
@@ -1242,8 +1241,7 @@ void breakpoints_on_program_freed(program_t* prog) {
     for (auto& [id, bp] : s.bp_by_id) {
       (void)id;
       if (bp) {
-        bp->pending_free_drop = false;
-        bp->pending_free_rebind = false;
+        bp->free_action = BpFreeAction::kNone;
       }
     }
     invalidate_bp_cache();
@@ -1256,18 +1254,23 @@ void breakpoints_on_program_freed(program_t* prog) {
     if (!bp) {
       continue;
     }
-    if (bp->pending_free_drop) {
-      bp->pending_free_drop = false;
-      if (bp->is_function) {
-        zero_fbp_ids.push_back(id);
-      } else if (!bp->canon.empty()) {
-        affected_canons.insert(bp->canon);
-      }
-    } else if (bp->pending_free_rebind) {
-      bp->pending_free_rebind = false;
-      if (!bp->is_function && !bp->canon.empty()) {
-        affected_canons.insert(bp->canon);
-      }
+    BpFreeAction const act = bp->free_action;
+    bp->free_action = BpFreeAction::kNone;
+    switch (act) {
+      case BpFreeAction::kNone:
+        break;
+      case BpFreeAction::kDrop:
+        if (bp->is_function) {
+          zero_fbp_ids.push_back(id);
+        } else if (!bp->canon.empty()) {
+          affected_canons.insert(bp->canon);
+        }
+        break;
+      case BpFreeAction::kRebind:
+        if (!bp->is_function && !bp->canon.empty()) {
+          affected_canons.insert(bp->canon);
+        }
+        break;
     }
   }
 
@@ -1289,7 +1292,7 @@ void breakpoints_on_program_freed(program_t* prog) {
     auto bpit = s.bp_by_id.find(id);
     if (bpit != s.bp_by_id.end() && bpit->second && bpit->second->verified) {
       bpit->second->verified = false;
-      if (s.attached) {
+      if (s.is_attached()) {
         events.push_back(
             {{"reason", "changed"}, {"breakpoint", {{"id", id}, {"verified", false}}}});
       }
@@ -1298,7 +1301,7 @@ void breakpoints_on_program_freed(program_t* prog) {
   invalidate_bp_cache();
   update_flags();
   for (auto& ev : events) {
-    if (!s.attached) {
+    if (!s.is_attached()) {
       break;
     }
     send_event("breakpoint", std::move(ev));

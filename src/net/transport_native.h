@@ -10,11 +10,15 @@
 
 #include "net/net_compat.h"
 
+struct event_base;
 struct interactive_t;
 struct port_def_t;
 
 // Create an interactive for an accepted native connection: fills the
 // address/port fields and attaches the matching Transport implementation.
 interactive_t* new_user(port_def_t*, evutil_socket_t, sockaddr*, ev_socklen_t);
+
+// Schedule deferred logon (on_user_logon()) via a cancellable timer on the user's transport.
+void schedule_user_logon(struct event_base* base, struct interactive_t* user);
 
 #endif /* NET_TRANSPORT_NATIVE_H */

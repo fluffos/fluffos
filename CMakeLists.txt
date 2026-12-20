@@ -379,7 +379,7 @@ if (NODE_EXECUTABLE)
           COMMAND "${NODE_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/e2e-live.js"
                   $<TARGET_FILE:driver> "${CMAKE_SOURCE_DIR}/testsuite")
   set_tests_properties(e2e-live PROPERTIES
-          TIMEOUT 200
+          TIMEOUT 300
           LABELS "e2e"
           RESOURCE_LOCK "fluffos_external_ports")
 

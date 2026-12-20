@@ -90,9 +90,13 @@ vm::Value f_has_mxp(vm::EfunArgs&, object_t* ob) {
 #ifdef F_ACT_MXP
 void f_act_mxp(vm::EfunArgs&) {
   auto* ip = current_object->interactive;
-  if (ip && ip->telnet) {
-    // start MXP
-    telnet_begin_sb(ip->telnet, TELNET_TELOPT_MXP);
+  if (ip && !conn_closing(ip) && ip->telnet) {
+    if (ip->iflags & USING_MXP) {
+      // start MXP
+      telnet_begin_sb(ip->telnet, TELNET_TELOPT_MXP);
+      telnet_finish_sb(ip->telnet);
+      flush_message(ip);
+    }
   } else if (!ip) {
     debug_message("Warning: wrong usage. act_mxp() should only be called by a user object.\n");
   }
@@ -118,11 +122,13 @@ void f_send_gmcp(vm::EfunArgs&, vm::StringArg message) {
   auto* ip = current_object->interactive;
   const auto* data = message.c_str();
   auto len = message.size();
-  if (ip && ip->telnet) {
-    std::string const transdata = u8_convert_encoding(ip->trans, data, len);
-    std::string_view const result = transdata.empty() ? std::string_view(data, len) : transdata;
-    telnet_subnegotiation(ip->telnet, TELNET_TELOPT_GMCP, result.data(), result.size());
-    flush_message(ip);
+  if (ip && !conn_closing(ip) && ip->telnet) {
+    if (ip->iflags & USING_GMCP) {
+      std::string const transdata = u8_convert_encoding(ip->trans, data, len);
+      std::string_view const result = transdata.empty() ? std::string_view(data, len) : transdata;
+      telnet_subnegotiation(ip->telnet, TELNET_TELOPT_GMCP, result.data(), result.size());
+      flush_message(ip);
+    }
   } else if (!ip) {
     debug_message("Warning: wrong usage. send_gmcp() should only be called by a user object.\n");
   }
@@ -162,7 +168,22 @@ vm::Value f_has_msdp(vm::EfunArgs&, object_t* ob) {
  * needed based on data types */
 void f_send_msdp_variable(vm::EfunArgs&, vm::StringArg name, vm::Arg value) {
   auto* ip = current_object->interactive;
-  if (ip && ip->telnet) {
+  if (ip && !conn_closing(ip) && ip->telnet) {
+    switch (value.type()) {
+      case T_STRING:
+      case T_NUMBER:
+      case T_REAL:
+      case T_BUFFER:
+        break;
+      case T_ARRAY:
+      case T_MAPPING:
+      default:
+        error("Bad argument 2 to send_msdp_variable()\n");
+        break;
+    }
+    if (!(ip->iflags & USING_MSDP)) {
+      return;
+    }
     switch (value.type()) {
       case T_STRING: {
         vm::StringArg str = value.string();
@@ -190,10 +211,7 @@ void f_send_msdp_variable(vm::EfunArgs&, vm::StringArg name, vm::Arg value) {
         telnet_finish_sb((ip->telnet));
         break;
       }
-      case T_ARRAY:
-      case T_MAPPING:
       default:
-        error("Bad argument 2 to send_msdp_variable()\n");
         break;
     }
     flush_message(ip);
@@ -221,7 +239,10 @@ vm::Value f_has_zmp(vm::EfunArgs&, object_t* ob) {
 #ifdef F_SEND_ZMP
 void f_send_zmp(vm::EfunArgs&, vm::StringArg command, array_t* args) {
   auto* ip = command_giver ? command_giver->interactive : nullptr;
-  if (ip && ip->telnet) {
+  if (ip && !conn_closing(ip) && ip->telnet) {
+    if (!(ip->iflags & USING_ZMP)) {
+      return;
+    }
     telnet_begin_zmp(ip->telnet, command.c_str());
 
     for (int i = 0; i < args->size; i++) {
@@ -242,7 +263,7 @@ void f_send_zmp(vm::EfunArgs&, vm::StringArg command, array_t* args) {
 #ifdef F_TELNET_MSP_OOB
 void f_telnet_msp_oob(vm::EfunArgs&, vm::StringArg message) {
   auto* ip = current_object->interactive;
-  if (ip && ip->telnet) {
+  if (ip && !conn_closing(ip) && ip->telnet) {
     telnet_send_msp_oob(ip, message.c_str(), message.size());
     flush_message(ip);
   } else if (!ip) {

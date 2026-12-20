@@ -78,6 +78,7 @@ void slow_shut_down(int);
 
 #ifdef DEBUGMALLOC_EXTENSIONS
 void mark_free_sentences(void);
+void mark_recompile_state(void (*mark_vars)(void*));
 #endif
 
 void tell_npc(object_t*, const char*);
