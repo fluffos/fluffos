@@ -1,5 +1,5 @@
 ---
-title: FluffOS vs MudOS, LDMud, and DGD — Choosing & Migrating an LPMUD Driver
+title: FluffOS vs MudOS, LDMud & DGD Migration Guide
 sidebar_label: Driver comparison & MudOS migration
 slug: /mudos-migration
 description: Compare FluffOS with MudOS, LDMud, and DGD, and follow a practical checklist to migrate a MudOS or older FluffOS mudlib to modern FluffOS master.

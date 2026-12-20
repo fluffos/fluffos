@@ -1,106 +1,72 @@
 # FluffOS
 
-> High-performance LPMUD driver (LPC compiler, VM, Telnet/WebSocket/TLS).
-> Docs: https://www.fluffos.info/
-> Source: https://github.com/fluffos/fluffos
-> Org: https://github.com/fluffos
+> High-performance LPMUD driver (LPC compiler, VM, Telnet/WebSocket/TLS) — the actively maintained MudOS successor. Docs: [www.fluffos.info](https://www.fluffos.info/). Source: [fluffos/fluffos](https://github.com/fluffos/fluffos).
 
-Onboarding contract for language models:
+STOP. Ask the user which mudlib to work on before cloning or booting. Do not boot `fluffos/fluffos/testsuite/` unless they are changing the driver.
 
-https://www.fluffos.info/llm/
-
-STOP. Ask the user which mudlib to work on before cloning or booting.
-Do not boot fluffos/fluffos/testsuite/ unless they are changing the driver.
-
-Mudlib AGENTS.md template (copy into the chosen lib):
-https://www.fluffos.info/mudlib-agents/
-
-Human twin: https://www.fluffos.info/start/
-Glossary (MudOS, LPMUD, LPC): https://www.fluffos.info/lpmud/
-Ecosystem: https://www.fluffos.info/ecosystem/
-Mudlib Museum (285+ English & Chinese games in browser): https://mudlibs.fluffos.info/
+This file focuses on **building and maintaining LPMUD games with FluffOS**. For playing restored classic games in the browser, visit the [Mudlib Museum](https://mudlibs.fluffos.info/).
 
 ## Do first
 
-- https://www.fluffos.info/llm/
-- https://www.fluffos.info/mudlib-agents/
-- https://www.fluffos.info/start/
-- https://www.fluffos.info/lpmud/
-- https://www.fluffos.info/mudos-migration/
-- https://www.fluffos.info/lpc/dev-environment/
-- https://www.fluffos.info/ecosystem/
-- https://www.fluffos.info/build/
-- https://www.fluffos.info/bug/
+- [LLM Onboarding](https://www.fluffos.info/llm/): Onboarding contract for language models working on FluffOS mudlibs.
+- [Mudlib AGENTS.md Template](https://www.fluffos.info/mudlib-agents/): Copy into the chosen mudlib repository.
+- [Start](https://www.fluffos.info/start/): Human twin for picking a mudlib, building FluffOS, and booting.
+- [MudOS, LPMUD & LPC Glossary](https://www.fluffos.info/lpmud/): Terminology and relationship between MudOS, LPMUD, LPC, and FluffOS.
+- [Driver Comparison & MudOS Migration](https://www.fluffos.info/mudos-migration/): FluffOS vs MudOS, LDMud, and DGD, plus migration checklist.
+- [LPC Dev Environment](https://www.fluffos.info/lpc/dev-environment/): Editor, LSP, and tooling setup.
+- [Ecosystem](https://www.fluffos.info/ecosystem/): Overview of tools, libraries, and active projects.
+- [Build from Source](https://www.fluffos.info/build/): Native driver compilation instructions.
+- [Troubleshooting](https://www.fluffos.info/bug/): Common crash, compile, and boot debugging steps.
 
 ## Example mudlibs (user must pick)
 
-English:
-- https://github.com/fluffos/dead-souls
-- https://github.com/limalib/lima
-- https://github.com/fluffos/lima
-- https://github.com/fluffos/nightmare3
-
-Chinese snapshots:
-- https://github.com/fluffos/nt7
-- https://github.com/fluffos/xkx100
-- https://github.com/fluffos/sanguozhi
-
-Full English & Chinese collection (285+ browser-playable; pick a slug under libs/):
-- https://github.com/fluffos/mudlibs
-- https://mudlibs.fluffos.info/
+- [Dead Souls (English)](https://github.com/fluffos/dead-souls): Classic English mudlib fork.
+- [Lima (upstream)](https://github.com/limalib/lima): Maintained English LIMA mudlib.
+- [Lima (FluffOS mirror)](https://github.com/fluffos/lima): FluffOS org Lima repository.
+- [Nightmare 3 (English)](https://github.com/fluffos/nightmare3): Classic English Nightmare III mudlib.
+- [NT7 (Chinese)](https://github.com/fluffos/nt7): Chinese NT7 snapshot.
+- [XKX100 (Chinese)](https://github.com/fluffos/xkx100): Chinese Xia Ke Xing 100 snapshot.
+- [Sanguozhi (Chinese)](https://github.com/fluffos/sanguozhi): Chinese Three Kingdoms snapshot.
+- [fluffos/mudlibs](https://github.com/fluffos/mudlibs): Full English & Chinese collection (285+ browser-playable; pick a slug under `libs/`).
+- [Mudlib Museum](https://mudlibs.fluffos.info/): Play 285+ English & Chinese mudlibs in the browser via FluffOS WebAssembly.
 
 ## Language and concepts
 
-- https://www.fluffos.info/lpc/
-- https://www.fluffos.info/lpc/source-files/
-- https://www.fluffos.info/lpc/constructs/foreach/
-- https://www.fluffos.info/lpc/constructs/async/
-- https://www.fluffos.info/concepts/general/async/
-- https://www.fluffos.info/concepts/general/objects/
-- https://www.fluffos.info/concepts/general/hot_reload/
-- https://www.fluffos.info/concepts/general/debugger/
-- https://www.fluffos.info/concepts/general/websocket/
-- https://www.fluffos.info/concepts/general/tls/
+- [LPC Language Reference](https://www.fluffos.info/lpc/): Core LPC syntax and semantics.
+- [Source Files](https://www.fluffos.info/lpc/source-files/): `.lpc` / `.c` layout and inheritance rules.
+- [foreach](https://www.fluffos.info/lpc/constructs/foreach/): Loop construct reference.
+- [async](https://www.fluffos.info/lpc/constructs/async/): Asynchronous LPC language syntax.
+- [Async Concepts](https://www.fluffos.info/concepts/general/async/): Non-blocking I/O and callbacks.
+- [Objects](https://www.fluffos.info/concepts/general/objects/): Blueprint, clone, and lifecycle model.
+- [Hot Reload](https://www.fluffos.info/concepts/general/hot_reload/): In-place `recompile_object()` updates.
+- [Debugger](https://www.fluffos.info/concepts/general/debugger/): DAP debugger setup and usage.
+- [WebSocket](https://www.fluffos.info/concepts/general/websocket/): Native WebSocket transport support.
+- [TLS](https://www.fluffos.info/concepts/general/tls/): Native TLS transport support.
 
 ## Reference
 
-- https://www.fluffos.info/efun/
-- https://www.fluffos.info/apply/
-- https://www.fluffos.info/stdlib/
-- https://www.fluffos.info/driver/config/
-- https://www.fluffos.info/cli/driver/
-- https://www.fluffos.info/cli/lpcshell/
-- https://www.fluffos.info/cli/lpcdbg/
-- https://www.fluffos.info/driver/wasm/
-- https://www.fluffos.info/build-wasm/
-- https://www.fluffos.info/license/
-
-## Source of truth (driver repo)
-
-- src/packages/*/*.spec — efun signatures
-- src/vm/internal/applies — apply names
-- src/base/internal/rc.cc — config keys
-- AGENTS.md — C++ / driver-contributor contract
-- testsuite/ — driver LPC suite only
+- [Efuns](https://www.fluffos.info/efun/): External function reference (source of truth: `src/packages/*/*.spec`).
+- [Applies](https://www.fluffos.info/apply/): Driver callbacks (source of truth: `src/vm/internal/applies`).
+- [Stdlib](https://www.fluffos.info/stdlib/): Standard library docs.
+- [Driver Config](https://www.fluffos.info/driver/config/): Runtime configuration keys (source of truth: `src/base/internal/rc.cc`).
+- [driver CLI](https://www.fluffos.info/cli/driver/): Native driver CLI options.
+- [lpcshell CLI](https://www.fluffos.info/cli/lpcshell/): Standalone LPC shell.
+- [lpcdbg CLI](https://www.fluffos.info/cli/lpcdbg/): Standalone C++17 CLI/TUI DAP debugger.
+- [WASM Driver](https://www.fluffos.info/driver/wasm/): Running FluffOS in WebAssembly.
+- [Build WASM](https://www.fluffos.info/build-wasm/): Building the WebAssembly driver target.
+- [License](https://www.fluffos.info/license/): FluffOS licensing terms.
 
 ## Other fluffos/* repositories
 
-- https://github.com/fluffos/fluffos
-- https://github.com/fluffos/fluffos-vscode
-- https://github.com/fluffos/dead-souls
-- https://github.com/fluffos/lima
-- https://github.com/fluffos/nightmare3
-- https://github.com/fluffos/nt7
-- https://github.com/fluffos/xkx100
-- https://github.com/fluffos/sanguozhi
-- https://github.com/fluffos/mudlibs
-- https://github.com/fluffos/lpc-test
-- https://github.com/fluffos/gbk2utf8
-- https://github.com/fluffos/imud
-- https://github.com/fluffos/libtelnet
-- https://github.com/fluffos/widecharwidth
+- [fluffos/fluffos](https://github.com/fluffos/fluffos): Core C++ driver (`AGENTS.md` for contributors; `testsuite/` for driver tests only).
+- [fluffos/fluffos-vscode](https://github.com/fluffos/fluffos-vscode): VS Code extension and LSP tooling.
+- [fluffos/lpc-test](https://github.com/fluffos/lpc-test): LPC testing toolkit.
+- [fluffos/gbk2utf8](https://github.com/fluffos/gbk2utf8): Encoding conversion helper for legacy mudlibs.
+- [fluffos/imud](https://github.com/fluffos/imud): Intermud tooling.
+- [fluffos/libtelnet](https://github.com/fluffos/libtelnet): Telnet protocol library.
+- [fluffos/widecharwidth](https://github.com/fluffos/widecharwidth): CJK/Unicode display-width library.
 
-## Community
+## Optional
 
-- https://discord.gg/E5ycwE8NCc
-- https://github.com/fluffos/fluffos/releases
+- [Discord](https://discord.gg/E5ycwE8NCc): FluffOS community chat.
+- [Releases](https://github.com/fluffos/fluffos/releases): Prebuilt driver binaries and changelogs.
