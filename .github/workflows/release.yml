@@ -187,6 +187,7 @@ jobs:
       - name: Setup MSYS2
         uses: msys2/setup-msys2@v2
         with:
+          msystem: UCRT64
           update: true
 
       - uses: actions/checkout@v4
@@ -372,7 +373,7 @@ jobs:
 
           ### Binary Distributions
           - **Windows x86_64**: \`fluffos-${VERSION}-windows-x86_64.zip\`
-            - Built with MSYS2/MinGW64
+            - Built with MSYS2/UCRT64
             - Complete distribution with all tools and libraries
             - SQLite support enabled
 

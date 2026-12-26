@@ -15,7 +15,7 @@ import TabItem from '@theme/TabItem';
 ## Supported Environment
 
 The best platforms to build FluffOS are Ubuntu 22.04+ (including WSL), the latest macOS (both Intel
-and Apple Silicon), and Windows on MSYS2/MINGW64. A WebAssembly cross-build is also supported — see
+and Apple Silicon), and Windows on MSYS2/UCRT64. A WebAssembly cross-build is also supported — see
 [Build for WebAssembly](/build-wasm).
 
 **Compilers**: FluffOS uses C++17 and C11, which requires at least GCC 7+ or LLVM clang 4+.
@@ -26,7 +26,7 @@ and Apple Silicon), and Windows on MSYS2/MINGW64. A WebAssembly cross-build is a
 |----------|-----------|-------------|
 | Ubuntu 24.04 | GCC and Clang (plus Clang + sanitizers) | Debug / RelWithDebInfo |
 | macOS 14 (Apple Silicon) | Clang | Debug / RelWithDebInfo |
-| Windows (MSYS2/MINGW64) | GCC | Debug / RelWithDebInfo |
+| Windows (MSYS2/UCRT64) | GCC | Debug / RelWithDebInfo |
 | Alpine Linux | GCC, static linking | Docker image builds |
 
 **System library requirements** (must install):
@@ -155,7 +155,7 @@ If you encounter issues, check the latest CI configuration in
 </TabItem>
 <TabItem value="windows" label="Windows (MSYS2)">
 
-**Supported environment**: Windows 10+ with MSYS2/MINGW64. The binary produced can run on Windows 7+.
+**Supported environment**: Windows 10+ with MSYS2/UCRT64. The binary produced can run on Windows 7+.
 
 :::info
 The FluffOS LPC VM is always 64-bit! You can't use more than 4GB memory in 32-bit builds.
@@ -184,28 +184,28 @@ nothing left to upgrade.
 
 ```shell
 pacman --noconfirm -S --needed \
-  git mingw-w64-x86_64-toolchain mingw-w64-x86_64-cmake \
-  mingw-w64-x86_64-zlib mingw-w64-x86_64-pcre2 \
-  mingw-w64-x86_64-icu mingw-w64-x86_64-sqlite3 \
-  mingw-w64-x86_64-gtest \
-  mingw-w64-x86_64-pkgconf mingw-w64-x86_64-libffi \
+  git mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-cmake \
+  mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-pcre2 \
+  mingw-w64-ucrt-x86_64-icu mingw-w64-ucrt-x86_64-sqlite3 \
+  mingw-w64-ucrt-x86_64-gtest \
+  mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-libffi \
   bison make
 ```
 
 **Optional**: for MySQL/MariaDB support:
 
 ```shell
-pacman -S mingw-w64-x86_64-libmariadbclient
+pacman -S mingw-w64-ucrt-x86_64-libmariadbclient
 ```
 
 :::warning[Critical]
-After installation, close the MSYS2 window and open **MINGW64.exe** instead! All build commands
-must run in the MINGW64 shell.
+After installation, close the MSYS2 window and open **UCRT64.exe** instead! All build commands
+must run in the UCRT64 shell.
 :::
 
 ### Build
 
-In the **MINGW64** shell:
+In the **UCRT64** shell:
 
 ```shell
 git clone https://github.com/fluffos/fluffos.git
@@ -370,7 +370,7 @@ cd ../testsuite
 ### Continuous integration
 
 FluffOS uses GitHub Actions for automated testing on every push and pull request — Ubuntu (GCC and
-Clang), Ubuntu with sanitizers, macOS (Apple Silicon), Windows (MSYS2/MINGW64), and a WebAssembly
+Clang), Ubuntu with sanitizers, macOS (Apple Silicon), Windows (MSYS2/UCRT64), and a WebAssembly
 job that runs the LPC testsuite inside the wasm driver under node. All CI workflows run both unit
 tests and the LPC testsuite; CodeQL and Coverity Scan provide static analysis. See
 `.github/workflows/` for the exact configuration.
