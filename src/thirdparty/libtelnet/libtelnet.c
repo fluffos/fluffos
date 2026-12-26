@@ -850,6 +850,12 @@ static int _subnegotiate(telnet_t *telnet) {
 	 */
 	case TELNET_TELOPT_COMPRESS2:
 		if (telnet->sb_telopt == TELNET_TELOPT_COMPRESS2) {
+			if (!(telnet->flags & TELNET_FLAG_PROXY) &&
+					Q_HIM(_get_rfc1143(telnet, TELNET_TELOPT_COMPRESS2)) != Q_YES) {
+				_error(telnet, __LINE__, __func__, TELNET_EPROTOCOL, 0,
+						"received unnegotiated COMPRESS2 subnegotiation");
+				return 0;
+			}
 			if (_init_zlib(telnet, 0, 1) != TELNET_EOK)
 				return 0;
 
@@ -1182,6 +1188,12 @@ void telnet_recv(telnet_t *telnet, const char *buffer,
 	/* if we have an inflate (decompression) zlib stream, use it */
 	if (telnet->z != 0 && !(telnet->flags & TELNET_PFLAG_DEFLATE)) {
 		char inflate_buffer[1024];
+		const size_t max_hard_out = 256 * 1024;
+		const size_t max_ratio_out =
+				(size > max_hard_out / 16)
+						? max_hard_out
+						: (size * 16 < 4096 ? 4096 : size * 16);
+		size_t total_out = 0;
 		int rs;
 
 		/* initialize zlib state */
@@ -1198,10 +1210,17 @@ void telnet_recv(telnet_t *telnet, const char *buffer,
 			rs = inflate(telnet->z, Z_SYNC_FLUSH);
 
 			/* process the decompressed bytes on success */
-			if (rs == Z_OK || rs == Z_STREAM_END)
-				_process(telnet, inflate_buffer, sizeof(inflate_buffer) -
-						telnet->z->avail_out);
-			else
+			if (rs == Z_OK || rs == Z_STREAM_END) {
+				size_t produced = sizeof(inflate_buffer) - telnet->z->avail_out;
+				if (produced > max_ratio_out - total_out) {
+					_error(telnet, __LINE__, __func__, TELNET_ECOMPRESS, 1,
+							"inflate() output limit exceeded");
+					rs = Z_DATA_ERROR;
+				} else {
+					total_out += produced;
+					_process(telnet, inflate_buffer, produced);
+				}
+			} else
 				_error(telnet, __LINE__, __func__, TELNET_ECOMPRESS, 1,
 						"inflate() failed: %s", zError(rs));
 
