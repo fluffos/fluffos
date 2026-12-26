@@ -308,3 +308,19 @@ TEST_F(LPCStringBuilderTest, ReserveTailAndCommitWriteInPlace) {
   sb.commit(got);
   EXPECT_EQ("abcdexxx", sb.view());
 }
+
+TEST_F(LPCStringBuilderTest, ReserveTailDoesNotExceedRequestWhenDoublingHitsMaxLength) {
+  CONFIG_INT(__MAX_STRING_LENGTH__) = 20;
+  LPCStringBuilder sb;
+  sb.append("0123456789ab");  // MSTR_SIZE == 12, size_ == 12
+
+  int got = 0;
+  char* p = sb.reserve_tail(2, &got);  // (12 + 2) * 2 = 28 > 20, 8 bytes remain
+  ASSERT_EQ(2, got);
+  memcpy(p, "cd", 2);
+  sb.commit(2);
+  EXPECT_EQ("0123456789abcd", sb.view());
+
+  p = sb.reserve_tail(10, &got);  // only 6 bytes remain
+  EXPECT_EQ(6, got);
+}

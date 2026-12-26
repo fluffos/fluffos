@@ -48,17 +48,18 @@ int LPCStringBuilder::extend(int want) {
 
   if (buffer_) {
     int limit = MSTR_SIZE(buffer_);
-    if (size_ + l > limit) {
+    if (l > limit - size_) {
       if (size_ == max_string_length) {
         return 0; /* TRUNCATED */
       }
       /* assume it's going to grow some more */
-      limit = (size_ + l) * 2;
-      if (limit > max_string_length) {
+      int const remaining = max_string_length - size_;
+      if (l >= remaining || size_ + l > max_string_length / 2) {
         limit = max_string_length;
         buffer_ = extend_string(buffer_, limit);
-        return limit - size_;
+        return l < remaining ? l : remaining;
       }
+      limit = (size_ + l) * 2;
       buffer_ = extend_string(buffer_, limit);
     }
   } else {
