@@ -4317,13 +4317,14 @@ public:
     SetUnhandledExceptionFilter(crash_handler);
 
     signal(SIGABRT, signal_handler);
-#if defined(_MSC_VER)
-    // FluffOS local patch: only call this under the real MSVC runtime.
-    // On MinGW the symbol lives in msvcr80+.dll, not msvcrt.dll; upstream
-    // works around that by linking msvcr90 (msvcr90d in Debug), but those
-    // DLLs only exist on machines with Visual Studio / the VC2008 redist,
+#if defined(_MSC_VER) || defined(_UCRT)
+    // FluffOS local patch: only call this under MSVC or UCRT.
+    // On legacy MinGW/msvcrt the symbol lives in msvcr80+.dll, not msvcrt.dll;
+    // upstream works around that by linking msvcr90 (msvcr90d in Debug), but
+    // those DLLs only exist on machines with Visual Studio / the VC2008 redist,
     // so the produced binaries die at load with STATUS_DLL_NOT_FOUND.
-    // Skipping the call merely leaves the default abort() dialog behavior.
+    // UCRT exports _set_abort_behavior directly, avoiding the modal abort()
+    // dialog that hangs headless runners.
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
 

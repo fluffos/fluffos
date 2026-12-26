@@ -8,7 +8,11 @@ for /f "tokens=2*" %%a in ('reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVe
 if not defined MSYS2_ROOT (
     for %%d in (C:\msys64 C:\msys2 D:\msys64 E:\msys64 "%USERPROFILE%\msys64" "%LOCALAPPDATA%\msys64") do (
         if not defined MSYS2_ROOT (
-            if exist "%%~d\mingw64\bin\gcc.exe" set MSYS2_ROOT=%%~d
+            if exist "%%~d\ucrt64\bin\gcc.exe" (
+                set MSYS2_ROOT=%%~d
+            ) else if exist "%%~d\mingw64\bin\gcc.exe" (
+                set MSYS2_ROOT=%%~d
+            )
         )
     )
 )
@@ -21,7 +25,11 @@ if not defined MSYS2_ROOT (
 )
 
 @echo Using MSYS2: %MSYS2_ROOT%
-set PATH=%MSYS2_ROOT%\mingw64\bin;%MSYS2_ROOT%\usr\bin;%PATH%
+if exist "%MSYS2_ROOT%\ucrt64\bin\gcc.exe" (
+    set PATH=%MSYS2_ROOT%\ucrt64\bin;%MSYS2_ROOT%\usr\bin;%PATH%
+) else (
+    set PATH=%MSYS2_ROOT%\mingw64\bin;%MSYS2_ROOT%\usr\bin;%PATH%
+)
 :: Export MSYS2_ROOT so the editor inherits it for terminal profile in settings.json
 setx MSYS2_ROOT "%MSYS2_ROOT%" >nul 2>&1
 

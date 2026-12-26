@@ -1,6 +1,6 @@
 name: Build FluffOS (Windows / MSYS2)
 description: >-
-  Install MSYS2/MinGW64 dependencies, configure, build and test the Windows
+  Install MSYS2/UCRT64 dependencies, configure, build and test the Windows
   driver. Shared by the CI `windows` job and the release `build-windows` job
   so the two can't drift. The caller must run msys2/setup-msys2 first and
   default its shell to `msys2 {0}`. Leaves the installed tree in build/bin/
@@ -25,15 +25,14 @@ runs:
   steps:
     - name: Install dependencies (MSYS2)
       shell: 'msys2 {0}'
-      # No jemalloc: MSYS2 ships it only for the clang64/clangarm64/ucrt64
-      # environments now, not mingw64, so the build uses the system allocator
-      # (-DUSE_JEMALLOC=OFF below).
+      # Keep system allocator (-DUSE_JEMALLOC=OFF below) to match the existing
+      # Windows configuration.
       run: |
         pacman --noconfirm -S --needed \
-          mingw-w64-x86_64-toolchain mingw-w64-x86_64-cmake mingw-w64-x86_64-zlib \
-          mingw-w64-x86_64-pcre2 mingw-w64-x86_64-icu mingw-w64-x86_64-sqlite3 \
-          mingw-w64-x86_64-gtest \
-          mingw-w64-x86_64-pkgconf mingw-w64-x86_64-libffi \
+          mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-zlib \
+          mingw-w64-ucrt-x86_64-pcre2 mingw-w64-ucrt-x86_64-icu mingw-w64-ucrt-x86_64-sqlite3 \
+          mingw-w64-ucrt-x86_64-gtest \
+          mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-libffi \
           bison make ${{ inputs.extra-packages }}
 
     - name: Configure & build
