@@ -1283,6 +1283,11 @@ static void push_arena_string(ScratchString& s, int kind, void* yyscanner) {
 }
 
 std::pair<char*, size_t> scratch_slurp_fd_prepared(int fd) {
+  if (fd < 0) {
+    // On Windows UCRT, passing an invalid fd to _fstat/_read invokes the CRT
+    // invalid-parameter handler instead of returning -1 / EBADF.
+    return {nullptr, 0};
+  }
   struct stat st{};
   size_t hint = (fstat(fd, &st) == 0 && st.st_size > 0) ? static_cast<size_t>(st.st_size) : 8192;
   char* base = static_cast<char*>(scratch_raw_allocate(hint + 3, 1));
