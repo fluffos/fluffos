@@ -72,7 +72,7 @@ static const telnet_telopt_t my_telopts[] = {{TELNET_TELOPT_TM, TELNET_WILL, TEL
                                              {TELNET_TELOPT_ECHO, TELNET_WILL, TELNET_DO},
                                              {TELNET_TELOPT_TTYPE, TELNET_WONT, TELNET_DO},
                                              {TELNET_TELOPT_NEW_ENVIRON, TELNET_WONT, TELNET_DO},
-                                             {TELNET_TELOPT_COMPRESS2, TELNET_WILL, TELNET_DO},
+                                             {TELNET_TELOPT_COMPRESS2, TELNET_WILL, TELNET_DONT},
                                              {TELNET_TELOPT_ZMP, TELNET_WILL, TELNET_DO},
                                              {TELNET_TELOPT_MSSP, TELNET_WILL, TELNET_DO},
                                              {TELNET_TELOPT_GMCP, TELNET_WILL, TELNET_DO},
