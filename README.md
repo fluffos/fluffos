@@ -132,7 +132,7 @@ FluffOS supports multiple target platforms. Choose the one that matches your dep
 
 > [!TIP]
 > On a **Windows host**, you have two choices:
-> - Build a **Windows-native** binary → use the [MSYS2 / MinGW64](#building-for-windows-msys2) workflow.
+> - Build a **Windows-native** binary → use the [MSYS2 / UCRT64](#building-for-windows-msys2) workflow.
 > - Build a **Linux-native** binary → use the [WSL](#building-for-linux-via-wsl) workflow.
 
 ---
@@ -181,16 +181,16 @@ make -j$(nproc) install
 
 ### Building for Windows (MSYS2)
 
-To build a **Windows-native** FluffOS binary, you must use the **MSYS2 / MinGW64** environment.
+To build a **Windows-native** FluffOS binary, you must use the **MSYS2 / UCRT64** environment.
 
-**1. Install dependencies (from a MINGW64 shell):**
+**1. Install dependencies (from a UCRT64 shell):**
 ```bash
 pacman --noconfirm -S --needed \
-  git mingw-w64-x86_64-toolchain mingw-w64-x86_64-cmake \
-  mingw-w64-x86_64-zlib mingw-w64-x86_64-pcre2 \
-  mingw-w64-x86_64-icu mingw-w64-x86_64-sqlite3 \
-  mingw-w64-x86_64-gtest \
-  mingw-w64-x86_64-pkgconf mingw-w64-x86_64-libffi \
+  git mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-cmake \
+  mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-pcre2 \
+  mingw-w64-ucrt-x86_64-icu mingw-w64-ucrt-x86_64-sqlite3 \
+  mingw-w64-ucrt-x86_64-gtest \
+  mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-libffi \
   bison make
 ```
 
@@ -201,7 +201,7 @@ cmake -G "MSYS Makefiles" -DMARCH_NATIVE=OFF -DUSE_JEMALLOC=OFF -DPACKAGE_CRYPTO
 make -j$(nproc) install
 ```
 
-**Editor setup:** The `open-editor-msys2.bat` script (in the project root) auto-detects your MSYS2 installation, sets `MSYS2_ROOT`, prepends MinGW64 to `PATH`, and launches your choice of **Antigravity IDE** or **VS Code** with the correct environment. Simply double-click it from the project root.
+**Editor setup:** The `open-editor-msys2.bat` script (in the project root) auto-detects your MSYS2 installation, sets `MSYS2_ROOT`, prepends UCRT64 to `PATH`, and launches your choice of **Antigravity IDE** or **VS Code** with the correct environment. Simply double-click it from the project root.
 
 ---
 
