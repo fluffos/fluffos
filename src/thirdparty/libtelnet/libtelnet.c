@@ -219,11 +219,11 @@ static void _send(telnet_t *telnet, const char *buffer,
 		while (telnet->z->avail_in > 0 || telnet->z->avail_out == 0) {
 			/* compress */
 			if ((rs = deflate(telnet->z, Z_SYNC_FLUSH)) != Z_OK) {
-				_error(telnet, __LINE__, __func__, TELNET_ECOMPRESS, 1,
-						"deflate() failed: %s", zError(rs));
 				deflateEnd(telnet->z);
 				free(telnet->z);
 				telnet->z = 0;
+				_error(telnet, __LINE__, __func__, TELNET_ECOMPRESS, 1,
+						"deflate() failed: %s", zError(rs));
 				break;
 			}
 
@@ -852,7 +852,7 @@ static int _subnegotiate(telnet_t *telnet) {
 		if (telnet->sb_telopt == TELNET_TELOPT_COMPRESS2) {
 			if (!(telnet->flags & TELNET_FLAG_PROXY) &&
 					Q_HIM(_get_rfc1143(telnet, TELNET_TELOPT_COMPRESS2)) != Q_YES) {
-				_error(telnet, __LINE__, __func__, TELNET_EPROTOCOL, 0,
+				_error(telnet, __LINE__, __func__, TELNET_EPROTOCOL, 1,
 						"received unnegotiated COMPRESS2 subnegotiation");
 				return 0;
 			}
