@@ -1301,6 +1301,7 @@ namespace {
 
 interactive_t* fabricate_interactive(object_t* ob) {
   interactive_t* ip = user_add();  // zeroed; transport/telnet/trans all null
+  ip->phase = ConnPhase::Attached;
   ip->ob = ob;
   ip->prompt = "> ";
   ob->interactive = ip;
@@ -1733,26 +1734,30 @@ TEST_F(DriverTest, TelnetDontTurnsOptionOff) {
   CONFIG_INT(__RC_ENABLE_GMCP__) = saved;
 }
 
-// The PEER starting compression (SB COMPRESS2, which any client can send)
-// does not mark the driver's own output as compressed.
+// The PEER starting compression (negotiated WILL + SB COMPRESS2) does not
+// mark the driver's own output as compressed.
 TEST_F(DriverTest, TelnetPeerCompressionIsNotOurs) {
   WithTelnetUser(
       "telnet_peer_compress", [] {},
-      [](interactive_t* ip, TransportLog&) {
-        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kSB, kCOMPRESS2, kIAC, kSE}); });
+      [](interactive_t* ip, TransportLog& log) {
+        RunGuarded([&] {
+          FeedTelnet(ip, std::string{kIAC, kWILL, kCOMPRESS2, kIAC, kSB, kCOMPRESS2, kIAC, kSE});
+        });
+        EXPECT_FALSE(log.closed);
         EXPECT_FALSE(ip->iflags & USING_COMPRESS);
       });
 }
 
-// FluffOS refuses client-to-server MCCP2: WILL COMPRESS2 is answered DONT.
-TEST_F(DriverTest, TelnetRejectsClientWillCompress2) {
+// FluffOS still allows client-to-server MCCP2 when properly negotiated.
+TEST_F(DriverTest, TelnetAllowsClientWillCompress2) {
   WithTelnetUser(
-      "telnet_reject_will_compress2", [] {},
+      "telnet_allow_will_compress2", [] {},
       [](interactive_t* ip, TransportLog& log) {
         log.written.clear();
         RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kWILL, kCOMPRESS2}); });
+        EXPECT_FALSE(log.closed);
         EXPECT_FALSE(ip->iflags & USING_COMPRESS);
-        EXPECT_NE(log.written.find(std::string{kIAC, kDONT, kCOMPRESS2}), std::string::npos);
+        EXPECT_NE(log.written.find(std::string{kIAC, kDO, kCOMPRESS2}), std::string::npos);
       });
 }
 
@@ -1770,11 +1775,11 @@ TEST_F(DriverTest, TelnetOutboundCompress2StillWorks) {
 }
 
 #ifdef HAVE_ZLIB
-// Unnegotiated SB COMPRESS2 followed by zlib data must not inflate or deliver input.
+// Unnegotiated SB COMPRESS2 followed by zlib data must disconnect immediately.
 TEST_F(DriverTest, TelnetRejectsUnnegotiatedCompress2Bomb) {
   WithTelnetUser(
       "telnet_unneg_compress2_bomb", [] {},
-      [](interactive_t* ip, TransportLog&) {
+      [](interactive_t* ip, TransportLog& log) {
         std::string plain = "ping\n";
         plain.append(64 * 1024, 'A');
         uLongf comp_len = compressBound(plain.size());
@@ -1788,9 +1793,50 @@ TEST_F(DriverTest, TelnetRejectsUnnegotiatedCompress2Bomb) {
         std::string frame = std::string{kIAC, kSB, kCOMPRESS2, kIAC, kSE} + comp;
         RunGuarded([&] { FeedTelnet(ip, frame); });
 
+        // conn_close(ip) frees ip when comm_telnet_received's scope exits.
+        EXPECT_TRUE(log.closed);
+        EXPECT_TRUE(users().empty());
+      });
+}
+
+// Negotiated client-to-server COMPRESS2 delivers normal input, and
+// auto-disconnects the client when inflated output exceeds the safeguard cap.
+TEST_F(DriverTest, TelnetClientCompress2WorksAndAutoDisconnectsOnBomb) {
+  WithTelnetUser(
+      "telnet_client_compress2_bomb", [] {},
+      [](interactive_t* ip, TransportLog& log) {
+        log.written.clear();
+        RunGuarded([&] { FeedTelnet(ip, std::string{kIAC, kWILL, kCOMPRESS2}); });
+        ASSERT_FALSE(log.closed);
+        EXPECT_NE(log.written.find(std::string{kIAC, kDO, kCOMPRESS2}), std::string::npos);
+
+        z_stream zs{};
+        ASSERT_EQ(deflateInit(&zs, Z_BEST_COMPRESSION), Z_OK);
+        auto compress_chunk = [&](const std::string& in) {
+          std::string out(deflateBound(&zs, in.size()) + 64, '\0');
+          zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data()));
+          zs.avail_in = static_cast<uInt>(in.size());
+          zs.next_out = reinterpret_cast<Bytef*>(out.data());
+          zs.avail_out = static_cast<uInt>(out.size());
+          EXPECT_EQ(deflate(&zs, Z_SYNC_FLUSH), Z_OK);
+          out.resize(out.size() - zs.avail_out);
+          return out;
+        };
+
+        std::string start_and_ping =
+            std::string{kIAC, kSB, kCOMPRESS2, kIAC, kSE} + compress_chunk("ping\n");
+        RunGuarded([&] { FeedTelnet(ip, start_and_ping); });
+        ASSERT_FALSE(log.closed);
         EXPECT_FALSE(ip->iflags & USING_COMPRESS);
-        std::string received(ip->text, ip->text_end);
-        EXPECT_EQ(received.find("ping"), std::string::npos);
+        EXPECT_NE(std::string(ip->text, ip->text_end).find("ping\n"), std::string::npos);
+
+        std::string bomb_comp = compress_chunk(std::string(1024 * 1024, '\0'));
+        deflateEnd(&zs);
+
+        RunGuarded([&] { FeedTelnet(ip, bomb_comp); });
+        // conn_close(ip) frees ip when comm_telnet_received's scope exits.
+        EXPECT_TRUE(log.closed);
+        EXPECT_TRUE(users().empty());
       });
 }
 

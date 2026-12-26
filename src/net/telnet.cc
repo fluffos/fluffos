@@ -72,7 +72,7 @@ static const telnet_telopt_t my_telopts[] = {{TELNET_TELOPT_TM, TELNET_WILL, TEL
                                              {TELNET_TELOPT_ECHO, TELNET_WILL, TELNET_DO},
                                              {TELNET_TELOPT_TTYPE, TELNET_WONT, TELNET_DO},
                                              {TELNET_TELOPT_NEW_ENVIRON, TELNET_WONT, TELNET_DO},
-                                             {TELNET_TELOPT_COMPRESS2, TELNET_WILL, TELNET_DONT},
+                                             {TELNET_TELOPT_COMPRESS2, TELNET_WILL, TELNET_DO},
                                              {TELNET_TELOPT_ZMP, TELNET_WILL, TELNET_DO},
                                              {TELNET_TELOPT_MSSP, TELNET_WILL, TELNET_DO},
                                              {TELNET_TELOPT_GMCP, TELNET_WILL, TELNET_DO},
@@ -714,7 +714,7 @@ void telnet_event_handler(telnet_t* telnet, telnet_event_t* ev, void* user_data)
       break;
     case TELNET_EV_ERROR:
       debug(telnet, "TELNET_EV_ERROR: %s. \n", ev->error.msg);
-      // fatal_error("TELNET error: %s", event->error.msg);
+      conn_close(ip);
       break;
     default:
       debug(telnet, "unhandled event: %d", ev->type);
