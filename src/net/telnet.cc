@@ -714,7 +714,7 @@ void telnet_event_handler(telnet_t* telnet, telnet_event_t* ev, void* user_data)
       break;
     case TELNET_EV_ERROR:
       debug(telnet, "TELNET_EV_ERROR: %s. \n", ev->error.msg);
-      // fatal_error("TELNET error: %s", event->error.msg);
+      conn_close(ip);
       break;
     default:
       debug(telnet, "unhandled event: %d", ev->type);
