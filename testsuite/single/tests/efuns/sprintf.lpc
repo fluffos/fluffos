@@ -338,4 +338,20 @@ TEXT;
     ASSERT_EQ(200000, strlen(o));
     ASSERT_EQ(-1, strsrch(o, "          "));
   }
+
+  // https://github.com/fluffos/fluffos/issues/1557 -- explicit precision of 0
+  // must not be treated as "no precision given".
+  ASSERT_EQ("3", sprintf("%.0f", 2.6));
+  ASSERT_EQ("    3", sprintf("%5.0f", 2.6));
+  ASSERT_EQ("2", sprintf("%.0f", 2.4));
+  ASSERT_EQ("2.6", sprintf("%.1f", 2.6));
+  ASSERT_EQ("3", sprintf("%.*f", 0, 2.6));
+  ASSERT_EQ("3", sprintf("%.0g", 2.6));
+  ASSERT_EQ("", sprintf("%.0d", 0));
+  ASSERT_EQ("42", sprintf("%.0d", 42));
+  ASSERT_EQ("", sprintf("%.0x", 0));
+  ASSERT_EQ("ff", sprintf("%.0x", 255));
+  ASSERT_EQ("", sprintf("%.0s", "hello"));
+  ASSERT_EQ("     ", sprintf("%5.0s", "hello"));
+  ASSERT_EQ("", sprintf("%.*s", 0, "hello"));
 }
