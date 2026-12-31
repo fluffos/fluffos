@@ -202,6 +202,23 @@ static int clamp_star_arg(LPC_INT v) {
   return static_cast<int>(v);
 }
 
+/* Parse a non-negative literal width/precision from s[*fpos..], saturating
+ * at INT_MAX instead of wrapping 32-bit int. Advances *fpos to the first
+ * non-digit character. */
+static int parse_saturated_uint(const char* s, unsigned int* fpos) {
+  constexpr int kMax = std::numeric_limits<int>::max();
+  int val = 0;
+  for (; (s[*fpos] >= '0') && (s[*fpos] <= '9'); (*fpos)++) {
+    int const digit = s[*fpos] - '0';
+    if (val > (kMax - digit) / 10) {
+      val = kMax;
+    } else {
+      val = val * 10 + digit;
+    }
+  }
+  return val;
+}
+
 static void add_justified(const char* str, int swidth, int slen, pad_info_t* pad, int fs,
                           format_info finfo, short int trailing);
 static int add_column(cst** column, int trailing);
@@ -943,13 +960,7 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
               GET_NEXT_ARG;
               continue;
             }
-            pres = format_str[fpos] - '0';
-            for (fpos++; (format_str[fpos] >= '0') && (format_str[fpos] <= '9'); fpos++) {
-              pres = pres * 10 + format_str[fpos] - '0';
-            }
-            if (pres < 0) {
-              pres = 0;
-            }
+            pres = parse_saturated_uint(format_str, &fpos);
           } else { /* then is fs (and maybe pres) */
             if ((format_str[fpos] == '0') &&
                 (((format_str[fpos + 1] >= '1') && (format_str[fpos + 1] <= '9')) ||
@@ -957,29 +968,23 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
               pad.what = "0";
               pad.len = 1;
               pad.width = 1;
-            } else {
-              if (format_str[fpos] == '*') {
-                if (carg->type != T_NUMBER) {
-                  SPRINTF_ERROR(ERR_INVALID_STAR);
-                }
-                fs = clamp_star_arg(carg->u.number);
-                if (fs < 0) {
-                  fs = 0;
-                }
-                if (pres == -2) {
-                  pres = fs; /* colon */
-                }
-                GET_NEXT_ARG;
-                continue;
+              fpos++;
+            }
+            if (format_str[fpos] == '*') {
+              if (carg->type != T_NUMBER) {
+                SPRINTF_ERROR(ERR_INVALID_STAR);
               }
-              fs = format_str[fpos] - '0';
+              fs = clamp_star_arg(carg->u.number);
+              if (fs < 0) {
+                fs = 0;
+              }
+              if (pres == -2) {
+                pres = fs; /* colon */
+              }
+              GET_NEXT_ARG;
+              continue;
             }
-            for (fpos++; (format_str[fpos] >= '0') && (format_str[fpos] <= '9'); fpos++) {
-              fs = fs * 10 + format_str[fpos] - '0';
-            }
-            if (fs < 0) {
-              fs = 0;
-            }
+            fs = parse_saturated_uint(format_str, &fpos);
             if (pres == -2) { /* colon */
               pres = fs;
             }
@@ -1198,11 +1203,12 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
               max_width = 0;
               n = 1;
 
+              int tab_pres = pres;
               p2 = p1 = TABLE;
               // calculate number of items, also find out max width for each column.
               while (*p1) {
                 if (*p1 == '\n') {
-                  if (!pres) {
+                  if (!tab_pres) {
                     auto new_max_width = u8_width(p2, p1 - p2);
                     if (new_max_width > max_width) {
                       max_width = new_max_width;
@@ -1217,17 +1223,17 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
                 }
               }
               /* the null terminated word */
-              if (!pres) {
+              if (!tab_pres) {
                 auto new_max_width = u8_width(p2, p1 - p2);
                 if (new_max_width > max_width) {
                   max_width = new_max_width;
                 }
               }
-              if (!pres) {
-                pres = fs / (max_width + 2); /* at least two
-                                              * separating spaces */
-                if (!pres) {
-                  pres = 1;
+              if (!tab_pres) {
+                tab_pres = fs / (max_width + 2); /* at least two
+                                                  * separating spaces */
+                if (!tab_pres) {
+                  tab_pres = 1;
                 }
 
                 /* This moves some entries from the right side
@@ -1240,29 +1246,29 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
                  * X               X X X X
                  *
                  */
-                items_per_column = (n - 1) / pres + 1;
-                if (n > pres && n % pres) {
-                  pres -= (pres - n % pres) / items_per_column;
+                items_per_column = (n - 1) / tab_pres + 1;
+                if (n > tab_pres && n % tab_pres) {
+                  tab_pres -= (tab_pres - n % tab_pres) / items_per_column;
                 }
               } else {
-                items_per_column = (n - 1) / pres + 1;
+                items_per_column = (n - 1) / tab_pres + 1;
               }
-              (*temp)->size = fs / pres;
-              (*temp)->remainder = fs % pres;
-              if (n < pres) {
+              (*temp)->size = fs / tab_pres;
+              (*temp)->remainder = fs % tab_pres;
+              if (n < tab_pres) {
                 /* If we have fewer elements than columns,
                  * pretend we are dealing with a smaller
                  * table.
                  */
-                (*temp)->remainder += (pres - n) * ((*temp)->size);
-                pres = n;
+                (*temp)->remainder += (tab_pres - n) * ((*temp)->size);
+                tab_pres = n;
               }
 
               (*temp)->d.tab = reinterpret_cast<tab_data_t*>(
-                  DCALLOC(pres + 1, sizeof(tab_data_t), TAG_TEMPORARY, "string_print: 5"));
-              (*temp)->nocols = pres; /* heavy sigh */
+                  DCALLOC(tab_pres + 1, sizeof(tab_data_t), TAG_TEMPORARY, "string_print: 5"));
+              (*temp)->nocols = tab_pres; /* heavy sigh */
               (*temp)->d.tab[0].start = TABLE;
-              if (pres == 1) {
+              if (tab_pres == 1) {
                 (*temp)->d.tab[1].start = TABLE + SVALUE_STRLEN(carg) + 1;
               } else {
                 i = 1; /* the next column number */
@@ -1276,11 +1282,11 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
                     n = 0;
                   }
                 }
-                for (; i <= pres; i++) {
+                for (; i <= tab_pres; i++) {
                   (*temp)->d.tab[i].start = ++p1;
                 }
               }
-              for (i = 0; i < pres; i++) {
+              for (i = 0; i < tab_pres; i++) {
                 (*temp)->d.tab[i].cur = (*temp)->d.tab[i].start;
               }
 
@@ -1389,18 +1395,22 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
             default:
               SPRINTF_ERROR(ERR_BAD_INT_TYPE);
           }
-          if (((cheat[i - 1] == 'f' || cheat[i - 1] == 'g') && carg->type == T_NUMBER)) {
-            // convert to T_REAL
-            LPC_FLOAT temp = carg->u.number;
-            carg->type = T_REAL;
-            carg->u.real = temp;
-          } else if ((cheat[i - 1] == 'd' && carg->type == T_REAL)) {
-            // convert to T_NUMBER
-            LPC_INT temp = floor(carg->u.real);
-            carg->type = T_NUMBER;
-            carg->u.number = temp;
-          } else if (((cheat[i - 1] == 'f' || cheat[i - 1] == 'g') && carg->type != T_REAL) ||
-                     (cheat[i - 1] != 'f' && cheat[i - 1] != 'g' && carg->type != T_NUMBER)) {
+          const bool is_float_fmt = (cheat[i - 1] == 'f' || cheat[i - 1] == 'g');
+          const bool is_int_fmt = (cheat[i - 1] == 'd');
+          bool use_float = false;
+          LPC_FLOAT fval = 0.0;
+          LPC_INT ival = 0;
+          if (is_float_fmt && carg->type == T_NUMBER) {
+            fval = carg->u.number;
+            use_float = true;
+          } else if (is_int_fmt && carg->type == T_REAL) {
+            ival = static_cast<LPC_INT>(floor(carg->u.real));
+          } else if (is_float_fmt && carg->type == T_REAL) {
+            fval = carg->u.real;
+            use_float = true;
+          } else if (!is_float_fmt && carg->type == T_NUMBER) {
+            ival = carg->u.number;
+          } else {
             error("ERROR: (s)printf(): Incorrect argument type to %%%c.\n", cheat[i - 1]);
           }
           cheat[i] = '\0';
@@ -1409,10 +1419,10 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
           // integer part or sign, so a large-magnitude value with a big
           // precision (e.g. sprintf("%.1077f", 1e300)) would overrun the fixed
           // temp buffer. snprintf truncates instead of overflowing.
-          if (carg->type == T_REAL) {
-            snprintf(temp, sizeof(temp), cheat, carg->u.real);
+          if (use_float) {
+            snprintf(temp, sizeof(temp), cheat, fval);
           } else {
-            snprintf(temp, sizeof(temp), cheat, carg->u.number);
+            snprintf(temp, sizeof(temp), cheat, ival);
           }
           {
             int const tmpl = strlen(temp);
