@@ -3260,17 +3260,18 @@ vm::Value f_crypt(vm::EfunArgs&, vm::StringArg password, vm::Arg salt_arg) {
   if (salt_arg.is(T_STRING)) {
     const char* given = salt_arg.string().c_str();
     size_t const given_len = salt_arg.string().size();
-    // Support $1$, $2a$ (a,x,y), $5$, $6$
-    if (given[0] == '$') {
+    // Support $1$, $2a$/$2b$/$2x$/$2y$, $5$, $6$
+    if (given_len > 0 && given[0] == '$') {
       // $2?$
       if (given_len >= 4 && given[1] == '2' &&
-          (given[2] == 'a' || given[2] == 'x' || given[2] == 'y') && given[3] == '$') {
+          (given[2] == 'a' || given[2] == 'b' || given[2] == 'x' || given[2] == 'y') &&
+          given[3] == '$') {
+        saltp = given;
+      } else if (given_len >= 3 && (given[1] == '1' || given[1] == '5' || given[1] == '6') &&
+                 given[2] == '$') {
         saltp = given;
       } else {
-        if (given_len >= 3 && (given[1] == '1' || given[1] == '5' || given[1] == '6') &&
-            given[2] == '$') {
-          saltp = given;
-        }
+        error("Error in crypt(), unsupported salt format");
       }
     } else if (given_len >= 2) {
       // Compat: Old f_crypt only use first two character as key.

@@ -40,6 +40,14 @@ void test_crypt(string key) {
   ASSERT_EQ("$2y$09$abcdefghijklmnopqrstuux4Xxxa5jKMzA60uXAXbkP/vAphqHo.q", result);
   ASSERT_EQ(result, crypt(key, result));
 
+  result = crypt(key, "$2b$09$abcdefghijklmnopqrstuu");
+  ASSERT_EQ("$2b$09$abcdefghijklmnopqrstuux4Xxxa5jKMzA60uXAXbkP/vAphqHo.q", result);
+  ASSERT_EQ(result, crypt(key, result));
+
+  result = crypt("test", "$2b$10$abcdefghijklmnopqrstuu");
+  ASSERT_EQ("$2b$10$", result[0..6]);
+  ASSERT_EQ(result, crypt("test", result));
+
   result = crypt(key, "$5$xxpyPxiuc0IJY");
   ASSERT_EQ("$5$xxpyPxiuc0IJY$BAJWByjsbjtPgIWKrBdSZes5VdZWyvYr2CZ3pmOzRr4", result);
   ASSERT_EQ(result, crypt(key, result));
@@ -51,10 +59,11 @@ void test_crypt(string key) {
   );
   ASSERT_EQ(result, crypt(key, result));
 
-  // $2$ on the other hand, is wrong format
-  result = crypt(key, "$2$zsCyqpCmwWE2g");
-  ASSERT(result[0..2] != "$2");
-  ASSERT_EQ(result, crypt(key, result));
+  // Unsupported $-prefixed salts raise an error instead of falling back to SHA-512
+  ASSERT(catch(crypt(key, "$2$zsCyqpCmwWE2g")));
+  ASSERT(catch(crypt(key, "$argon2id$v=19$m=65536,t=3,p=4$abcdefghijklmnopqrstuv")));
+  ASSERT(catch(crypt(key, "$9$abc")));
+  ASSERT(catch(crypt(key, "$")));
 }
 
 void do_tests() {
