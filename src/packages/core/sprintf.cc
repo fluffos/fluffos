@@ -925,6 +925,7 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
       GET_NEXT_ARG;
       fs = 0;
       pres = 0;
+      bool has_pres = false;
       pad.len = 0;
       finfo = 0;
       for (fpos++; !(finfo & INFO_T); fpos++) {
@@ -1010,9 +1011,11 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
             break;
           case '.':
             pres = -1;
+            has_pres = true;
             break;
           case ':':
             pres = -2;
+            has_pres = true;
             break;
 #ifdef DEBUG
           case '%':
@@ -1286,8 +1289,13 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
           } else { /* not column or table */
             size_t slen = SVALUE_STRLEN(carg);
             size_t swidth;
-            if (pres) {
-              u8_truncate_below_width(carg->u.string, slen, pres, false, false, &slen, &swidth);
+            if (has_pres) {
+              if (pres == 0) {
+                slen = 0;
+                swidth = 0;
+              } else {
+                u8_truncate_below_width(carg->u.string, slen, pres, false, false, &slen, &swidth);
+              }
             } else {
               swidth = u8_width(carg->u.string, -1);
             }
@@ -1337,7 +1345,7 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
               cheat[i++] = '+';
               break;
           }
-          if (pres) {
+          if (has_pres) {
             cheat[i++] = '.';
             if (pres >= sizeof(temp)) {
               sprintf(cheat + i, "%zu", sizeof(temp) - 1);
