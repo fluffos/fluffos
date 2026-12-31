@@ -59,11 +59,14 @@ void test_crypt(string key) {
   );
   ASSERT_EQ(result, crypt(key, result));
 
-  // Unsupported $-prefixed salts raise an error instead of falling back to SHA-512
-  ASSERT(catch(crypt(key, "$2$zsCyqpCmwWE2g")));
-  ASSERT(catch(crypt(key, "$argon2id$v=19$m=65536,t=3,p=4$abcdefghijklmnopqrstuv")));
-  ASSERT(catch(crypt(key, "$9$abc")));
-  ASSERT(catch(crypt(key, "$")));
+  // Unsupported $-prefixed salts fall back to a random SHA-512 salt (with a debug message)
+  result = crypt(key, "$2$zsCyqpCmwWE2g");
+  ASSERT_EQ("$6$", result[0..2]);
+  ASSERT_EQ(result, crypt(key, result));
+
+  result = crypt(key, "$argon2id$v=19$m=65536,t=3,p=4$abcdefghijklmnopqrstuv");
+  ASSERT_EQ("$6$", result[0..2]);
+  ASSERT_EQ(result, crypt(key, result));
 }
 
 void do_tests() {

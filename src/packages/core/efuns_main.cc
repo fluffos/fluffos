@@ -3271,7 +3271,8 @@ vm::Value f_crypt(vm::EfunArgs&, vm::StringArg password, vm::Arg salt_arg) {
                  given[2] == '$') {
         saltp = given;
       } else {
-        error("Error in crypt(), unsupported salt format");
+        debug_message(
+            "crypt(): unsupported salt format detected, falling back to random SHA-512 salt.\n");
       }
     } else if (given_len >= 2) {
       // Compat: Old f_crypt only use first two character as key.
