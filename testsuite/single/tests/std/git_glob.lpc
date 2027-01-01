@@ -1,8 +1,6 @@
 // Tests for the matches_git_glob() and matches_git_globs() sefuns
 // (std/git_glob.lpc), which match paths the way git reads a .gitignore.
 
-#ifdef __PACKAGE_PCRE__
-
 // An undefined value, for the argument checks.
 private mixed undefined = ([])[0];
 
@@ -827,6 +825,49 @@ private void test_git_globs_lines_git_never_matches() {
   }
 }
 
+private void test_git_globs_redos_and_edge_cases() {
+  // pathological patterns finish without throwing or stalling
+  {
+    string deep = implode(allocate(16, "a"), "/") + "/c";
+    string a32 = repeat_string("a", 32);
+
+    ASSERT_EQ(0, catch(matches_git_glob(deep, "**/**/**/**/**/**/**/**/**/**/**/**/x")));
+    ASSERT_EQ(0, matches_git_glob(deep, "**/**/**/**/**/**/**/**/**/**/**/**/x"));
+
+    ASSERT_EQ(0, catch(matches_git_glob(a32, "*a*a*a*a*a*a*a*a*a*a*a*b")));
+    ASSERT_EQ(0, matches_git_glob(a32, "*a*a*a*a*a*a*a*a*a*a*a*b"));
+
+    ASSERT_EQ(0, catch(matches_git_glob(a32, "*?*?*?*?*?*?*?*?*?*?*?*x")));
+    ASSERT_EQ(0, matches_git_glob(a32, "*?*?*?*?*?*?*?*?*?*?*?*x"));
+
+    ASSERT_EQ(
+      0,
+      catch(matches_git_glob("/a/a/a/a/a/a/a/a/a/a/c", "**/a/**/a/**/a/**/a/**/a/**/b"))
+    );
+    ASSERT_EQ(0, matches_git_glob("/a/a/a/a/a/a/a/a/a/a/c", "**/a/**/a/**/a/**/a/**/a/**/b"));
+
+    ASSERT_EQ(1, matches_git_glob("/a/a/a/a/a/a/a/a/a/a/b", "**/a/**/a/**/a/**/a/**/a/**/b"));
+  }
+
+  // backtracking and edge cases
+  {
+    ASSERT_EQ(1, matches_git_glob("aaxb", "*a?b"));
+    ASSERT_EQ(1, matches_git_glob("aab", "*a?b"));
+    ASSERT_EQ(0, matches_git_glob("ab", "*a?b"));
+    ASSERT_EQ(0, matches_git_glob("/a", "a/**/**"));
+    ASSERT_EQ(1, matches_git_glob("/a/x", "a/**/**"));
+    ASSERT_EQ(0, matches_git_glob("/a/b", "a//b"));
+  }
+
+  // CRLF line endings are trimmed cleanly in matches_git_globs()
+  {
+    ASSERT_EQ(1, matches_git_globs("a.o", ({ "*.o\r" })));
+    ASSERT_EQ(1, matches_git_globs("a.o", ({ "*.o  \r" })));
+    ASSERT_EQ(0, matches_git_globs("a.o", ({ "a.o\\r" })));
+    ASSERT_EQ(1, matches_git_globs("a.or", ({ "a.o\\r" })));
+  }
+}
+
 void do_tests() {
   test_git_glob_arguments();
   test_git_glob_path_forms();
@@ -844,5 +885,5 @@ void do_tests() {
   test_git_globs_line_syntax();
   test_git_globs_combining_marks();
   test_git_globs_lines_git_never_matches();
+  test_git_globs_redos_and_edge_cases();
 }
-#endif

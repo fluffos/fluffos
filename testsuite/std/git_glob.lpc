@@ -1,209 +1,465 @@
-// Characters a regular expression reads as syntax, and the ones a
-// character class does. A class that opens with ":", "." or "=" reads as
-// a POSIX one, so those are escaped there too.
-#define GIT_GLOB_META "\\.^$+(){}|[]*?"
-#define GIT_GLOB_CLASS_META "\\]^[-:.="
+// Token sentinels used inside compiled segment patterns. Non-negative ints
+// represent literal Unicode code points; arrays represent character classes
+// ({ negated, ({ low0, high0, low1, high1, ... }) }).
+#define GIT_GLOB_ANY      -1
+#define GIT_GLOB_STAR     -2
+#define GIT_GLOB_DSTAR    -3
+#define GIT_GLOB_ANY_SEG  -4
 
-// The named classes a glob may use, as in [[:digit:]]
-#define GIT_GLOB_CLASSES ({ \
-  "alnum", "alpha", "blank", "cntrl", "digit", "graph", \
-  "lower", "print", "punct", "space", "upper", "xdigit", \
-})
+// Exact ASCII ranges for the 12 POSIX character classes git supports.
+// Named classes match ASCII only (matching git and PCRE no_ucp).
+#define GIT_GLOB_POSIX_CLASSES ([ \
+  "alnum":  ({ '0', '9', 'A', 'Z', 'a', 'z' }), \
+  "alpha":  ({ 'A', 'Z', 'a', 'z' }), \
+  "blank":  ({ '\t', '\t', ' ', ' ' }), \
+  "cntrl":  ({ 0x00, 0x1f, 0x7f, 0x7f }), \
+  "digit":  ({ '0', '9' }), \
+  "graph":  ({ 0x21, 0x7e }), \
+  "lower":  ({ 'a', 'z' }), \
+  "print":  ({ 0x20, 0x7e }), \
+  "punct":  ({ 0x21, 0x2f, 0x3a, 0x40, 0x5b, 0x60, 0x7b, 0x7e }), \
+  "space":  ({ '\t', '\r', ' ', ' ' }), \
+  "upper":  ({ 'A', 'Z' }), \
+  "xdigit": ({ '0', '9', 'A', 'F', 'a', 'f' }), \
+])
 
 /**
- * Gives a single glob character as the regular expression that matches it
- * literally.
+ * Returns the UTF-8 byte length of the code point starting at `at` in `b`.
  *
  * @private
- * @param {string} ch - The character
- * @param {string} meta - The characters to escape
- * @returns {string} The character, escaped if it is one of `meta`
  */
-private string git_glob_literal(string ch, string meta) {
-  return strsrch(meta, ch) == -1 ? ch : "\\" + ch;
+private int utf8_len(buffer b, int at, int end) {
+  int c = b[at];
+
+  if (c < 0x80)
+    return 1;
+  if ((c & 0xe0) == 0xc0 && at + 1 < end)
+    return 2;
+  if ((c & 0xf0) == 0xe0 && at + 2 < end)
+    return 3;
+  if ((c & 0xf8) == 0xf0 && at + 3 < end)
+    return 4;
+
+  return 1;
 }
 
 /**
- * Splits a glob into its characters, one code point each. A combining mark
- * is a character of its own here, so the syntax character it follows is
- * still read as syntax.
+ * Decodes the UTF-8 code point of length `len` starting at `at` in `b`.
  *
  * @private
- * @param {string} glob - The glob
- * @returns {string*} The characters, in order
  */
-private string *git_glob_chars(string glob) {
-  return map(pcre_match_all(glob, "(?s)."), (: $1[0] :));
+private int utf8_decode(buffer b, int at, int len) {
+  int c = b[at];
+
+  if (len == 1)
+    return c;
+  if (len == 2)
+    return ((c & 0x1f) << 6) | (b[at + 1] & 0x3f);
+  if (len == 3)
+    return ((c & 0x0f) << 12) | ((b[at + 1] & 0x3f) << 6) | (b[at + 2] & 0x3f);
+
+  return ((c & 0x07) << 18) | ((b[at + 1] & 0x3f) << 12) | ((b[at + 2] & 0x3f) << 6) | (b[at + 3] & 0x3f);
 }
 
 /**
- * Translates a glob's character class, such as the `a-c` of `[a-c]`, into
- * the regular expression for it. A class never matches a slash.
+ * Decodes an ASCII slice of `gb` into a string, or returns 0 if any byte is
+ * non-ASCII.
  *
  * @private
- * @param {string*} glob - The characters of the glob holding the class
- * @param {int} at - The index just past the opening `[`
- * @returns {(string | int)*} The regular expression and the index of the
- *  closing `]`, or 0 for a class that matches nothing: one that is left
- *  unclosed, that names an unknown class, or that holds a range written
- *  backwards
  */
-private mixed *git_glob_class(string *glob, int at) {
-  int length = sizeof(glob);
-  int negated = at < length && (glob[at] == "!" || glob[at] == "^");
+private string git_glob_ascii_slice(buffer gb, int start, int end) {
+  string out = "";
 
-  if (negated)
+  for (int i = start; i < end; i++) {
+    int c = gb[i];
+
+    if (c >= 0x80)
+      return 0;
+
+    out += sprintf("%c", c);
+  }
+
+  return out;
+}
+
+/**
+ * Parses a glob character class (starting just past the opening `[`).
+ *
+ * @private
+ * @param {buffer} gb - UTF-8 bytes of the glob
+ * @param {int} at - Byte index just past `[`
+ * @param {int} end - Exclusive end byte index
+ * @returns {mixed*} ({ ({ negated, ranges }), next_offset }), or 0 if invalid
+ */
+private mixed *git_glob_class(buffer gb, int at, int end) {
+  int negated = 0;
+
+  if (at < end && (gb[at] == '!' || gb[at] == '^')) {
+    negated = 1;
     at++;
+  }
 
-  string members = "";
+  int *ranges = ({});
 
-  // A "]" straight after the opening is a member, not the close.
-  for (int seen = 0; at < length; at++, seen++) {
-    string low = glob[at];
+  // A "]" straight after the opening (or negation) is a literal member.
+  for (int seen = 0; at < end; seen++) {
+    int clen = utf8_len(gb, at, end);
+    int low = utf8_decode(gb, at, clen);
 
-    if (low == "]" && seen)
-      return ({ "(?!/)[" + (negated ? "^" : "") + members + "]", at });
+    if (low == ']' && seen)
+      return ({ ({ negated, ranges }), at + clen });
 
-    if (low == "[" && at + 1 < length && glob[at + 1] == ":") {
+    if (low == '[' && at + 1 < end && gb[at + 1] == ':') {
       int stop = at + 2;
 
-      while (stop + 1 < length && (glob[stop] != ":" || glob[stop + 1] != "]"))
+      while (stop + 1 < end && (gb[stop] != ':' || gb[stop + 1] != ']'))
         stop++;
 
-      if (stop + 1 < length) {
-        string name = implode(glob[at + 2..stop - 1], "");
+      if (stop + 1 < end) {
+        string name = git_glob_ascii_slice(gb, at + 2, stop);
+        int *class_ranges = name ? GIT_GLOB_POSIX_CLASSES[name] : 0;
 
-        if (member_array(name, GIT_GLOB_CLASSES) == -1)
+        if (!class_ranges)
           return 0;
 
-        members += "[:" + name + ":]";
-        at = stop + 1;
+        ranges += class_ranges;
+        at = stop + 2;
 
         continue;
       }
     }
 
-    if (low == "\\") {
-      if (++at >= length)
+    if (low == '\\') {
+      at += clen;
+
+      if (at >= end)
         return 0;
 
-      low = glob[at];
+      clen = utf8_len(gb, at, end);
+      low = utf8_decode(gb, at, clen);
     }
 
-    string high = low;
+    at += clen;
 
-    if (at + 2 < length && glob[at + 1] == "-" && glob[at + 2] != "]") {
-      at += 2;
+    int high = low;
 
-      if (glob[at] == "\\" && ++at >= length)
-        return 0;
+    if (at + 1 < end && gb[at] == '-' && gb[at + 1] != ']') {
+      at++;
+      clen = utf8_len(gb, at, end);
+      high = utf8_decode(gb, at, clen);
 
-      high = glob[at];
+      if (high == '\\') {
+        at += clen;
+
+        if (at >= end)
+          return 0;
+
+        clen = utf8_len(gb, at, end);
+        high = utf8_decode(gb, at, clen);
+      }
+
+      at += clen;
     }
 
     // A range written backwards is a mistake, and the class is invalid.
     if (low > high)
       return 0;
 
-    members += git_glob_literal(low, GIT_GLOB_CLASS_META);
-
-    if (high != low)
-      members += "-" + git_glob_literal(high, GIT_GLOB_CLASS_META);
+    ranges += ({ low, high });
   }
 
   return 0;
 }
 
 /**
- * Translates a .gitignore pattern into a rule: the regular expression for
- * the names it matches, written without a leading or trailing slash, and
- * whether it matches directories only.
+ * Tests whether Unicode code point `cp` matches parsed class `cls`.
+ * A class never matches '/'.
  *
  * @private
- * @param {string*} glob - The characters of the pattern, without any
- *  leading `!`
- * @returns {(string | int)*} The regular expression and the
- *  directories-only flag, or 0 for a pattern that matches nothing, such
- *  as "", "/", or one that is invalid
  */
-private mixed *git_glob_rule(string *glob) {
-  int dir_only = sizeof(glob) && glob[<1] == "/";
-
-  if (dir_only)
-    glob = glob[0..<2];
-
-  // A slash anywhere but the end ties the glob to the top of the tree.
-  int anchored = member_array("/", glob) != -1;
-
-  if (sizeof(glob) && glob[0] == "/")
-    glob = glob[1..];
-
-  int length = sizeof(glob);
-
-  if (!length)
+private int git_glob_match_class(int cp, mixed *cls) {
+  if (cp == '/')
     return 0;
 
-  // (?s) lets "." cross a newline, which a name may hold.
-  string pattern = anchored ? "(?s)^" : "(?s)^(?:.*/)?";
+  int *ranges = cls[1];
+  int nr = sizeof(ranges);
 
-  for (int i = 0; i < length; i++) {
-    string ch = glob[i];
+  for (int i = 0; i < nr; i += 2) {
+    if (cp >= ranges[i] && cp <= ranges[i + 1])
+      return !cls[0];
+  }
 
-    switch (ch) {
-      case "\\":
-        // A trailing backslash escapes nothing, and git never matches it.
-        if (++i >= length)
-          return 0;
+  return cls[0];
+}
 
-        pattern += git_glob_literal(glob[i], GIT_GLOB_META);
+/**
+ * Compiles a .gitignore pattern byte range into a rule:
+ * ({ anchored, seg_pats, dir_only }), or 0 if empty or invalid.
+ *
+ * @private
+ */
+private mixed *git_glob_rule(buffer gb, int start, int end) {
+  int dir_only = (end > start && gb[end - 1] == '/');
 
-        break;
-      case "?":
-        pattern += "[^/]";
+  if (dir_only)
+    end--;
 
-        break;
-      case "*": {
-        int run_end = i;
+  // A slash anywhere but the end ties the glob to the top of the tree.
+  int anchored = 0;
 
-        while (run_end + 1 < length && glob[run_end + 1] == "*")
-          run_end++;
-
-        // "**" spans directories only as a whole path segment.
-        int opens = i == 0 || glob[i - 1] == "/";
-        int closes = run_end + 1 == length || glob[run_end + 1] == "/";
-
-        if (run_end == i || !opens || !closes) {
-          pattern += "[^/]*";
-        } else if (run_end + 1 == length) {
-          pattern += ".*";
-        } else {
-          pattern += "(?:.*/)?";
-          run_end++;
-        }
-
-        i = run_end;
-
-        break;
-      }
-      case "[": {
-        mixed *class_part = git_glob_class(glob, i + 1);
-
-        if (!class_part)
-          return 0;
-
-        pattern += class_part[0];
-        i = class_part[1];
-
-        break;
-      }
-      default:
-        pattern += git_glob_literal(ch, GIT_GLOB_META);
-
-        break;
+  for (int k = start; k < end; k++) {
+    if (gb[k] == '/') {
+      anchored = 1;
+      break;
     }
   }
 
-  return ({ pattern + "\\z", dir_only });
+  if (start < end && gb[start] == '/')
+    start++;
+
+  if (start >= end)
+    return 0;
+
+  mixed *seg_pats = ({});
+  mixed *tokens = ({});
+  int all_star = 1;
+  int star_count = 0;
+  int i = start;
+
+  while (i <= end) {
+    int sep = (i == end);
+    int clen = 0;
+    int cp = 0;
+
+    if (!sep) {
+      clen = utf8_len(gb, i, end);
+      cp = utf8_decode(gb, i, clen);
+
+      if (cp == '/') {
+        sep = 1;
+        i += clen;
+      } else if (cp == '\\') {
+        i += clen;
+
+        // A trailing backslash escapes nothing, and git never matches it.
+        if (i >= end)
+          return 0;
+
+        clen = utf8_len(gb, i, end);
+        cp = utf8_decode(gb, i, clen);
+        i += clen;
+
+        if (cp == '/') {
+          sep = 1;
+        } else {
+          tokens += ({ cp });
+          all_star = 0;
+        }
+      } else if (cp == '?') {
+        tokens += ({ GIT_GLOB_ANY });
+        all_star = 0;
+        i += clen;
+      } else if (cp == '*') {
+        // Collapse consecutive unescaped '*' into a single GIT_GLOB_STAR token.
+        int run = 0;
+
+        while (i < end && gb[i] == '*') {
+          run++;
+          i++;
+        }
+
+        star_count += run;
+        tokens += ({ GIT_GLOB_STAR });
+      } else if (cp == '[') {
+        mixed *cls_res = git_glob_class(gb, i + clen, end);
+
+        if (!cls_res)
+          return 0;
+
+        tokens += ({ cls_res[0] });
+        all_star = 0;
+        i = cls_res[1];
+      } else {
+        tokens += ({ cp });
+        all_star = 0;
+        i += clen;
+      }
+    }
+
+    if (sep) {
+      if (!sizeof(tokens))
+        return 0;
+
+      if (all_star && star_count >= 2) {
+        // Collapse consecutive "**" segments to prevent redundant backtracking.
+        if (!sizeof(seg_pats) || seg_pats[<1] != GIT_GLOB_DSTAR)
+          seg_pats += ({ GIT_GLOB_DSTAR });
+      } else {
+        seg_pats += ({ tokens });
+      }
+
+      if (i >= end)
+        break;
+
+      tokens = ({});
+      all_star = 1;
+      star_count = 0;
+    }
+  }
+
+  if (!sizeof(seg_pats))
+    return 0;
+
+  if (!anchored) {
+    // Unanchored single segment "**" matches any single segment at any depth.
+    if (seg_pats[0] == GIT_GLOB_DSTAR)
+      seg_pats[0] = GIT_GLOB_ANY_SEG;
+  } else if (seg_pats[<1] == GIT_GLOB_DSTAR) {
+    // Trailing "**" in an anchored rule requires one or more segments
+    // (e.g. "d/**" matches "/d/x" and "/d/x/y", not "/d" or "/d/").
+    seg_pats = seg_pats[0..<2] + ({ GIT_GLOB_ANY_SEG, GIT_GLOB_DSTAR });
+  }
+
+  return ({ anchored, seg_pats, dir_only });
+}
+
+/**
+ * Matches a single path segment in `sb[s_start..s_end)` against `seg_pat`
+ * using an iterative two-pointer algorithm: guaranteed O(N * M) worst-case
+ * time and O(1) extra memory.
+ *
+ * @private
+ */
+private int git_glob_match_seg(buffer sb, int s_start, int s_end, mixed seg_pat) {
+  if (seg_pat == GIT_GLOB_ANY_SEG)
+    return 1;
+
+  mixed *tokens = seg_pat;
+  int nt = sizeof(tokens);
+  int si = s_start;
+  int ti = 0;
+  int star_t = -1;
+  int star_s = s_start;
+
+  while (si < s_end) {
+    int clen = utf8_len(sb, si, s_end);
+
+    if (ti < nt) {
+      mixed tok = tokens[ti];
+
+      if (tok == GIT_GLOB_STAR) {
+        star_t = ++ti;
+        star_s = si;
+
+        continue;
+      }
+
+      int cp = utf8_decode(sb, si, clen);
+
+      if (tok == GIT_GLOB_ANY ||
+        (intp(tok) && tok == cp) ||
+        (arrayp(tok) && git_glob_match_class(cp, tok))) {
+        si += clen;
+        ti++;
+
+        continue;
+      }
+    }
+
+    if (star_t != -1) {
+      star_s += utf8_len(sb, star_s, s_end);
+      si = star_s;
+      ti = star_t;
+
+      continue;
+    }
+
+    return 0;
+  }
+
+  while (ti < nt && tokens[ti] == GIT_GLOB_STAR)
+    ti++;
+
+  return ti == nt;
+}
+
+/**
+ * Matches `segs[0..depth-1]` against anchored segment pattern list `seg_pats`
+ * using an iterative two-pointer algorithm: guaranteed O(depth * |seg_pats|)
+ * worst-case time and O(1) extra memory.
+ *
+ * @private
+ */
+private int git_glob_match_path(buffer pb, mixed *segs, int depth, mixed *seg_pats) {
+  int np = sizeof(seg_pats);
+  int i = 0;
+  int j = 0;
+  int dstar_p = -1;
+  int dstar_s = 0;
+
+  while (i < depth) {
+    if (j < np) {
+      mixed pat = seg_pats[j];
+
+      if (pat == GIT_GLOB_DSTAR) {
+        dstar_p = ++j;
+        dstar_s = i;
+
+        continue;
+      }
+
+      if (git_glob_match_seg(pb, segs[i][0], segs[i][1], pat)) {
+        i++;
+        j++;
+
+        continue;
+      }
+    }
+
+    if (dstar_p != -1) {
+      dstar_s++;
+      i = dstar_s;
+      j = dstar_p;
+
+      continue;
+    }
+
+    return 0;
+  }
+
+  while (j < np && seg_pats[j] == GIT_GLOB_DSTAR)
+    j++;
+
+  return j == np;
+}
+
+/**
+ * Splits a UTF-8 path buffer into non-empty segment byte ranges
+ * ({ start, end }).
+ *
+ * @private
+ */
+private mixed *git_glob_path_segs(buffer pb) {
+  int len = sizeof(pb);
+  mixed *segs = ({});
+  int i = 0;
+
+  while (i < len) {
+    while (i < len && pb[i] == '/')
+      i++;
+
+    if (i >= len)
+      break;
+
+    int start = i;
+
+    while (i < len && pb[i] != '/')
+      i++;
+
+    segs += ({ ({ start, i }) });
+  }
+
+  return segs;
 }
 
 /**
@@ -213,34 +469,31 @@ private mixed *git_glob_rule(string *glob) {
  * decides.
  *
  * @private
- * @param {string} path - The path, where a trailing slash marks a directory
- * @param {mixed*} rules - The rules, in order, each a regular expression,
- *  a directories-only flag, and a negated flag
- * @returns {int} 1 if the path is excluded, otherwise 0
  */
-private int git_globs_cover(string path, mixed *rules) {
-  int is_dir = path[<1..] == "/";
-  string *segments = explode(path, "/") - ({ "" });
-  int count = sizeof(segments);
-  string name = "";
+private int git_globs_cover(buffer pb, mixed *segs, int is_dir, mixed *rules) {
+  int count = sizeof(segs);
+  int nr = sizeof(rules);
 
   for (int i = 0; i < count; i++) {
-    name += (i ? "/" : "") + segments[i];
-
     int dir = is_dir || i < count - 1;
 
-    for (int r = sizeof(rules) - 1; r >= 0; r--) {
+    for (int r = nr - 1; r >= 0; r--) {
       mixed *rule = rules[r];
 
-      if (rule[1] && !dir)
+      if (rule[2] && !dir)
         continue;
 
-      // Without Unicode properties a named class holds ASCII only, as
-      // git's does.
-      if (!pcre_match(name, rule[0], ([ "no_ucp": 1 ])))
+      int matched = rule[0] ? git_glob_match_path(
+        pb,
+        segs,
+        i + 1,
+        rule[1]
+      ) : git_glob_match_seg(pb, segs[i][0], segs[i][1], rule[1][0]);
+
+      if (!matched)
         continue;
 
-      if (!rule[2])
+      if (!rule[3])
         return 1;
 
       break;
@@ -251,27 +504,44 @@ private int git_globs_cover(string path, mixed *rules) {
 }
 
 /**
- * Removes the trailing spaces of a .gitignore line, keeping any that a
- * backslash escapes.
+ * Returns the exclusive end offset of a .gitignore line after stripping an
+ * unescaped trailing '\r' (CRLF) and unescaped trailing spaces.
  *
  * @private
- * @param {string*} line - The characters of the line
- * @returns {string*} The line without its unescaped trailing spaces
  */
-private string *trim_git_glob(string *line) {
-  int length = sizeof(line);
-  int keep = 0;
+private int trim_git_glob(buffer lb, int start, int end) {
+  if (end > start && lb[end - 1] == '\r') {
+    int bs = 0;
 
-  for (int i = 0; i < length; i++) {
-    if (line[i] == "\\")
-      i++;
-    else if (line[i] == " ")
-      continue;
+    for (int k = end - 2; k >= start && lb[k] == '\\'; k--)
+      bs++;
 
-    keep = i + 1;
+    if ((bs & 1) == 0)
+      end--;
   }
 
-  return line[0..keep - 1];
+  int keep = start;
+
+  for (int i = start; i < end; ) {
+    int clen = utf8_len(lb, i, end);
+
+    if (lb[i] == '\\') {
+      i += clen;
+
+      if (i < end)
+        i += utf8_len(lb, i, end);
+    } else if (lb[i] == ' ') {
+      i += clen;
+
+      continue;
+    } else {
+      i += clen;
+    }
+
+    keep = i;
+  }
+
+  return keep;
 }
 
 /**
@@ -317,15 +587,22 @@ private string *trim_git_glob(string *line) {
  * ```
  */
 public int matches_git_glob(string path, string glob) {
-  if (!stringp(path) || !stringp(glob))
+  if (!stringp(path) || !stringp(glob) || path == "" || glob == "")
     return 0;
 
-  mixed *rule = git_glob_rule(git_glob_chars(glob));
+  buffer pb = string_encode(path, "UTF-8");
+  mixed *segs = git_glob_path_segs(pb);
+
+  if (!sizeof(segs))
+    return 0;
+
+  buffer gb = string_encode(glob, "UTF-8");
+  mixed *rule = git_glob_rule(gb, 0, sizeof(gb));
 
   if (!rule)
     return 0;
 
-  return git_globs_cover(path, ({ rule + ({ 0 }) }));
+  return git_globs_cover(pb, segs, pb[<1] == '/', ({ rule + ({ 0 }) }));
 }
 
 /**
@@ -358,32 +635,44 @@ public int matches_git_glob(string path, string glob) {
  * ```
  */
 public int matches_git_globs(string path, string *globs) {
-  if (!stringp(path) || !pointerp(globs))
+  if (!stringp(path) || !pointerp(globs) || path == "" || !sizeof(globs))
     return 0;
 
-  mixed *rules = ({});
+  buffer pb = string_encode(path, "UTF-8");
+  mixed *segs = git_glob_path_segs(pb);
+
+  if (!sizeof(segs))
+    return 0;
+
+  mixed *rules = allocate(sizeof(globs));
+  int rcount = 0;
 
   foreach (mixed glob in globs) {
-    if (!stringp(glob))
+    if (!stringp(glob) || glob == "")
       continue;
 
-    string *line = git_glob_chars(glob);
+    buffer lb = string_encode(glob, "UTF-8");
+    int start = 0;
+    int end = sizeof(lb);
 
-    if (sizeof(line) && line[0] == "#")
+    if (!end || lb[0] == '#')
       continue;
 
-    line = trim_git_glob(line);
+    end = trim_git_glob(lb, start, end);
 
-    int negated = sizeof(line) && line[0] == "!";
+    int negated = (start < end && lb[start] == '!');
 
     if (negated)
-      line = line[1..];
+      start++;
 
-    mixed *rule = git_glob_rule(line);
+    mixed *rule = git_glob_rule(lb, start, end);
 
     if (rule)
-      rules += ({ rule + ({ negated }) });
+      rules[rcount++] = rule + ({ negated });
   }
 
-  return git_globs_cover(path, rules);
+  if (!rcount)
+    return 0;
+
+  return git_globs_cover(pb, segs, pb[<1] == '/', rules[0..rcount - 1]);
 }

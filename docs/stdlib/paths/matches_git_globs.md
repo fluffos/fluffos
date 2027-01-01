@@ -14,34 +14,31 @@ title: stdlib / matches_git_globs
 
 ### DESCRIPTION
 
-    Checks whether `path` is excluded by the lines in `globs`, the way git
-    decides whether a path is ignored. Returns 1 if the path is excluded,
-    otherwise 0, including when `path` is not a string or `globs` is not an
-    array.
+Checks whether `path` is excluded by the lines in `globs`, the way git
+decides whether a path is ignored. Returns 1 if the path is excluded,
+otherwise 0, including when `path` is not a string or `globs` is not an
+array.
 
-    Each line is a pattern as
-    [matches_git_glob()](/stdlib/paths/matches_git_glob) reads it, with the
-    line syntax of a .gitignore file on top:
+Each line is a pattern as
+[matches_git_glob()](/stdlib/paths/matches_git_glob) reads it, with the
+line syntax of a .gitignore file on top:
 
-    - A line that starts with `!` takes back what it matches. Write `\!` for
-      a name that starts with a literal `!`.
-    - A line that starts with `#` is a comment. Write `\#` for a literal `#`.
-    - Trailing spaces are dropped unless a backslash escapes them.
+- A line that starts with `!` takes back what it matches. Write `\!` for
+  a name that starts with a literal `!`.
+- A line that starts with `#` is a comment. Write `\#` for a literal `#`.
+- Trailing spaces are dropped unless a backslash escapes them.
 
-    The last line that matches a path decides. A path is excluded when it or
-    any directory above it is, so a path under an excluded directory stays
-    excluded whatever later lines say. To take back part of a directory,
-    exclude its contents (`/data/*`) and not the directory itself (`/data/`).
+The last line that matches a path decides. A path is excluded when it or
+any directory above it is, so a path under an excluded directory stays
+excluded whatever later lines say. To take back part of a directory,
+exclude its contents (`/data/*`) and not the directory itself (`/data/`).
 
-    A line that says nothing or is invalid is skipped, and the rest still
-    apply: an empty line, a line of only spaces, `!`, `/`, a line with an
-    unclosed set, and so on. An entry that is not a string is skipped too.
+A line that says nothing or is invalid is skipped, and the rest still
+apply: an empty line, a line of only spaces, `!`, `/`, a line with an
+unclosed set, and so on. An entry that is not a string is skipped too.
 
-    The path is a plain string, so a trailing slash is what marks it as a
-    directory. Its leading slash is optional.
-
-    This function is built on [pcre_match()](/efun/pcre/pcre_match), so it
-    is available only when the driver is built with the PCRE package.
+The path is a plain string, so a trailing slash is what marks it as a
+directory. Its leading slash is optional.
 
 ### EXAMPLE
 
@@ -69,4 +66,4 @@ matches_git_globs( "/log/debug.log", globs ) ;
 
 ### SEE ALSO
 
-    matches_git_glob(3), pcre_match(3)
+    matches_git_glob(3)
