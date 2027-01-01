@@ -17,4 +17,7 @@ struct port_def_t;
 // address/port fields and attaches the matching Transport implementation.
 interactive_t* new_user(port_def_t*, evutil_socket_t, sockaddr*, ev_socklen_t);
 
+// Read pending bytes from ip->ev_buffer using the connection's framing.
+void comm_native_read_user_data(interactive_t* ip);
+
 #endif /* NET_TRANSPORT_NATIVE_H */

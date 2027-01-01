@@ -10,4 +10,6 @@ int ws_telnet_callback(struct lws* wsi, enum lws_callback_reasons reason, void* 
 
 void ws_telnet_send(struct lws* wsi, const char* data, size_t len);
 
+size_t ws_telnet_truncate_bytes(const unsigned char* data, size_t len, bool window_full);
+
 #endif /* NET_WS_TELNET_H */

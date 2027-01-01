@@ -8,6 +8,7 @@
 #include <libwebsockets.h>
 
 #include "net/ws_common.h"
+#include "backend.h"
 #include "comm.h"
 #include "net/transport_native.h"
 #include "interactive.h"
@@ -110,7 +111,7 @@ int ws_handle_established(struct lws* wsi, ws_session* pss,
     transport_setup(ip);
   }
 
-  auto base = evconnlistener_get_base(port->ev_conn);
+  auto* base = port->ev_conn ? evconnlistener_get_base(port->ev_conn) : g_event_base;
   event_base_once(
       base, -1, EV_TIMEOUT,
       [](evutil_socket_t fd, short what, void* arg) {
@@ -145,6 +146,9 @@ void ws_handle_closed(ws_session* pss) {
 
 int ws_handle_writeable(struct lws* wsi, ws_session* pss, ws_truncate_fn truncate) {
   lwsl_info("LWS_CALLBACK_SERVER_WRITEABLE\n");
+  if (!pss || !pss->buffer) {
+    return 0;
+  }
 
   // All sending happens here (lws rule: only write from the WRITEABLE
   // callback); a callback with nothing to do is a harmless no-op. Drain as many
@@ -155,6 +159,7 @@ int ws_handle_writeable(struct lws* wsi, ws_session* pss, ws_truncate_fn truncat
   // wedges for good on any burst that fills the kernel send buffer while the
   // peer reads slowly.
   static unsigned char buf[LWS_PRE + 2048];
+  bool held_back = false;
   while (evbuffer_get_length(pss->buffer) > 0 && !lws_send_pipe_choked(wsi)) {
     auto numbytes = evbuffer_copyout(pss->buffer, &buf[LWS_PRE], sizeof(buf) - LWS_PRE);
     if (numbytes <= 0) {
@@ -171,8 +176,10 @@ int ws_handle_writeable(struct lws* wsi, ws_session* pss, ws_truncate_fn truncat
           truncate(pss, &buf[LWS_PRE], numbytes,
                    numbytes == static_cast<ev_ssize_t>(sizeof(buf) - LWS_PRE)));
       if (new_numbytes == 0) {
-        // Only an incomplete unit is buffered; the exit below keeps a writeable
-        // callback requested until the rest of it arrives.
+        // Only an incomplete unit is buffered; do not re-arm here or lws would
+        // spin at 100% CPU on POLLOUT. ws_queue_send() / close_user_websocket()
+        // will request another writeable callback when more bytes or close arrives.
+        held_back = true;
         break;
       }
       numbytes = new_numbytes;
@@ -191,10 +198,11 @@ int ws_handle_writeable(struct lws* wsi, ws_session* pss, ws_truncate_fn truncat
     }
     evbuffer_drain(pss->buffer, numbytes);
   }
-  // Data still queued: request the next writeable callback. Never rely on lws
-  // to re-arm it (see above) -- this keeps the invariant that queued data always
-  // has a callback requested.
-  if (evbuffer_get_length(pss->buffer) > 0) {
+  // Data still queued (and not waiting for the rest of a held-back unit):
+  // request the next writeable callback. Never rely on lws to re-arm it (see
+  // above) -- this keeps the invariant that ready queued data always has a
+  // callback requested.
+  if (!held_back && evbuffer_get_length(pss->buffer) > 0) {
     lws_callback_on_writable(wsi);
   }
   if (pss->close_after_flush && evbuffer_get_length(pss->buffer) == 0) {

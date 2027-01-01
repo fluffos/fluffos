@@ -9,13 +9,26 @@
 #include "comm.h"
 #include "interactive.h"
 #include "net/telnet.h"
+#include "net/tls.h"
 #include "net/transport.h"
+#include "net/transport_native.h"
+#include "net/websocket.h"
+#include "net/ws_ascii.h"
+#include "packages/core/mssp.h"
 #include "user.h"
 #include "libtelnet.h"
+#include <event2/buffer.h>
+#include <event2/bufferevent.h>
+#include <event2/event.h>
+#include <event2/util.h>
+#include <libwebsockets.h>
+#include <openssl/x509_vfy.h>
+#include <unicode/ucnv.h>
 #ifdef HAVE_ZLIB
 #include <zlib.h>
 #endif
 #include "compiler/internal/compiler.h"
+#include "vm/internal/base/apply_cache.h"
 #include "vm/internal/base/vm_stack.h"
 #include "vm/internal/base/efun_args_inline.h"
 #include "packages/core/reclaim.h"
@@ -1734,6 +1747,177 @@ TEST_F(DriverTest, TelnetDontTurnsOptionOff) {
   CONFIG_INT(__RC_ENABLE_GMCP__) = saved;
 }
 
+// The peer picks the number of ZMP arguments and no error context exists while
+// its bytes are parsed: a message above "maximum array size" is dropped.
+TEST_F(DriverTest, TelnetZmpArgumentsAreBounded) {
+  constexpr char kZMP = 93;
+  auto const saved_max = CONFIG_INT(__MAX_ARRAY_SIZE__);
+  auto const saved_zmp = CONFIG_INT(__RC_ENABLE_ZMP__);
+  object_t* ob = nullptr;
+  RunGuarded([&] {
+    ob = load_object_from_source(
+        "int seen = -1;\n"
+        "void zmp_command(string cmd, string *args) { seen = sizeof(args); }\n"
+        "int take() { int n = seen; seen = -1; return n; }\n",
+        "telnet_zmp_bounded", 0);
+  });
+  ASSERT_NE(ob, nullptr);
+  CONFIG_INT(__RC_ENABLE_ZMP__) = 1;
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(ob, &log);
+  CONFIG_INT(__MAX_ARRAY_SIZE__) = 1000;
+  for (int const args : {0, 1, 999, 1000, 1001, 16000}) {
+    // The command, then `args` empty arguments.
+    std::string in = std::string{kIAC, kSB, kZMP} + "a";
+    in += std::string(1 + args, '\0') + std::string{kIAC, kSE};
+    FeedTelnet(ip, in);
+    EXPECT_FALSE(log.closed);
+    svalue_t* ret = safe_apply("take", ob, 0, ORIGIN_DRIVER);
+    ASSERT_NE(ret, nullptr);
+    EXPECT_EQ(ret->u.number, args <= 1000 ? args : -1);
+  }
+  CONFIG_INT(__MAX_ARRAY_SIZE__) = saved_max;
+  CONFIG_INT(__RC_ENABLE_ZMP__) = saved_zmp;
+  RunGuarded([&] { remove_interactive(ob, 0); });
+  RunGuarded([&] {
+    destruct_object(ob);
+    free_object(&ob, "telnet_zmp_bounded");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// When `enable zmp : 0`, ZMP subnegotiation messages are ignored.
+TEST_F(DriverTest, TelnetZmpDisabledIsIgnored) {
+  constexpr char kZMP = 93;
+  auto const saved_zmp = CONFIG_INT(__RC_ENABLE_ZMP__);
+  object_t* ob = nullptr;
+  RunGuarded([&] {
+    ob = load_object_from_source(
+        "int calls;\n"
+        "void zmp_command(string cmd, string *args) { calls++; }\n"
+        "int get_calls() { return calls; }\n",
+        "telnet_zmp_disabled", 0);
+  });
+  ASSERT_NE(ob, nullptr);
+  CONFIG_INT(__RC_ENABLE_ZMP__) = 0;
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(ob, &log);
+  std::string in = std::string{kIAC, kSB, kZMP} + "a" + std::string(1, '\0') +
+                   std::string{kIAC, kSE};
+  FeedTelnet(ip, in);
+  EXPECT_FALSE(log.closed);
+  EXPECT_FALSE(ip->iflags & USING_ZMP);
+  svalue_t* ret = safe_apply("get_calls", ob, 0, ORIGIN_DRIVER);
+  ASSERT_NE(ret, nullptr);
+  EXPECT_EQ(ret->u.number, 0);
+  CONFIG_INT(__RC_ENABLE_ZMP__) = saved_zmp;
+  RunGuarded([&] { remove_interactive(ob, 0); });
+  RunGuarded([&] {
+    destruct_object(ob);
+    free_object(&ob, "telnet_zmp_disabled");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// MSSP payloads whose length equals a libtelnet buffer quantum (512, 2048) must
+// not read past buffer + size, and a trailing bare MSSP_VAL must not leave an
+// uninitialized entry in ev.mssp.values.
+TEST_F(DriverTest, TelnetMsspExactBufferQuantumNoOverread) {
+  constexpr char kMSSP = 70;
+  constexpr char kVAR = 1;
+  constexpr char kVAL = 2;
+  std::vector<std::string> payloads = {
+      std::string(1, kVAR) + std::string(511, 'A'),
+      std::string{kVAR, 'K', kVAL} + std::string(509, 'V'),
+      std::string(1, kVAR) + std::string(2047, 'B'),
+      std::string{kVAR, 'K', kVAL},
+  };
+  for (size_t n = 0; n < payloads.size(); n++) {
+    SCOPED_TRACE(n);
+    WithTelnetUser(
+        "telnet_mssp_bounds", [] {},
+        [&](interactive_t* ip, TransportLog& log) {
+          std::string frame = std::string{kIAC, kSB, kMSSP} + payloads[n] + std::string{kIAC, kSE};
+          RunGuarded([&] { FeedTelnet(ip, frame); });
+          EXPECT_FALSE(log.closed);
+        });
+  }
+}
+
+// When enable gmcp/msdp/mssp are 0, subnegotiations must not trigger applies
+// or responses.
+TEST_F(DriverTest, TelnetDisabledSubnegotiationsAreIgnored) {
+  constexpr char kMSSP = 70;
+  constexpr char kMSDP = 69;
+  auto const saved_gmcp = CONFIG_INT(__RC_ENABLE_GMCP__);
+  auto const saved_msdp = CONFIG_INT(__RC_ENABLE_MSDP__);
+  auto const saved_mssp = CONFIG_INT(__RC_ENABLE_MSSP__);
+  object_t* ob = nullptr;
+  RunGuarded([&] {
+    ob = load_object_from_source(
+        "int gmcp_calls, msdp_calls;\n"
+        "void gmcp(string s) { gmcp_calls++; }\n"
+        "void msdp(string s) { msdp_calls++; }\n"
+        "int total_calls() { return gmcp_calls + msdp_calls; }\n",
+        "telnet_disabled_subs", 0);
+  });
+  ASSERT_NE(ob, nullptr);
+  CONFIG_INT(__RC_ENABLE_GMCP__) = 0;
+  CONFIG_INT(__RC_ENABLE_MSDP__) = 0;
+  CONFIG_INT(__RC_ENABLE_MSSP__) = 0;
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(ob, &log);
+  log.written.clear();
+  RunGuarded([&] {
+    FeedTelnet(ip, std::string{kIAC, kSB, kGMCP} + "Core.Ping" + std::string{kIAC, kSE});
+    FeedTelnet(ip, std::string{kIAC, kSB, kMSDP} + "LIST" + std::string{kIAC, kSE});
+    FeedTelnet(ip, std::string{kIAC, kSB, kMSSP, 1, 'K', 2, 'V', kIAC, kSE});
+  });
+  EXPECT_FALSE(log.closed);
+  EXPECT_TRUE(log.written.empty());
+  svalue_t* ret = safe_apply("total_calls", ob, 0, ORIGIN_DRIVER);
+  ASSERT_NE(ret, nullptr);
+  EXPECT_EQ(ret->u.number, 0);
+  CONFIG_INT(__RC_ENABLE_GMCP__) = saved_gmcp;
+  CONFIG_INT(__RC_ENABLE_MSDP__) = saved_msdp;
+  CONFIG_INT(__RC_ENABLE_MSSP__) = saved_mssp;
+  RunGuarded([&] { remove_interactive(ob, 0); });
+  RunGuarded([&] {
+    destruct_object(ob);
+    free_object(&ob, "telnet_disabled_subs");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// Saved values from a peer (MUD mode ports and sockets) are restored with no
+// error context around them: sizes above the limits are an error return.
+TEST_F(DriverTest, RestoreFromPeerSurvivesOversizedValues) {
+  auto const saved = CONFIG_INT(__MAX_ARRAY_SIZE__);
+  CONFIG_INT(__MAX_ARRAY_SIZE__) = 1000;
+  auto restore = [](const char* open, int elements, const char* close) {
+    std::string text = open;
+    for (int i = 0; i < elements; i++) text += "0,";
+    text += close;
+    svalue_t v = const0;
+    int const rc = restore_svalue_from_peer(text.data(), &v);
+    free_svalue(&v, "RestoreFromPeerSurvivesOversizedValues");
+    return rc;
+  };
+  EXPECT_EQ(restore("({", 1000, "})"), 0);
+  EXPECT_NE(restore("({", 1001, "})"), 0);
+  EXPECT_NE(restore("(/", 1001, "/)"), 0);
+  EXPECT_EQ(restore("({", 3, "})"), 0);
+  // An oversized array inside a mapping, as value and as key: the unfinished
+  // mapping around it is freed.
+  auto const mappings = num_mappings;
+  EXPECT_EQ(restore("([\"a\":({", 1000, "}),])"), 0);
+  EXPECT_NE(restore("([1:2,\"a\":({", 1001, "}),])"), 0);
+  EXPECT_NE(restore("([1:([2:3,]),({4,}):({", 1001, "}),])"), 0);
+  EXPECT_NE(restore("([1:2,({", 1001, "}):5,])"), 0);
+  EXPECT_EQ(num_mappings, mappings);
+  CONFIG_INT(__MAX_ARRAY_SIZE__) = saved;
+}
+
 // The PEER starting compression (negotiated WILL + SB COMPRESS2) does not
 // mark the driver's own output as compressed.
 TEST_F(DriverTest, TelnetPeerCompressionIsNotOurs) {
@@ -1772,6 +1956,36 @@ TEST_F(DriverTest, TelnetOutboundCompress2StillWorks) {
         EXPECT_NE(log.written.find(std::string{kIAC, kSB, kCOMPRESS2, kIAC, kSE}),
                   std::string::npos);
       });
+}
+
+// The MCCPv1 start marker (IAC SB 85 WILL SE) is discarded. Its last byte may
+// come in a later read, or another byte may come instead. No data event may
+// reach outside the buffer, and what follows is ordinary input.
+TEST_F(DriverTest, TelnetMccp1MarkerSplitAcrossReads) {
+  const std::string marker{kIAC, kSB, 85 /* COMPRESS, MCCPv1 */, kWILL};
+  const std::string whole = marker + std::string{kSE} + "ping\n";
+  std::vector<std::vector<std::string>> cases = {
+      {whole},
+      {marker, std::string{kSE}, "ping\n"},
+      {marker + "ping\n"},                               // no SE at all
+      {marker + std::string{kIAC}, std::string{kSE} + "ping\n"},
+      {marker + std::string{kIAC, kWILL}, std::string{1 /* ECHO */} + "ping\n"},
+  };
+  for (size_t cut = 1; cut < whole.size(); cut++) {
+    cases.push_back({whole.substr(0, cut), whole.substr(cut)});
+  }
+  for (size_t n = 0; n < cases.size(); n++) {
+    SCOPED_TRACE(n);
+    WithTelnetUser(
+        "telnet_mccp1_split", [] {},
+        [&](interactive_t* ip, TransportLog& log) {
+          for (const auto& read : cases[n]) {
+            RunGuarded([&] { FeedTelnet(ip, read); });
+          }
+          EXPECT_FALSE(log.closed);
+          EXPECT_EQ(std::string(ip->text, ip->text_end), "ping\n");
+        });
+  }
 }
 
 #ifdef HAVE_ZLIB
@@ -1837,6 +2051,55 @@ TEST_F(DriverTest, TelnetClientCompress2WorksAndAutoDisconnectsOnBomb) {
         // conn_close(ip) frees ip when comm_telnet_received's scope exits.
         EXPECT_TRUE(log.closed);
         EXPECT_TRUE(users().empty());
+      });
+}
+
+// A NEW-ENVIRON message inside compressed input is an ordinary message: it does
+// not restart decompression, and what follows it in the stream still arrives.
+TEST_F(DriverTest, TelnetEnvironInsideCompressedInput) {
+  for (const std::string& vars : {std::string{}, std::string{0 /* VAR */, 'A', 1 /* VALUE */, '1'}}) {
+    WithTelnetUser(
+        "telnet_environ_compressed", [] {},
+        [&](interactive_t* ip, TransportLog& log) {
+          std::string plain = std::string{kIAC, kSB, kNEW_ENVIRON, 0 /* IS */} + vars;
+          plain += std::string{kIAC, kSE} + "ping\n";
+          uLongf comp_len = compressBound(plain.size());
+          std::string comp(comp_len, '\0');
+          ASSERT_EQ(compress2(reinterpret_cast<Bytef*>(comp.data()), &comp_len,
+                              reinterpret_cast<const Bytef*>(plain.data()), plain.size(),
+                              Z_BEST_COMPRESSION),
+                    Z_OK);
+          comp.resize(comp_len);
+          FeedTelnet(ip, std::string{kIAC, kWILL, kCOMPRESS2, kIAC, kSB, kCOMPRESS2, kIAC, kSE} +
+                             comp);
+          EXPECT_FALSE(log.closed);
+          EXPECT_NE(std::string(ip->text, ip->text_end).find("ping\n"), std::string::npos);
+        });
+  }
+}
+
+// The same marker inside compressed input, with WILL as the last byte of one
+// decompressed block of 1024 bytes.
+TEST_F(DriverTest, TelnetMccp1MarkerAtEndOfInflatedBlock) {
+  const std::string pad(1020, 'x');
+  const std::string plain =
+      pad + std::string{kIAC, kSB, 85 /* COMPRESS, MCCPv1 */, kWILL, kSE} + "ping\n";
+  uLongf comp_len = compressBound(plain.size());
+  std::string comp(comp_len, '\0');
+  ASSERT_EQ(compress2(reinterpret_cast<Bytef*>(comp.data()), &comp_len,
+                      reinterpret_cast<const Bytef*>(plain.data()), plain.size(),
+                      Z_BEST_COMPRESSION),
+            Z_OK);
+  comp.resize(comp_len);
+  WithTelnetUser(
+      "telnet_mccp1_inflated", [] {},
+      [&](interactive_t* ip, TransportLog& log) {
+        RunGuarded([&] {
+          FeedTelnet(ip, std::string{kIAC, kWILL, kCOMPRESS2, kIAC, kSB, kCOMPRESS2, kIAC, kSE} +
+                             comp);
+        });
+        EXPECT_FALSE(log.closed);
+        EXPECT_EQ(std::string(ip->text, ip->text_end), pad + "ping\n");
       });
 }
 
@@ -2252,4 +2515,524 @@ TEST_F(DriverTest, WritePromptDestructsUser) {
                                  process_user_command(ip);
                                });
   }
+}
+
+// Compiler-internal '#' functions (#global_init#, default-arg closures) must
+// never enter apply_lookup_table, so no named apply can reach them.
+TEST_F(DriverTest, ApplyCacheExcludesInternalInitFunctions) {
+  object_t* ob = nullptr;
+  RunGuarded([&] {
+    ob = load_object_from_source(
+        "int g = 42;\n"
+        "int get_g(int x : (: 1 :)) { return g + x; }\n",
+        "apply_cache_no_init", 0);
+  });
+  ASSERT_NE(ob, nullptr);
+  ASSERT_NE(ob->prog, nullptr);
+
+  // Trigger apply_lookup_table population via a real function name.
+  EXPECT_NE(apply_cache_lookup("get_g", ob->prog).progp, nullptr);
+  EXPECT_EQ(apply_cache_lookup("#global_init#", ob->prog).progp, nullptr);
+  EXPECT_EQ(safe_apply("#global_init#", ob, 0, ORIGIN_INTERNAL), nullptr);
+
+  RunGuarded([&] {
+    destruct_object(ob);
+    free_object(&ob, "ApplyCacheExcludesInternalInitFunctions");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// Unterminated quoted strings inside peer containers must fail restore_size()
+// with -1 (not 0), and huge integers/exponents must not trigger signed overflow.
+TEST_F(DriverTest, RestoreFromPeerRejectsUnterminatedStringsAndHugeNumbers) {
+  for (const char* bad : {"([\"", "({\"", "(/\"", "([\"abc", "({\"abc\\"}) {
+    std::string text = bad;
+    svalue_t v = const0;
+    EXPECT_NE(restore_svalue_from_peer(text.data(), &v), 0) << "input: " << bad;
+    free_svalue(&v, "RestoreFromPeerRejectsUnterminatedStringsAndHugeNumbers:bad");
+  }
+  for (const char* num : {"99999999999999999999", "-99999999999999999999", "1e+99999999999",
+                          "1.5e-99999999999"}) {
+    std::string text = num;
+    svalue_t v = const0;
+    EXPECT_EQ(restore_svalue_from_peer(text.data(), &v), 0) << "input: " << num;
+    free_svalue(&v, "RestoreFromPeerRejectsUnterminatedStringsAndHugeNumbers:num");
+  }
+}
+
+// Malformed container delimiters must never advance past the NUL terminator
+// (regression test for AFL++-discovered heap-buffer-overflow in restore_array()).
+TEST_F(DriverTest, RestoreFromPeerRejectsMalformedDelimitersNoOverread) {
+  auto const mappings_before = num_mappings;
+  for (std::string_view const bad : {
+           "({0a\"::::,1,2,})([\"",
+           "(/0a\"::::,1,2,/)([\"",
+           "([0a\"::::,1:2,])([\"",
+           "([1:0a\"::::,2:3,])([\"",
+           "({\"a\"b})",
+           "([\"a\"b:1,])",
+           "([\"a\":1\"b\",])",
+           "({1,/)",
+           "(/1,})",
+           "({([])]),})",
+       }) {
+    // Use an exact-sized heap allocation so ASan flags any 1-byte overread.
+    char* buf = static_cast<char*>(malloc(bad.size() + 1));
+    ASSERT_NE(buf, nullptr);
+    memcpy(buf, bad.data(), bad.size());
+    buf[bad.size()] = '\0';
+    svalue_t v = const0;
+    EXPECT_NE(restore_svalue_from_peer(buf, &v), 0) << "input: " << bad;
+    free_svalue(&v, "RestoreFromPeerRejectsMalformedDelimitersNoOverread");
+    free(buf);
+  }
+  EXPECT_EQ(num_mappings, mappings_before);
+}
+
+// Top-level and nested empty containers must round-trip cleanly (regression
+// test: restore_size() already advanced *str past "])" for top-level "([])").
+TEST_F(DriverTest, RestoreFromPeerEmptyContainersAndSubtypeInit) {
+  auto check_empty = [](std::string_view input, int expected_type) {
+    char* buf = static_cast<char*>(malloc(input.size() + 1));
+    ASSERT_NE(buf, nullptr);
+    memcpy(buf, input.data(), input.size());
+    buf[input.size()] = '\0';
+    svalue_t v = const0;
+    EXPECT_EQ(restore_svalue_from_peer(buf, &v), 0) << "input: " << input;
+    EXPECT_EQ(v.type, expected_type) << "input: " << input;
+    if (expected_type == T_MAPPING) {
+      EXPECT_EQ(v.u.map->count, 0u);
+    } else if (expected_type == T_ARRAY || expected_type == T_CLASS) {
+      EXPECT_EQ(v.u.arr->size, 0u);
+    }
+    free_svalue(&v, "RestoreFromPeerEmptyContainersAndSubtypeInit");
+    free(buf);
+  };
+  check_empty("([])", T_MAPPING);
+  check_empty("({})", T_ARRAY);
+  check_empty("(//)", T_CLASS);
+
+  // Non-matching peer text must initialize subtype to 0 (no garbage subtype).
+  std::string junk = "abc";
+  svalue_t v{};
+  v.subtype = T_UNDEFINED;
+  EXPECT_EQ(restore_svalue_from_peer(junk.data(), &v), 0);
+  EXPECT_EQ(v.type, T_NUMBER);
+  EXPECT_EQ(v.u.number, 0);
+  EXPECT_EQ(v.subtype, 0);
+}
+
+// Multiple CRLF-delimited lines delivered in one PORT_TYPE_ASCII read must not
+// corrupt subsequent lines with leading NULs or stall the final line.
+TEST_F(DriverTest, PortAsciiMultipleCrlfLinesNoNulCorruption) {
+  object_t* ob = nullptr;
+  RunGuarded([&] {
+    ob = load_object_from_source(
+        "string *lines = ({});\n"
+        "int process_input(string s) { lines += ({ s }); return 1; }\n"
+        "string *take() { string *r = lines; lines = ({}); return r; }\n",
+        "port_ascii_crlf", 1);
+  });
+  ASSERT_NE(ob, nullptr);
+
+  bufferevent* pair[2] = {nullptr, nullptr};
+  ASSERT_EQ(bufferevent_pair_new(g_event_base, 0, pair), 0);
+  bufferevent_enable(pair[0], EV_READ | EV_WRITE);
+  bufferevent_enable(pair[1], EV_READ | EV_WRITE);
+
+  interactive_t* ip = fabricate_interactive(ob);
+  ip->connection_type = PORT_TYPE_ASCII;
+  ip->ev_buffer = pair[0];
+
+  auto feed_and_check = [&](std::string_view input, const std::vector<std::string>& expected) {
+    evbuffer_add(bufferevent_get_output(pair[1]), input.data(), input.size());
+    RunGuarded([&] { comm_native_read_user_data(ip); });
+    EXPECT_EQ(ip->text_start, 0);
+    EXPECT_EQ(ip->text_end, 0);
+    svalue_t* ret = nullptr;
+    RunGuarded([&] { ret = safe_apply("take", ob, 0, ORIGIN_DRIVER); });
+    ASSERT_NE(ret, nullptr);
+    ASSERT_EQ(ret->type, T_ARRAY);
+    ASSERT_EQ(ret->u.arr->size, expected.size());
+    for (size_t i = 0; i < expected.size(); i++) {
+      ASSERT_EQ(ret->u.arr->item[i].type, T_STRING);
+      EXPECT_EQ(std::string(ret->u.arr->item[i].u.string, SVALUE_STRLEN(&ret->u.arr->item[i])),
+                expected[i]);
+    }
+  };
+
+  feed_and_check("a\r\nb\r\nc\r\n", {"a", "b", "c"});
+  feed_and_check("a\r\n\nb\n", {"a", "", "b"});
+
+  ip->ev_buffer = nullptr;
+  RunGuarded([&] { remove_interactive(ob, 0); });
+  bufferevent_free(pair[0]);
+  bufferevent_free(pair[1]);
+  RunGuarded([&] {
+    destruct_object(ob);
+    free_object(&ob, "PortAsciiMultipleCrlfLinesNoNulCorruption");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+#ifdef HAVE_ZLIB
+// A malformed IAC SB COMPRESS2 IAC <non-SE> must not activate inflate.
+TEST_F(DriverTest, LibtelnetMalformedCompress2SubnegDoesNotActivateInflate) {
+  struct State {
+    std::string data;
+    int compress_on = 0;
+  } st;
+  auto eh = [](telnet_t*, telnet_event_t* ev, void* ud) {
+    auto* s = static_cast<State*>(ud);
+    if (ev->type == TELNET_EV_DATA) {
+      s->data.append(ev->data.buffer, ev->data.size);
+    } else if (ev->type == TELNET_EV_COMPRESS && ev->compress.state) {
+      s->compress_on++;
+    }
+  };
+  static const telnet_telopt_t opts[] = {
+      {TELNET_TELOPT_COMPRESS2, TELNET_WONT, TELNET_DO},
+      {-1, 0, 0},
+  };
+  telnet_t* t = telnet_init(opts, eh, 0, &st);
+  ASSERT_NE(t, nullptr);
+
+  constexpr char kNOP = static_cast<char>(241);
+  std::string in = {kIAC, kWILL, kCOMPRESS2, kIAC, kSB, kCOMPRESS2, kIAC, kNOP};
+  in += "ping\n";
+  telnet_recv(t, in.data(), in.size());
+
+  EXPECT_EQ(st.compress_on, 0);
+  EXPECT_EQ(st.data, "ping\n");
+  telnet_free(t);
+}
+#endif
+
+// ICU transcoding in on_telnet_data() must not leak or over-read on valid,
+// invalid, or split GBK byte sequences.
+TEST_F(DriverTest, TelnetDataTranscodingNoLeakOrOverread) {
+  WithTelnetUser(
+      "telnet_gbk_trans", [] {},
+      [](interactive_t* ip, TransportLog& log) {
+        UErrorCode ec = U_ZERO_ERROR;
+        ip->trans = ucnv_open("GBK", &ec);
+        ASSERT_TRUE(U_SUCCESS(ec)) << u_errorName(ec);
+        // Valid GBK ("你好"), truncated lead byte, invalid sequence, ASCII tail.
+        // Note: "\xff" is invalid in GBK; follow with ASCII after a clean byte boundary.
+        std::string in = "\xc4\xe3\xba\xc3";
+        RunGuarded([&] { FeedTelnet(ip, in); });
+        RunGuarded([&] { FeedTelnet(ip, "\xc4"); });
+        RunGuarded([&] { FeedTelnet(ip, "\xe3\xff\xfe\xffhello\n"); });
+        EXPECT_FALSE(log.closed);
+        EXPECT_NE(std::string(ip->text, ip->text_end).find("hello\n"), std::string::npos);
+
+        // Also exercise the >4096-byte overflow fallback path (each GBK "你"
+        // expands from 2 bytes to 3 UTF-8 bytes: 2000*2 = 4000B -> 6000B UTF-8).
+        std::string big_gbk;
+        big_gbk.reserve(4000);
+        for (int i = 0; i < 2000; i++) {
+          big_gbk.append("\xc4\xe3", 2);
+        }
+        ip->text_start = ip->text_end = 0;
+        RunGuarded([&] { FeedTelnet(ip, big_gbk); });
+        EXPECT_FALSE(log.closed);
+        EXPECT_GT(ip->text_end, 0);
+      });
+}
+
+// If master::get_mud_stats() closes the user, on_telnet_do_mssp() must not
+// keep writing to the closed connection's telnet handle.
+TEST_F(DriverTest, TelnetMsspSurvivesMasterClosingUser) {
+  object_t* body = nullptr;
+  RunGuarded([&] {
+    body = load_object_from_source(
+        "#include <hooks.h>\n"
+        "int hid;\n"
+        "mixed on_miss(int id, mixed *args...) {\n"
+        "  destruct(this_object());\n"
+        "  return ({ ([ \"NAME\": \"x\" ]) });\n"
+        "}\n"
+        "void arm() {\n"
+        "  hid = hook_attach(\"apply:miss\", (: on_miss :),\n"
+        "                    ([ \"object\": master(), \"function\": \"get_mud_stats\" ]),\n"
+        "                    HOOK_DECIDE);\n"
+        "}\n",
+        "telnet_mssp_close", 0);
+  });
+  ASSERT_NE(body, nullptr);
+
+  TransportLog log;
+  interactive_t* ip = fabricate_telnet_interactive(body, &log);
+  RunGuarded([&] { safe_apply("arm", body, 0, ORIGIN_DRIVER); });
+  log.written.clear();
+
+  {
+    InteractiveScope const scope;
+    object_t* saved_co = current_object;
+    current_object = body;
+    RunGuarded([&] { on_telnet_do_mssp(ip); });
+    current_object = saved_co;
+  }
+  EXPECT_TRUE(log.closed);
+  EXPECT_TRUE(log.written.empty());
+  EXPECT_TRUE(users().empty());
+
+  RunGuarded([&] {
+    if (!(body->flags & O_DESTRUCTED)) {
+      destruct_object(body);
+    }
+    free_object(&body, "TelnetMsspSurvivesMasterClosingUser");
+  });
+  RunGuarded([&] { remove_destructed_objects(); });
+}
+
+// tls_verify_callback() must tolerate a null current cert from OpenSSL.
+TEST_F(DriverTest, TlsVerifyCallbackHandlesNullCert) {
+  X509_STORE_CTX* ctx = X509_STORE_CTX_new();
+  ASSERT_NE(ctx, nullptr);
+  EXPECT_EQ(tls_verify_callback(0, ctx), 0);
+  X509_STORE_CTX_free(ctx);
+}
+
+// Backspaces arriving while ip->text_start > 0 must not decrement ip->text_end
+// below ip->text_start (which later triggered a negative-length memmove).
+TEST_F(DriverTest, LineModeBackspaceDoesNotUnderflowTextStart) {
+  WithTelnetUser(
+      "telnet_bs_underflow", [] {},
+      [](interactive_t* ip, TransportLog& /*log*/) {
+        RunGuarded([&] { FeedTelnet(ip, "cmd1\ncmd2"); });
+        RunGuarded([&] { comm_run_scheduled_command(ip); });
+        EXPECT_GT(ip->text_start, 0);
+        RunGuarded([&] { FeedTelnet(ip, "\x08\x08\x08\x08\x08\x08"); });
+        EXPECT_GE(ip->text_end, ip->text_start);
+        std::string const pad(2048, 'A');
+        RunGuarded([&] { FeedTelnet(ip, pad); });
+        EXPECT_GE(ip->text_end, ip->text_start);
+      });
+
+  // Same invariant on ws_ascii (comm_text_received).
+  WithTelnetUser(
+      "ws_ascii_bs_underflow", [] {},
+      [](interactive_t* ip, TransportLog& /*log*/) {
+        ip->connection_type = PORT_TYPE_WEBSOCKET;
+        RunGuarded([&] { comm_text_received(ip, "cmd1\ncmd2", 9); });
+        RunGuarded([&] { comm_run_scheduled_command(ip); });
+        EXPECT_GT(ip->text_start, 0);
+        RunGuarded([&] { comm_text_received(ip, "\x08\x08\x08\x08\x08\x08", 6); });
+        EXPECT_GE(ip->text_end, ip->text_start);
+        std::string const pad(2048, 'B');
+        RunGuarded([&] { comm_text_received(ip, pad.data(), pad.size()); });
+        EXPECT_GE(ip->text_end, ip->text_start);
+      });
+}
+
+// Pipelined input arriving during ConnPhase::PreLogon must stay buffered and
+// must not schedule or execute commands as master_ob.
+TEST_F(DriverTest, PreLogonPipelinedInputDoesNotRunBeforeAttach) {
+  TransportLog log;
+  interactive_t* ip = user_add();
+  ip->phase = ConnPhase::PreLogon;
+  ip->connection_type = PORT_TYPE_WEBSOCKET;
+  ip->ob = master_ob;
+  ip->prompt = "> ";
+  ip->transport = new LoggingTransport(&log);
+
+  RunGuarded([&] { comm_text_received(ip, "hello\n", 6); });
+  EXPECT_TRUE((ip->iflags & CMD_IN_BUF) != 0);
+  EXPECT_EQ(log.scheduled, 0);
+  int ran = -1;
+  RunGuarded([&] { ran = process_user_command(ip); });
+  EXPECT_EQ(ran, 0);
+
+  delete ip->transport;
+  ip->transport = nullptr;
+  user_del(ip);
+  FREE(ip);
+  EXPECT_TRUE(users().empty());
+}
+
+// Exercise ws_ascii_truncate_bytes() (including >2048B invalid UTF-8 in Debug)
+// and live libwebsockets ws_ascii upgrade, held-back UTF-8 flush, binary-frame
+// rejection, and invalid X-Real-IP refusal.
+TEST_F(DriverTest, WsAsciiTruncateAndLiveLwsLifecycle) {
+  // Split 2-, 3-, and 4-byte UTF-8 sequences.
+  const std::string_view s2 = "a\xc3";
+  EXPECT_EQ(ws_ascii_truncate_bytes(reinterpret_cast<const unsigned char*>(s2.data()), s2.size()),
+            1u);
+  const std::string_view s3 = "a\xe2\x82";
+  EXPECT_EQ(ws_ascii_truncate_bytes(reinterpret_cast<const unsigned char*>(s3.data()), s3.size()),
+            1u);
+  const std::string_view s4 = "a\xf0\x9f\x98";
+  EXPECT_EQ(ws_ascii_truncate_bytes(reinterpret_cast<const unsigned char*>(s4.data()), s4.size()),
+            1u);
+  const std::string_view lead_only = "\xe2";
+  EXPECT_EQ(ws_ascii_truncate_bytes(reinterpret_cast<const unsigned char*>(lead_only.data()),
+                                    lead_only.size()),
+            0u);
+  // >2048 bytes of invalid UTF-8 must not overflow the Debug log buffer.
+  std::string const bad_big(2500, static_cast<char>(0xff));
+  EXPECT_LE(ws_ascii_truncate_bytes(reinterpret_cast<const unsigned char*>(bad_big.data()),
+                                    bad_big.size()),
+            bad_big.size());
+
+  const char* saved_www = CONFIG_STR(__RC_WEBSOCKET_HTTP_DIR__);
+  if (!saved_www) {
+    CONFIG_STR(__RC_WEBSOCKET_HTTP_DIR__) = const_cast<char*>("../src/www");
+  }
+  DEFER { CONFIG_STR(__RC_WEBSOCKET_HTTP_DIR__) = const_cast<char*>(saved_www); };
+
+  port_def_t port{};
+  port.kind = PORT_TYPE_WEBSOCKET;
+  port.port = 4001;
+  port.ev_conn = nullptr;
+  port.fd = -1;
+  port.lws_context = init_websocket_context(g_event_base, &port);
+  ASSERT_NE(port.lws_context, nullptr);
+  lws_set_log_level(LLL_ERR, nullptr);
+
+#ifdef _WIN32
+  constexpr int kSocketPairFamily = AF_INET;
+#else
+  constexpr int kSocketPairFamily = AF_UNIX;
+#endif
+
+  auto send_masked = [](evutil_socket_t fd, uint8_t opcode, std::string_view payload) {
+    std::vector<uint8_t> frame;
+    frame.push_back(static_cast<uint8_t>(0x80 | (opcode & 0x0f)));
+    frame.push_back(static_cast<uint8_t>(0x80 | payload.size()));
+    const uint8_t mask[4] = {0x11, 0x22, 0x33, 0x44};
+    frame.insert(frame.end(), mask, mask + 4);
+    for (size_t i = 0; i < payload.size(); i++) {
+      frame.push_back(static_cast<uint8_t>(payload[i]) ^ mask[i & 3]);
+    }
+    EXPECT_EQ(send(fd, reinterpret_cast<const char*>(frame.data()), static_cast<int>(frame.size()),
+                   0),
+              static_cast<int>(frame.size()));
+  };
+  auto drain = [](evutil_socket_t fd, std::string& out) {
+    char buf[4096];
+    for (int i = 0; i < 8; i++) {
+      int n = recv(fd, buf, static_cast<int>(sizeof(buf)), 0);
+      if (n <= 0) break;
+      out.append(buf, static_cast<size_t>(n));
+    }
+  };
+  auto pump = [&](evutil_socket_t fd, std::string& out, int rounds = 8) {
+    for (int i = 0; i < rounds; i++) {
+      event_base_loop(g_event_base, EVLOOP_NONBLOCK);
+      if (fd != -1) drain(fd, out);
+    }
+  };
+
+  // Session (a): valid ws_ascii upgrade + X-Real-IP + held-back UTF-8 + binary rejection.
+  std::vector<object_t*> created;
+  auto track = [&]() {
+    for (interactive_t* ip : users()) {
+      if (ip && ip->ob && ip->ob != master_ob && !(ip->ob->flags & O_DESTRUCTED)) {
+        if (std::find(created.begin(), created.end(), ip->ob) == created.end()) {
+          add_ref(ip->ob, "WsAsciiTruncateAndLiveLwsLifecycle");
+          created.push_back(ip->ob);
+        }
+      }
+    }
+  };
+
+  {
+    evutil_socket_t sv[2] = {-1, -1};
+    ASSERT_EQ(evutil_socketpair(kSocketPairFamily, SOCK_STREAM, 0, sv), 0);
+    ASSERT_EQ(evutil_make_socket_nonblocking(sv[0]), 0);
+    ASSERT_EQ(evutil_make_socket_nonblocking(sv[1]), 0);
+    struct lws* wsi = init_user_websocket(port.lws_context, sv[0]);
+    ASSERT_NE(wsi, nullptr);
+
+    std::string const req =
+        "GET / HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Protocol: ascii\r\n"
+        "X-Real-IP: 127.0.0.1\r\n\r\n";
+    ASSERT_EQ(send(sv[1], req.data(), static_cast<int>(req.size()), 0),
+              static_cast<int>(req.size()));
+
+    std::string wire;
+    pump(sv[1], wire, 12);
+    EXPECT_NE(wire.find("101 Switching Protocols"), std::string::npos);
+    track();
+
+    ASSERT_FALSE(users().empty());
+    interactive_t* ip = users().front();
+    ASSERT_EQ(ip->phase, ConnPhase::Attached);
+
+    // Send a TEXT frame.
+    send_masked(sv[1], 0x1, "look\n");
+    pump(sv[1], wire, 8);
+    track();
+
+    // Send an incomplete 3-byte UTF-8 sequence (must hold back without spinning),
+    // then complete it and verify the full sequence arrives.
+    if (!users().empty() && users().front()->phase == ConnPhase::Attached) {
+      object_t* ob = users().front()->ob;
+      add_message(ob, "\xe2", 1);
+      std::string chunk1;
+      pump(sv[1], chunk1, 6);
+      EXPECT_TRUE(chunk1.empty());
+      add_message(ob, "\x82\xac", 2);
+      std::string chunk2;
+      pump(sv[1], chunk2, 6);
+      EXPECT_NE(chunk2.find("\xe2\x82\xac"), std::string::npos);
+    }
+
+    // Sending a BINARY frame on ws_ascii must be rejected and close the session.
+    send_masked(sv[1], 0x2, "bad");
+    for (int i = 0; i < 16 && !users().empty(); i++) {
+      pump(sv[1], wire, 2);
+    }
+    EXPECT_TRUE(users().empty());
+    evutil_closesocket(sv[1]);
+    pump(-1, wire, 4);
+  }
+
+  // Session (b): invalid X-Real-IP must be refused cleanly.
+  {
+    evutil_socket_t sv[2] = {-1, -1};
+    ASSERT_EQ(evutil_socketpair(kSocketPairFamily, SOCK_STREAM, 0, sv), 0);
+    ASSERT_EQ(evutil_make_socket_nonblocking(sv[0]), 0);
+    ASSERT_EQ(evutil_make_socket_nonblocking(sv[1]), 0);
+    struct lws* wsi = init_user_websocket(port.lws_context, sv[0]);
+    ASSERT_NE(wsi, nullptr);
+
+    std::string const req =
+        "GET / HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Protocol: ascii\r\n"
+        "X-Real-IP: bad-ip\r\n\r\n";
+    ASSERT_EQ(send(sv[1], req.data(), static_cast<int>(req.size()), 0),
+              static_cast<int>(req.size()));
+
+    std::string wire;
+    pump(sv[1], wire, 12);
+    EXPECT_TRUE(users().empty());
+    evutil_closesocket(sv[1]);
+    pump(-1, wire, 4);
+  }
+
+  for (object_t* ob : created) {
+    if (ob) {
+      if (!(ob->flags & O_DESTRUCTED)) {
+        RunGuarded([&] { destruct_object(ob); });
+      }
+      free_object(&ob, "WsAsciiTruncateAndLiveLwsLifecycle");
+    }
+  }
+  RunGuarded([&] { remove_destructed_objects(); });
+
+  close_websocket_context(port.lws_context);
+  EXPECT_TRUE(users().empty());
 }

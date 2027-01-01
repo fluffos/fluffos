@@ -59,7 +59,7 @@ SSL* tls_get_client_ctx(SSL_CTX* server_ctx) {
 }
 
 int tls_verify_callback(int preverify_ok, X509_STORE_CTX* x509_ctx) {
-  char buf[256];
+  char buf[256] = "<none>";
   X509* cert;
   int err, depth;
 
@@ -67,7 +67,11 @@ int tls_verify_callback(int preverify_ok, X509_STORE_CTX* x509_ctx) {
   err = X509_STORE_CTX_get_error(x509_ctx);
   depth = X509_STORE_CTX_get_error_depth(x509_ctx);
 
-  X509_NAME_oneline(X509_get_subject_name(cert), buf, 256);
+  if (cert) {
+    if (auto* subject = X509_get_subject_name(cert)) {
+      X509_NAME_oneline(subject, buf, sizeof(buf));
+    }
+  }
 
   /* If error is not X509_V_OK, print out the error information */
   if (err != X509_V_OK) {

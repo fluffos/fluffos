@@ -406,7 +406,7 @@ interactive_t* new_user(port_def_t* port, evutil_socket_t fd, sockaddr* addr,
                         : static_cast<Transport*>(new SocketTransport(user));
 
   // Command handler
-  auto* base = evconnlistener_get_base(port->ev_conn);
+  auto* base = port->ev_conn ? evconnlistener_get_base(port->ev_conn) : g_event_base;
   user->ev_command = evtimer_new(base, on_user_command, user);
 
   return user;
@@ -515,13 +515,16 @@ void get_user_data(interactive_t* ip) {
             conn_close(ip);
           }
         } else {
-          svalue_t value;
+          svalue_t value = const0;
 
           ip->text[ip->text_end] = 0;
-          if (restore_svalue(ip->text + 4, &value) == 0) {
+          if (restore_svalue_from_peer(ip->text + 4, &value) == 0) {
             STACK_INC;
             *sp = value;
           } else {
+            if (conn_closing(ip)) {
+              return;
+            }
             push_undefined();
           }
           ip->text_end = 0;
@@ -542,9 +545,9 @@ void get_user_data(interactive_t* ip) {
         ip->text_start = (nl + 1) - ip->text;
 
         *nl = 0;
-        // A '\n' as the very first byte of the buffer leaves nl == ip->text,
-        // so the CR check must not step in front of the buffer.
-        if (nl > ip->text && *(nl - 1) == '\r') {
+        // A '\n' as the very first byte of the line leaves nl == p, so the CR
+        // check must not step before the start of the current line.
+        if (nl > p && *(nl - 1) == '\r') {
           *--nl = 0;
         }
 
@@ -566,14 +569,17 @@ void get_user_data(interactive_t* ip) {
           break;
         }
 
-        p = nl + 1;
+        p = ip->text + ip->text_start;
       }
     } break;
 
     case PORT_TYPE_BINARY: {
       buffer_t* buffer;
 
-      buffer = allocate_buffer(num_bytes);
+      buffer = try_allocate_buffer(num_bytes);
+      if (!buffer) {
+        break;
+      }
       memcpy(buffer->item, buf, num_bytes);
 
       push_refed_buffer(buffer);
@@ -583,6 +589,8 @@ void get_user_data(interactive_t* ip) {
   }
 }
 }  // namespace
+
+void comm_native_read_user_data(interactive_t* ip) { get_user_data(ip); }
 
 /*
  * Initialize new user connection socket.

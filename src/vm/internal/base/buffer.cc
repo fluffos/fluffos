@@ -25,23 +25,30 @@ void free_buffer(buffer_t* b) {
 } /* free_buffer() */
 
 /* Sizes and offsets are LPC_INT so every check below sees the caller's
- * real 64-bit value rather than one already wrapped into int range. */
-buffer_t* allocate_buffer(LPC_INT size) {
+ * real 64-bit value rather than one already wrapped into int range.
+ * Returns nullptr if size is out of range (for callers with no error context). */
+buffer_t* try_allocate_buffer(LPC_INT size) {
   auto max_buffer_size = CONFIG_INT(__MAX_BUFFER_SIZE__);
 
-  buffer_t* buf;
-
   if ((size < 0) || (size > max_buffer_size)) {
-    error("Illegal buffer size.\n");
+    return nullptr;
   }
   if (size == 0) {
     return null_buffer();
   }
   /* using calloc() so that memory will be zero'd out when allocated */
-  buf = reinterpret_cast<buffer_t*>(
+  auto* buf = reinterpret_cast<buffer_t*>(
       DCALLOC(sizeof(buffer_t) + size - 1, 1, TAG_BUFFER, "allocate_buffer"));
   buf->size = size;
   buf->ref = 1;
+  return buf;
+}
+
+buffer_t* allocate_buffer(LPC_INT size) {
+  buffer_t* buf = try_allocate_buffer(size);
+  if (!buf) {
+    error("Illegal buffer size.\n");
+  }
   return buf;
 }
 
