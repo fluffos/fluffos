@@ -1502,11 +1502,14 @@ async function testTelnetStateMachinesAndConfigGates(wsPort, tPort, mainDriverLo
         '|DEL|', 15000).catch(() => {});
     }
 
-    // 3. COMPRESS2 PeerOnly (peer SB then deflated DO) & Active -> Failed -> repeat DO.
+    // 3. COMPRESS2 PeerOnly (negotiated WILL -> DO -> peer SB then deflated DO) & Active -> Failed -> repeat DO.
     const t3a = await connectTcp(tPort);
     try {
       await waitFor(() => t3a.buf.includes('> '), 15000, 't3a banner');
       await sleep(50);
+      t3a.clear();
+      t3a.write(B(IAC, WILL, COMPRESS2));
+      await waitFor(() => t3a.buf.includes(B(IAC, DO, COMPRESS2)), 5000, 'PeerOnly DO COMPRESS2');
       t3a.clear();
       t3a.write(B(IAC, SB, COMPRESS2, IAC, SE));
       await sleep(50);
