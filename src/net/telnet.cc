@@ -778,15 +778,8 @@ void telnet_event_handler(telnet_t* telnet, telnet_event_t* ev, void* user_data)
       break;
     }
     case TELNET_EV_MSSP: {
-<<<<<<< HEAD
-      if (!CONFIG_INT(__RC_ENABLE_MSSP__)) {
-        break;
-      }
-      on_telnet_do_mssp(ip);
-=======
       // Inbound SB MSSP is server->client only; MSSP requests arrive via DO MSSP.
       debug(telnet, "TELNET_EV_MSSP ignored on server connection.\n");
->>>>>>> bb98c0fe (refactor(net): make websocket, tls, and telnet state machines explicit (#1546, includes vendored libevent patch per AGENTS.md §14))
       break;
     }
     case TELNET_EV_WARNING:
@@ -979,22 +972,17 @@ void on_telnet_do_msdp(interactive_t* ip) {
 /* ZMP */
 
 void on_telnet_do_zmp(const char** argv, unsigned long argc, interactive_t* ip) {
-<<<<<<< HEAD
+  if (!argv || argc == 0 || !argv[0]) {
+    return;
+  }
   // The peer decides how many arguments there are. allocate_array() error()s
   // above the configured limit, and no error context exists on this path, so
   // that would end the driver: drop such a message before anything is pushed.
   const auto max_arr = CONFIG_INT(__MAX_ARRAY_SIZE__);
-  if (argc == 0 || max_arr < 0 || argc - 1 > static_cast<unsigned long>(max_arr)) {
+  if (max_arr < 0 || argc - 1 > static_cast<unsigned long>(max_arr)) {
     debug(telnet, "on_telnet_do_zmp: message with %lu arguments dropped.\n", argc);
     return;
   }
-
-  ip->iflags |= USING_ZMP;
-=======
-  if (!argv || argc == 0 || !argv[0]) {
-    return;
-  }
->>>>>>> bb98c0fe (refactor(net): make websocket, tls, and telnet state machines explicit (#1546, includes vendored libevent patch per AGENTS.md §14))
 
   // Push the command
   copy_and_push_string(argv[0]);

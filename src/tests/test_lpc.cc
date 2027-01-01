@@ -1765,6 +1765,7 @@ TEST_F(DriverTest, TelnetZmpArgumentsAreBounded) {
   CONFIG_INT(__RC_ENABLE_ZMP__) = 1;
   TransportLog log;
   interactive_t* ip = fabricate_telnet_interactive(ob, &log);
+  FeedTelnet(ip, std::string{kIAC, kDO, kZMP});
   CONFIG_INT(__MAX_ARRAY_SIZE__) = 1000;
   for (int const args : {0, 1, 999, 1000, 1001, 16000}) {
     // The command, then `args` empty arguments.
