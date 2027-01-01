@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
@@ -284,22 +286,27 @@ int aio_write(struct Request* req) {
 
 #ifdef F_ASYNC_READ_FILE
 void* read_file_thread(struct Request* req) {
-  /* read_file()'s buffer is 2 * max + 1 bytes; this request has its own */
-  req->data.resize(2 * static_cast<size_t>(req->max_size) + 1);
+  /* read_file()'s buffer is 2 * max + 1 bytes; this request has its own.
+     Allocate raw storage so we do not zero-fill 512 KiB on every read, and
+     use nothrow so an allocation failure cannot terminate the worker. */
+  size_t const buf_size = 2 * static_cast<size_t>(req->max_size) + 1;
+  std::unique_ptr<char[]> buf(new (std::nothrow) char[buf_size]);
+  if (!buf) {
+    req->data.clear();
+    req->ret = -1;
+    req->status = DONE;
+    return nullptr;
+  }
   const char* why = nullptr;
   const char* text =
-      read_file_text(req->path.c_str(), req->start, req->lines, req->max_size, req->data.data(), &why);
+      read_file_text(req->path.c_str(), req->start, req->lines, req->max_size, buf.get(), &why);
   if (text) {
     /* Keep the text only: the request waits for the main thread to deliver
        it, and many finished reads each holding a whole buffer add up. */
-    size_t const offset = text - req->data.data();
-    size_t const len = strnlen(text, req->data.size() - offset);
-    req->data.erase(0, offset);
-    req->data.resize(len);
-    req->data.shrink_to_fit();
+    req->data.assign(text);
     req->ret = 0;
   } else {
-    std::string().swap(req->data);
+    req->data.clear();
     req->ret = -1;
   }
   req->status = DONE;
@@ -324,12 +331,14 @@ void* write_file_thread(struct Request* req) {
   bool ok = false;
 
   if (req->flags & 2) {
-    gzFile gf = gzopen(req->path.c_str(), mode);
-    if (gf) {
-      int const written = len > 0 ? gzwrite(gf, req->data.data(), len) : 0;
-      ok = (written == static_cast<int>(len));
-      if (gzclose(gf) != Z_OK) {
-        ok = false;
+    if (len <= static_cast<size_t>(INT_MAX)) {
+      gzFile gf = gzopen(req->path.c_str(), mode);
+      if (gf) {
+        int const written = len > 0 ? gzwrite(gf, req->data.data(), len) : 0;
+        ok = (written == static_cast<int>(len));
+        if (gzclose(gf) != Z_OK) {
+          ok = false;
+        }
       }
     }
   } else {
@@ -341,8 +350,8 @@ void* write_file_thread(struct Request* req) {
       ok = true;
       while (done < len) {
         auto const n = write(fd, req->data.data() + done, len - done);
-        if (n < 0) {
-          if (errno == EINTR) {
+        if (n <= 0) {
+          if (n < 0 && errno == EINTR) {
             continue;
           }
           ok = false;
@@ -675,8 +684,12 @@ void handle_get_dir(struct Request* req) {
   /* `maximum array size` may have been lowered since the worker listed the
      directory (set_config()), and this runs outside any error context: cap
      the listing against the limit as it is now, as handle_getdir() does. */
-  auto const max_array_size = static_cast<size_t>(std::max(CONFIG_INT(__MAX_ARRAY_SIZE__), 0));
-  if (req->entries.size() > max_array_size) {
+  auto const max_array_size = static_cast<size_t>(std::max<LPC_INT>(CONFIG_INT(__MAX_ARRAY_SIZE__), 0));
+  if (req->flags == -1 && max_array_size < 3) {
+    /* Each detail entry is a 3-element array; building one would throw
+       outside any error context and abort the driver. */
+    req->entries.clear();
+  } else if (req->entries.size() > max_array_size) {
     req->entries.resize(max_array_size);
   }
   vm::Call result;
@@ -976,7 +989,8 @@ vm::Value f_async_read_file(vm::EfunArgs& f, vm::StringArg file, std::optional<v
   req->type = AREAD_FILE;
   req->start = start;
   req->lines = lines;
-  req->max_size = CONFIG_INT(__MAX_READ_FILE_SIZE__);
+  req->max_size = static_cast<int>(
+      std::clamp<LPC_INT>(CONFIG_INT(__MAX_READ_FILE_SIZE__), 0, INT_MAX / 2));
   capture_command_giver(req);
   req->path = pathv->u.string;
   req->status = BUSY;
@@ -1066,7 +1080,8 @@ vm::Value f_async_get_dir(vm::EfunArgs& f, vm::StringArg spec, std::optional<vm:
   req->prom = prom;
   req->type = AGET_DIR;
   req->flags = flags;
-  req->max_entries = CONFIG_INT(__MAX_ARRAY_SIZE__);
+  req->max_entries = static_cast<int>(
+      std::clamp<LPC_INT>(CONFIG_INT(__MAX_ARRAY_SIZE__), 0, INT_MAX));
   capture_command_giver(req);
   req->path = pathv->u.string;
   req->status = BUSY;
