@@ -8,6 +8,7 @@
 #include "packages/core/file.h"
 
 #include <algorithm>
+#include <climits>
 #include <iostream>
 #include <string>
 #include <cerrno>
@@ -203,13 +204,16 @@ bool scan_dir(const char* path, int flags, int max_entries, std::vector<DirEntry
       size_t const avail = sizeof(temppath) - (size_t)(endtemp - temppath);
       if (namelen < avail) {
         memcpy(endtemp, de->d_name, namelen + 1);
-        stat(temppath, &st); /* We assume it works. */
+        if (stat(temppath, &st) != 0) {
+          memset(&st, 0, sizeof(st));
+        }
       } else {
         // Combined path too long to form; can't stat it, report zeroed info.
         memset(&st, 0, sizeof(st));
       }
     }
-    out->push_back({de->d_name, dir_entry_size(&st), static_cast<LPC_INT>(st.st_mtime)});
+    out->push_back({std::string(de->d_name, namelen), dir_entry_size(&st),
+                    static_cast<LPC_INT>(st.st_mtime)});
     count++;
   }
   closedir(dirp);
@@ -220,6 +224,9 @@ bool scan_dir(const char* path, int flags, int max_entries, std::vector<DirEntry
 }
 
 array_t* dir_entries_to_array(const std::vector<DirEntry>& entries, int flags) {
+  if (flags == -1 && !entries.empty() && CONFIG_INT(__MAX_ARRAY_SIZE__) < 3) {
+    error("Illegal array size.\n");
+  }
   array_t* v = allocate_empty_array(entries.size());
 
   for (size_t i = 0; i < entries.size(); i++) {
@@ -348,7 +355,8 @@ int write_file(const char* file, const char* str, int flags) {
  * LPC ints: narrowing them to int would wrap 0x100000002 back to line 2.
  */
 char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
-  const auto read_file_max_size = CONFIG_INT(__MAX_READ_FILE_SIZE__);
+  const auto read_file_max_size = static_cast<int>(
+      std::clamp<LPC_INT>(CONFIG_INT(__MAX_READ_FILE_SIZE__), 0, INT_MAX / 2));
 
   if (lines < 0) {
     debug(file, "read_file: trying to read negative lines: %" LPC_INT_FMTSTR_P, lines);
@@ -394,7 +402,11 @@ char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
  */
 const char* read_file_text(const char* real_file, LPC_INT start, LPC_INT lines, int max_size,
                            char* buff, const char** why) {
-  const auto read_file_max_size = max_size;
+  if (max_size < 0) {
+    *why = "invalid max size";
+    return nullptr;
+  }
+  const int read_file_max_size = std::min(max_size, INT_MAX / 2);
   char* const the_buff = buff;
 
   if (lines < 0) {
@@ -421,6 +433,11 @@ const char* read_file_text(const char* real_file, LPC_INT start, LPC_INT lines, 
 
   } catch (fs::filesystem_error& err) {
     *why = "filesystem error";
+    return nullptr;
+  }
+
+  if (read_file_max_size == 0) {
+    *why = "read error";
     return nullptr;
   }
 

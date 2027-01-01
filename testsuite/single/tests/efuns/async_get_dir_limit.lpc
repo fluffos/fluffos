@@ -44,6 +44,15 @@ void finish() {
   RELEASE_LATCH(LATCH);
 }
 
+void got_detail_tiny(mixed entries) {
+  if (finished) {
+    return;
+  }
+  set_config(MAX_ARRAY_SIZE_SLOT, orig_max);
+  ASSERT_EQ(({}), entries);
+  finish();
+}
+
 void got(mixed names) {
   if (finished) {
     return;
@@ -54,7 +63,12 @@ void got(mixed names) {
     ASSERT_EQ(LIMIT, sizeof(names));
     ASSERT_EQ(get_dir(DIR)[0..LIMIT - 1], names);
   }
-  finish();
+  // Also verify flags == -1 when maximum array size is lowered below 3 while
+  // the request is in flight (each detail entry is a 3-element array), and
+  // verify sync get_dir(DIR, -1) throws cleanly without leaking under limit 2.
+  async_get_dir(DIR, -1, (: got_detail_tiny :));
+  set_config(MAX_ARRAY_SIZE_SLOT, 2);
+  ASSERT(catch(get_dir(DIR, -1)));
 }
 
 void gave_up() {
