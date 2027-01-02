@@ -158,6 +158,52 @@ bool scan_dir(const char* path, int flags, int max_entries, std::vector<DirEntry
     }
   }
 
+#ifndef _WIN32
+  /* Open first and inspect via dirfd()/fstatat() to avoid a stat()->opendir()
+   * TOCTOU window on temppath. */
+  dirp = opendir(temppath);
+  if (dirp != nullptr) {
+    if (*p != '\0' && strcmp(temppath, ".") != 0) {
+      int const dfd = dirfd(dirp);
+      if (dfd < 0 || fstat(dfd, &st) < 0) {
+        closedir(dirp);
+        return false;
+      }
+      closedir(dirp);
+      if (*p == '/' && *(p + 1) != '\0') {
+        p++;
+      }
+      out->push_back({p, dir_entry_size(&st), static_cast<LPC_INT>(st.st_mtime)});
+      return true;
+    }
+  } else {
+    int const open_err = errno;
+    if (*p == '\0') {
+      return false;
+    }
+    if (p != temppath) {
+      strcpy(regexppath, p + 1);
+      *p = '\0';
+    } else {
+      strcpy(regexppath, p);
+      strcpy(temppath, ".");
+    }
+    if ((dirp = opendir(temppath)) == nullptr) {
+      return false;
+    }
+    if (open_err == ENOTDIR) {
+      int const dfd = dirfd(dirp);
+      if (dfd < 0 || fstatat(dfd, regexppath, &st, 0) < 0) {
+        closedir(dirp);
+        return false;
+      }
+      closedir(dirp);
+      out->push_back({regexppath, dir_entry_size(&st), static_cast<LPC_INT>(st.st_mtime)});
+      return true;
+    }
+    do_match = 1;
+  }
+#else
   if (stat(temppath, &st) < 0) {
     if (*p == '\0') {
       return false;
@@ -180,6 +226,7 @@ bool scan_dir(const char* path, int flags, int max_entries, std::vector<DirEntry
   if ((dirp = opendir(temppath)) == nullptr) {
     return false;
   }
+#endif
   endtemp = temppath + strlen(temppath);
 
   // Append '/' only if it fits (leaving room for the terminator); the
@@ -202,6 +249,12 @@ bool scan_dir(const char* path, int flags, int max_entries, std::vector<DirEntry
        * We'll have to .... sigh.... stat() the file to get some add'tl
        * info.
        */
+#ifndef _WIN32
+      int const dfd = dirfd(dirp);
+      if (dfd < 0 || fstatat(dfd, de->d_name, &st, 0) != 0) {
+        memset(&st, 0, sizeof(st));
+      }
+#else
       size_t const avail = sizeof(temppath) - (size_t)(endtemp - temppath);
       if (namelen < avail) {
         memcpy(endtemp, de->d_name, namelen + 1);
@@ -212,6 +265,7 @@ bool scan_dir(const char* path, int flags, int max_entries, std::vector<DirEntry
         // Combined path too long to form; can't stat it, report zeroed info.
         memset(&st, 0, sizeof(st));
       }
+#endif
     }
     out->push_back({std::string(de->d_name, namelen), dir_entry_size(&st),
                     static_cast<LPC_INT>(st.st_mtime)});
@@ -355,7 +409,7 @@ int write_file(const char* file, const char* str, int flags) {
  * start/lines (and the offsets/lengths of read_bytes/write_bytes below) are
  * LPC ints: narrowing them to int would wrap 0x100000002 back to line 2.
  */
-char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
+char* read_file(const char* file, LPC_INT start, LPC_INT lines, size_t* out_len) {
   const auto read_file_max_size = static_cast<int>(
       std::clamp<LPC_INT>(CONFIG_INT(__MAX_READ_FILE_SIZE__), 0, INT_MAX / 2));
 
@@ -391,7 +445,14 @@ char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
     debug(file, "read_file: %s: %s.\n", why, file);
     return nullptr;
   }
-  return string_copy(text, "read_file: result");
+  size_t const len = strnlen(text, static_cast<size_t>(read_file_max_size));
+  char* res = new_string(len, "read_file: result");
+  memcpy(res, text, len);
+  res[len] = '\0';
+  if (out_len) {
+    *out_len = len;
+  }
+  return res;
 }
 
 /*

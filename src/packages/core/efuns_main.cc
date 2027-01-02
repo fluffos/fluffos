@@ -1754,12 +1754,12 @@ vm::Value f_read_file(vm::EfunArgs&, vm::StringArg file, std::optional<LPC_INT> 
   char* str;
   LPC_INT start = start_arg.value_or(0), len = len_arg.value_or(0);
 
-  str = read_file(file.c_str(), start, len);
+  size_t rlen = 0;
+  str = read_file(file.c_str(), start, len, &rlen);
   if (!str) {
     return 0;
   }
-  /* Bound the NUL scan by the counted allocation size. */
-  return file_text_value(str, MSTR_SIZE(str));
+  return file_text_value(str, rlen);
 }
 
 #endif

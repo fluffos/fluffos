@@ -17,7 +17,7 @@
 vm::Value check_valid_path(const char*, object_t*, const char* const, int);
 void dump_file_descriptors(outbuffer_t*);
 
-char* read_file(const char*, LPC_INT, LPC_INT);
+char* read_file(const char*, LPC_INT, LPC_INT, size_t* out_len = nullptr);
 /* read_file()'s file work without any LPC state, for async_read_file(): see
  * file.cc. */
 const char* read_file_text(const char* real_file, LPC_INT start, LPC_INT lines, int max_size,
