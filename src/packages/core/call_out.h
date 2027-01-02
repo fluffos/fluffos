@@ -17,6 +17,9 @@
 #endif
 #endif
 
+enum class CallOutState : uint8_t { Allocating, Scheduled, Running, Freed };
+enum class CallOutKind : uint8_t { StringApply, Funptr, TimerPromise };
+
 typedef struct pending_call_s {
   uint64_t target_time;
   union string_or_func function;
@@ -26,6 +29,8 @@ typedef struct pending_call_s {
   LPC_INT handle;
   struct TickEvent* tick_event;
   bool is_walltime;
+  CallOutState state;
+  CallOutKind kind;
   /* The promise for this call_out's completion: settled when it fires
    * (with the callback's return value; 0 for a timer-only entry) or
    * rejected if it is removed / its object destructed. A timer-only

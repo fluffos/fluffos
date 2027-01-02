@@ -337,9 +337,23 @@ void preload(string file) {
 // Only the probe path is special; everything else is allowed, which is what
 // this mudlib did before it had a valid_read() at all (a missing apply reads
 // as "allow" in check_valid_path()).
+nosave function valid_read_probe;
+nosave function valid_write_probe;
+nosave function valid_socket_probe;
+
+public void set_valid_read_probe(function f) { valid_read_probe = f; }
+public void set_valid_write_probe(function f) { valid_write_probe = f; }
+public void set_valid_socket_probe(function f) { valid_socket_probe = f; }
+
 mixed valid_read(string file, object ob, string func) {
   if (strsrch(file, "valid_read_promise_probe") != -1) {
     return promise_create();
+  }
+  if (valid_read_probe && strsrch(file, "pkg_sm") != -1) {
+    mixed r = evaluate(valid_read_probe, file, ob, func);
+    if (intp(r) && !r) {
+      return 0;
+    }
   }
   // Chain to /inherit/master/valid, do not just return 1: that copy counts
   // the apply for the suite's "MASTER valid inherit functions are not being
@@ -348,6 +362,26 @@ mixed valid_read(string file, object ob, string func) {
   // AGENTS.md section 13.16) fails the suite instead of passing silently.
   // Shadowing it outright quietly disabled both.
   return ::valid_read(file, ob, func);
+}
+
+int valid_write(string file, mixed ob, string func) {
+  if (valid_write_probe && (strsrch(file, "pkg_sm") != -1 || strsrch(file, "db_sm") != -1)) {
+    mixed r = evaluate(valid_write_probe, file, ob, func);
+    if (intp(r) && !r) {
+      return 0;
+    }
+  }
+  return ::valid_write(file, ob, func);
+}
+
+int valid_socket(object caller, string func, mixed *info) {
+  if (valid_socket_probe) {
+    mixed r = evaluate(valid_socket_probe, caller, func, info);
+    if (intp(r) && !r) {
+      return 0;
+    }
+  }
+  return ::valid_socket(caller, func, info);
 }
 
 void log_error(string, string message) {

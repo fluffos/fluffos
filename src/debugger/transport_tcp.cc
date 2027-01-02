@@ -173,14 +173,14 @@ void close_client_now() {
 void on_read(struct bufferevent* bev, void* /*ctx*/) {
   try {
     auto& s = g_session;
-    if (bev != s.client || s.pending_close) {
+    if (bev != s.client || s.is_closing()) {
       return;
     }
     bool framing_error = false;
     {
       CallbackScope cb_scope;
       struct evbuffer* in = bufferevent_get_input(bev);
-      while (s.client == bev && !s.pending_close) {
+      while (s.client == bev && !s.is_closing()) {
         size_t const avail = evbuffer_get_length(in);
         if (avail == 0) {
           break;
@@ -194,9 +194,9 @@ void on_read(struct bufferevent* bev, void* /*ctx*/) {
             s.inbuf, s.frame_state, buf, n,
             [bev](std::string&& msg) {
               dispatch_message(msg);
-              return g_session.client == bev && !g_session.pending_close;
+              return g_session.client == bev && !g_session.is_closing();
             },
-            []() { return g_session.authed ? kMaxInboundMsg : kMaxPreAuthMsgBytes; });
+            []() { return g_session.is_attached() ? kMaxInboundMsg : kMaxPreAuthMsgBytes; });
         if (!ok) {
           debug_message("Debugger: closing a TCP client that does not speak DAP framing.\n");
           s.inbuf.clear();
@@ -211,9 +211,9 @@ void on_read(struct bufferevent* bev, void* /*ctx*/) {
       close_client_now();
       return;
     }
-    if (s.client == bev && s.pending_close) {
+    if (s.client == bev && s.is_closing()) {
       struct evbuffer* out = bufferevent_get_output(bev);
-      if (s.force_close || !out || evbuffer_get_length(out) == 0) {
+      if (s.is_force_closing() || !out || evbuffer_get_length(out) == 0) {
         close_client_now();
       }
     }
@@ -225,9 +225,9 @@ void on_read(struct bufferevent* bev, void* /*ctx*/) {
 void on_write(struct bufferevent* bev, void* /*ctx*/) {
   try {
     auto& s = g_session;
-    if (bev == s.client && s.pending_close) {
+    if (bev == s.client && s.is_closing()) {
       struct evbuffer* out = bufferevent_get_output(bev);
-      if (s.force_close || !out || evbuffer_get_length(out) == 0) {
+      if (s.is_force_closing() || !out || evbuffer_get_length(out) == 0) {
         close_client_now();
       }
     }
@@ -252,17 +252,45 @@ void on_accept(struct evconnlistener* /*listener*/, evutil_socket_t fd, struct s
   try {
     auto& s = g_session;
     std::string const peer = format_peer_ip(addr);
-    auto bit = s.bad_token_by_ip.find(peer);
-    if (bit != s.bad_token_by_ip.end() && monotonic_ms() - bit->second < 1000) {
+    auto is_throttled = [&]() {
+      auto bit = s.bad_token_by_ip.find(peer);
+      return bit != s.bad_token_by_ip.end() && monotonic_ms() - bit->second < 1000;
+    };
+    if (is_throttled()) {
       // A wrong token in the last second from this IP: refuse immediately.
       evutil_closesocket(fd);
       return;
     }
     if (s.client) {
-      // Single-client policy: reject the newcomer, keep the active session.
-      debug_message("Debugger: rejecting second concurrent client.\n");
-      evutil_closesocket(fd);
-      return;
+      if (s.is_closing() && !s.in_transport_callback) {
+        // Previous client is only draining a final response; flush once and yield the slot
+        // so an immediate client reconnect is never rejected spuriously.
+        if (s.conn_state == ClientConnState::kDrainingClose) {
+          struct evbuffer* out = bufferevent_get_output(s.client);
+          evutil_socket_t const old_fd = bufferevent_getfd(s.client);
+          if (out && evbuffer_get_length(out) > 0 && old_fd != -1) {
+            if (evbuffer_unfreeze(out, 1) == 0) {
+              if (evbuffer_write(out, old_fd) < 0) {
+                debug_message("Debugger: evbuffer_write() on closing client failed.\n");
+              }
+              if (evbuffer_freeze(out, 1) != 0) {
+                debug_message("Debugger: evbuffer_freeze() on closing client failed.\n");
+              }
+            }
+          }
+        }
+        close_client_now();
+        // Closing an unauthenticated draining session may just have recorded a cooldown for `peer`.
+        if (is_throttled()) {
+          evutil_closesocket(fd);
+          return;
+        }
+      } else {
+        // Single-client policy: reject the newcomer, keep the active session.
+        debug_message("Debugger: rejecting second concurrent client.\n");
+        evutil_closesocket(fd);
+        return;
+      }
     }
     if (evutil_make_socket_nonblocking(fd) == -1) {
       evutil_closesocket(fd);
@@ -605,6 +633,9 @@ void transport_shutdown() {
     bufferevent_setcb(s.client, nullptr, nullptr, nullptr, nullptr);
     bufferevent_free(s.client);
     s.client = nullptr;
+    s.conn_state = ClientConnState::kDisconnected;
+    s.was_authed_session = false;
+    s.pending_close_since_ms = 0;
   }
   for (auto* l : s.listeners) {
     if (l) {
@@ -659,7 +690,7 @@ void transport_send(const djson& msg) {
     }
     return;
   }
-  if (s.pending_close) {
+  if (s.is_closing()) {
     return;
   }
   char hdr[64];
@@ -713,10 +744,12 @@ void transport_kill_client(bool flush) {
     return;
   }
   struct evbuffer* out = bufferevent_get_output(s.client);
-  bool const was_pending = s.pending_close;
+  bool const was_closing = s.is_closing();
   if (flush && out && evbuffer_get_length(out) > 0) {
-    s.pending_close = true;
-    if (!was_pending) {
+    if (!s.is_force_closing()) {
+      s.conn_state = ClientConnState::kDrainingClose;
+    }
+    if (!was_closing) {
       s.pending_close_since_ms = monotonic_ms();
     }
     if (bufferevent_disable(s.client, EV_READ) != 0) {
@@ -734,10 +767,11 @@ void transport_kill_client(bool flush) {
           debug_message("Debugger: evbuffer_freeze() failed.\n");
         }
       }
-      s.force_close = true;
+      s.conn_state = ClientConnState::kDeferredForceClose;
+    } else if (!s.is_force_closing()) {
+      s.conn_state = ClientConnState::kDrainingClose;
     }
-    s.pending_close = true;
-    if (!was_pending) {
+    if (!was_closing) {
       s.pending_close_since_ms = monotonic_ms();
     }
     if (bufferevent_disable(s.client, EV_READ) != 0) {

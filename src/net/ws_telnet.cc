@@ -1,5 +1,6 @@
 #include "base/std.h"
 
+#include <algorithm>
 #include <event2/buffer.h>
 
 #include <libwebsockets.h>
@@ -108,15 +109,29 @@ int ws_telnet_callback(struct lws* wsi, enum lws_callback_reasons reason, void* 
       if (len <= 0) {
         break;
       }
-      auto ip = pss->user;
-      if (!ip) {
-        // Driver-initiated close pending: the interactive is gone but the
-        // close-after-flush drain may still be running. Discard the input
+      if (!pss || pss->state != WsSessionState::Open || !pss->user) {
+        // Driver-initiated close pending or already closing: discard input
         // instead of hard-closing, or one keystroke from the peer would
-        // truncate the flush; the drain deadline still bounds the session.
+        // truncate the close-after-flush drain.
         break;
       }
-      comm_telnet_received(ip, (const char*)in, len);
+      auto* ip = pss->user;
+      if (ip->phase == ConnPhase::PreLogon) {
+        if (!pss->prelogon_rx) {
+          pss->prelogon_rx = evbuffer_new();
+        }
+        if (pss->prelogon_rx) {
+          size_t const cur = evbuffer_get_length(pss->prelogon_rx);
+          if (cur < MAX_TEXT) {
+            if (evbuffer_add(pss->prelogon_rx, in,
+                             std::min(len, static_cast<size_t>(MAX_TEXT) - cur)) != 0) {
+              lwsl_warn("ws: prelogon_rx evbuffer_add failed.\n");
+            }
+          }
+        }
+        break;
+      }
+      comm_telnet_received(ip, static_cast<const char*>(in), len);
       break;
     }
     default:

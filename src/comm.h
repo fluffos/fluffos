@@ -68,6 +68,8 @@ void set_prompt(const char*);
 int process_user_command(struct interactive_t*);
 void comm_run_scheduled_command(struct interactive_t*);
 int set_call(struct object_t*, struct sentence_t*, int);
+int comm_cancel_input_to(struct interactive_t* ip);
+void comm_reset_apply_cache(struct interactive_t* ip);
 void remove_interactive(struct object_t*, int);
 void conn_close(interactive_t* ip);
 void comm_enter_charmode(struct interactive_t* ip);
@@ -82,6 +84,9 @@ int query_idle(struct object_t*);
 int new_set_snoop(struct object_t*, struct object_t*);
 struct object_t* query_snoop(struct object_t*);
 struct object_t* query_snooping(struct object_t*);
+void comm_detach_snooper(struct object_t* by);
+void comm_detach_snooped(struct interactive_t* ip);
+void comm_snoop_on_exec(struct object_t* to, struct object_t* from);
 #endif
 
 #ifdef DEBUGMALLOC_EXTENSIONS
@@ -96,6 +101,7 @@ int cmd_in_buf(interactive_t* ip);
 void on_user_input(interactive_t* ip, const char* data, size_t len);
 size_t comm_reserve_input_space(interactive_t* ip, size_t min_space);
 void comm_text_received(interactive_t* ip, const char* data, size_t len);
+void comm_ascii_received(interactive_t* ip, const char* data, size_t len);
 void comm_telnet_received(interactive_t* ip, const char* data, size_t len);
 
 #endif /* COMM_H */

@@ -37,6 +37,10 @@ class Transport {
   // process_user_command() to run from the driver's scheduler.
   virtual void schedule_command() = 0;
 
+  // Called once the connection is attached to its user object and logon()
+  // has run, so buffered pre-logon traffic / reads may start flowing.
+  virtual void on_attached() {}
+
   // True when the transport compresses its own byte stream (websocket
   // permessage-deflate, for example). The telnet layer refuses MCCP on
   // such transports -- stacking a second deflate would only re-wrap the

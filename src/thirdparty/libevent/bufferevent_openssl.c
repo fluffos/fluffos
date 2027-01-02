@@ -370,8 +370,9 @@ openssl_write(void *ssl, const unsigned char *buf, size_t len)
 }
 
 static evutil_socket_t
-be_openssl_get_fd(struct bufferevent_ssl *bev_ssl)
+be_openssl_get_fd(void *ssl)
 {
+	struct bufferevent_ssl *bev_ssl = (struct bufferevent_ssl *)ssl;
 	evutil_socket_t fd = EVUTIL_INVALID_SOCKET;
 	BIO *bio = SSL_get_wbio(bev_ssl->ssl);
 	if (bio)
@@ -417,7 +418,7 @@ static struct le_ssl_ops le_openssl_ops = {
 	SSL_handshake_is_ok,
 	SSL_is_want_read,
 	SSL_is_want_write,
-    (evutil_socket_t (*)(void *)) be_openssl_get_fd,
+	be_openssl_get_fd,
 	be_openssl_bio_set_fd,
 	init_bio_counts,
 	decrement_buckets,

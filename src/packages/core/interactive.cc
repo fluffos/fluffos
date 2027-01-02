@@ -8,12 +8,15 @@ int replace_interactive(object_t* ob, object_t* obfrom) {
   if (!obfrom->interactive) {
     error("Bad argument 2 to exec()\n");
   }
+#ifndef NO_SNOOP
+  comm_snoop_on_exec(ob, obfrom);
+#endif
   ob->interactive = obfrom->interactive;
   /*
    * assume the existance of write_prompt and process_input in user.c until
    * proven wrong (after trying to call them).
    */
-  ob->interactive->iflags |= (HAS_WRITE_PROMPT | HAS_PROCESS_INPUT);
+  comm_reset_apply_cache(ob->interactive);
   obfrom->interactive = nullptr;
   ob->interactive->ob = ob;
   ob->flags |= O_ONCE_INTERACTIVE;

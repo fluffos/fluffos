@@ -50,6 +50,8 @@ constexpr int kMaxHandles = 1024;
 constexpr int kPipeBuf = 4096;
 
 enum class HandleState : uint8_t { Created, Running, Done };
+enum class PipeReadState : uint8_t { Closed, Reading, Eof };
+enum class StdinState : uint8_t { Open, ClosingAfterFlush, Closed };
 
 struct PipeWatch {
   int handle;
@@ -70,8 +72,8 @@ struct ExternalHandle {
   std::string out;
   std::string err;
   LPC_INT exit_code = -1;
-  bool out_eof = false;
-  bool err_eof = false;
+  PipeReadState out_state = PipeReadState::Closed;
+  PipeReadState err_state = PipeReadState::Closed;
   bool status_done = false;
   evutil_socket_t out_fd = -1;
   evutil_socket_t err_fd = -1;
@@ -82,8 +84,7 @@ struct ExternalHandle {
   PipeWatch* out_watch = nullptr;
   PipeWatch* err_watch = nullptr;
   std::string in_buf;
-  bool in_closed = false;
-  bool close_stdin_after_flush = false;
+  StdinState stdin_state = StdinState::Open;
   bool stdin_retry_armed = false;
 #ifndef _WIN32
   pid_t pid = -1;
@@ -197,7 +198,7 @@ void close_pipe_fd(evutil_socket_t* fd) {
 }
 
 bool stdin_writable(const ExternalHandle* h) {
-  if (h->in_closed) {
+  if (h->stdin_state == StdinState::Closed) {
     return false;
   }
 #ifdef _WIN32
@@ -216,6 +217,34 @@ void close_win32_stdin(ExternalHandle* h) {
   }
 }
 #endif
+
+void close_pipe_reader(ExternalHandle* h, int stream) {
+  if (stream == 0) {
+    h->out_state = PipeReadState::Eof;
+    if (h->ev_out) {
+      event_free(h->ev_out);
+      h->ev_out = nullptr;
+    }
+    delete h->out_watch;
+    h->out_watch = nullptr;
+    if (h->out_fd >= 0) {
+      if (h->out_fd != h->in_fd) {
+        close_pipe_fd(&h->out_fd);
+      } else {
+        h->out_fd = -1;
+      }
+    }
+  } else {
+    h->err_state = PipeReadState::Eof;
+    if (h->ev_err) {
+      event_free(h->ev_err);
+      h->ev_err = nullptr;
+    }
+    delete h->err_watch;
+    h->err_watch = nullptr;
+    close_pipe_fd(&h->err_fd);
+  }
+}
 
 void free_pipe_events(ExternalHandle* h) {
   if (h->ev_out) {
@@ -244,6 +273,10 @@ void free_pipe_events(ExternalHandle* h) {
   }
   close_pipe_fd(&h->out_fd);
   close_pipe_fd(&h->err_fd);
+  h->out_state = PipeReadState::Closed;
+  h->err_state = PipeReadState::Closed;
+  h->stdin_state = StdinState::Closed;
+  h->in_buf.clear();
 }
 
 vm::Value external_result(const std::string& out, const std::string& err, LPC_INT code) {
@@ -336,7 +369,7 @@ void try_finish_handle(int id) {
   if (h->state != HandleState::Running) {
     return;
   }
-  if (!h->out_eof || !h->err_eof || !h->status_done) {
+  if (h->out_state != PipeReadState::Eof || h->err_state != PipeReadState::Eof || !h->status_done) {
     return;
   }
   h->state = HandleState::Done;
@@ -434,11 +467,13 @@ void post_child_exit(ChildExitNote note) {
 void on_handle_pipe_read(evutil_socket_t fd, short /*what*/, void* arg) {
   auto* watch = static_cast<PipeWatch*>(arg);
   int const id = watch->handle;
+  uint64_t const watch_gen = watch->gen;
+  int const stream = watch->stream;
   if (id < 1 || id > static_cast<int>(g_handles.size()) || !g_handles[id - 1]) {
     return;
   }
   ExternalHandle* h = g_handles[id - 1];
-  if (h->gen != watch->gen) {
+  if (h->gen != watch_gen) {
     return;
   }
   char buf[kPipeBuf];
@@ -451,7 +486,7 @@ void on_handle_pipe_read(evutil_socket_t fd, short /*what*/, void* arg) {
     if (cc > 0) {
       buf[cc] = '\0';
       auto res = u8_sanitize(buf);
-      append_capped(watch->stream == 0 ? h->out : h->err, res.c_str(), res.size());
+      append_capped(stream == 0 ? h->out : h->err, res.c_str(), res.size());
       continue;
     }
     if (cc < 0) {
@@ -468,11 +503,9 @@ void on_handle_pipe_read(evutil_socket_t fd, short /*what*/, void* arg) {
       }
 #endif
     }
-    if (watch->stream == 0) {
-      h->out_eof = true;
-    } else {
-      h->err_eof = true;
-    }
+    // Disarm EV_READ | EV_PERSIST and close the read end right on EOF/error so
+    // an idle closed pipe never busy-spins while waiting on the other stream or waitpid.
+    close_pipe_reader(h, stream);
     try_finish_handle(id);
     return;
   }
@@ -486,18 +519,21 @@ void arm_pipe_reader(ExternalHandle* h, int id, int stream, evutil_socket_t fd) 
     h->out_watch = watch;
     h->ev_out = ev;
     h->out_fd = fd;
+    h->out_state = PipeReadState::Reading;
   } else {
     h->err_watch = watch;
     h->ev_err = ev;
     h->err_fd = fd;
+    h->err_state = PipeReadState::Reading;
   }
-  if (event_add(ev, nullptr) != 0) {
+  if (!ev || event_add(ev, nullptr) != 0) {
     debug_message("external: event_add(pipe reader) failed.\n");
+    close_pipe_reader(h, stream);
   }
 }
 
 void close_stdin_write(ExternalHandle* h) {
-  if (h->in_closed) {
+  if (h->stdin_state == StdinState::Closed) {
     return;
   }
   if (h->ev_in) {
@@ -519,7 +555,7 @@ void close_stdin_write(ExternalHandle* h) {
       close_pipe_fd(&h->in_fd);
     }
   }
-  h->in_closed = true;
+  h->stdin_state = StdinState::Closed;
   h->in_buf.clear();
 }
 
@@ -607,7 +643,7 @@ void flush_stdin(ExternalHandle* h, int id) {
       }
       h->in_buf.erase(0, static_cast<size_t>(written));
     }
-    if (h->close_stdin_after_flush) {
+    if (h->stdin_state == StdinState::ClosingAfterFlush) {
       close_stdin_write(h);
     }
     return;
@@ -646,13 +682,13 @@ void flush_stdin(ExternalHandle* h, int id) {
   if (h->ev_in) {
     event_del(h->ev_in);
   }
-  if (h->close_stdin_after_flush) {
+  if (h->stdin_state == StdinState::ClosingAfterFlush) {
     close_stdin_write(h);
   }
 }
 
 int queue_stdin(ExternalHandle* h, int id, const char* data, size_t len) {
-  if (h->in_closed || h->close_stdin_after_flush || h->state == HandleState::Done) {
+  if (h->stdin_state != StdinState::Open || h->state == HandleState::Done) {
     return 0;
   }
   append_capped(h->in_buf, data, len);
@@ -922,7 +958,7 @@ int spawn_handle_win32(ExternalHandle* h, int id) {
   }
   CloseHandle(stdin_rd);
   h->pi = processInfo;
-  h->err_eof = true;
+  h->err_state = PipeReadState::Eof;
   arm_pipe_reader(h, id, 0, sv[1]);
   h->in_handle = stdin_wr;
   flush_stdin(h, id);
@@ -1133,7 +1169,8 @@ int external_start(int which, svalue_t* args, svalue_t* arg1, svalue_t* arg2, sv
   std::string cmdline = cmd + " ";
 
   if (args->type == T_ARRAY) {
-    std::vector<std::string> argv(args->u.arr->size);
+    std::vector<std::string> argv;
+    argv.reserve(args->u.arr->size);
     for (int i = 0; i < args->u.arr->size; i++) {
       auto item = args->u.arr->item[i];
       if (item.type != T_STRING) {
@@ -1191,6 +1228,8 @@ int external_start(int which, svalue_t* args, svalue_t* arg1, svalue_t* arg2, sv
   if (!win32_create_process(&cmdline, reinterpret_cast<HANDLE>(sv[0]),
                             reinterpret_cast<HANDLE>(sv[0]), reinterpret_cast<HANDLE>(sv[0]),
                             &processInfo)) {
+    evutil_closesocket(sv[0]);
+    socket_close(fd, SC_FORCE | SC_FINAL_CLOSE);
     error("CreateProcess() in external_start() failed: %s\n", strerror(errno));
     return EESOCKET;
   }
@@ -1241,6 +1280,9 @@ void mark_external() {
 
 #ifdef F_EXTERNAL_CREATE
 vm::Value f_external_create(vm::EfunArgs&, LPC_INT command, vm::Arg args) {
+  if (!current_object || (current_object->flags & O_DESTRUCTED)) {
+    error("external_create: destructed object cannot create handle.\n");
+  }
   /* Allocation is not privileged; valid_socket is checked at run. */
   int const cmd = validate_cmd_index(command);
   std::vector<std::string> extra;
@@ -1260,19 +1302,31 @@ vm::Value f_external_create(vm::EfunArgs&, LPC_INT command, vm::Arg args) {
 
 #ifdef F_EXTERNAL_RUN
 vm::Value f_external_run(vm::EfunArgs&, LPC_INT handle) {
+  if (!current_object || (current_object->flags & O_DESTRUCTED)) {
+    error("external_run: destructed object cannot run handle.\n");
+  }
   int const id = static_cast<int>(handle);
   ExternalHandle* h = lookup_handle(id, /*require_owner=*/1);
   if (h->state != HandleState::Created) {
     error("external_run: handle has already been started.\n");
   }
+  uint64_t const expected_gen = h->gen;
   if (!check_valid_socket("external", -1, current_object, "N/A", -1)) {
     promise_t* p = promise_alloc(PromiseKind::kExternal);
     reject_with_number(p, EESECURITY);
     return vm::Value::refed(p);
   }
+  if (!current_object || (current_object->flags & O_DESTRUCTED)) {
+    promise_t* p = promise_alloc(PromiseKind::kExternal);
+    reject_with_number(p, EESECURITY);
+    return vm::Value::refed(p);
+  }
   /* check_valid_socket() is a master apply: the owner may have been
-   * destructed and this slot reused. Re-lookup before spawn. */
+   * destructed and this slot reused. Re-lookup and verify generation. */
   h = lookup_handle(id, /*require_owner=*/1);
+  if (h->gen != expected_gen) {
+    error("external_run: handle was replaced during valid_socket.\n");
+  }
   if (h->state != HandleState::Created) {
     error("external_run: handle has already been started.\n");
   }
@@ -1300,7 +1354,17 @@ vm::Value f_external_start(vm::EfunArgs& f, LPC_INT command, vm::Arg args,
     /* Issue #1319 omit-callback form: same efun, no callbacks, promise of
      * ({ stdout, stderr, exit_code }). Classic 4/5-arg path below is
      * unchanged. Drive stdin on a handle with external_write(). */
+    if (!current_object || (current_object->flags & O_DESTRUCTED)) {
+      promise_t* p = promise_alloc(PromiseKind::kExternal);
+      reject_with_number(p, EESECURITY);
+      return vm::Value::refed(p);
+    }
     if (!check_valid_socket("external", -1, current_object, "N/A", -1)) {
+      promise_t* p = promise_alloc(PromiseKind::kExternal);
+      reject_with_number(p, EESECURITY);
+      return vm::Value::refed(p);
+    }
+    if (!current_object || (current_object->flags & O_DESTRUCTED)) {
       promise_t* p = promise_alloc(PromiseKind::kExternal);
       reject_with_number(p, EESECURITY);
       return vm::Value::refed(p);
@@ -1333,7 +1397,13 @@ vm::Value f_external_start(vm::EfunArgs& f, LPC_INT command, vm::Arg args,
         "from external_create().\n");
   }
 
+  if (!current_object || (current_object->flags & O_DESTRUCTED)) {
+    return EESECURITY;
+  }
   if (!check_valid_socket("external", -1, current_object, "N/A", -1)) {
+    return EESECURITY;
+  }
+  if (!current_object || (current_object->flags & O_DESTRUCTED)) {
     return EESECURITY;
   }
   auto which = command;
@@ -1401,7 +1471,10 @@ vm::Value f_external_write(vm::EfunArgs&, LPC_INT handle, vm::StringArg data) {
 void f_external_close_stdin(vm::EfunArgs&, LPC_INT handle) {
   int const id = static_cast<int>(handle);
   ExternalHandle* h = lookup_handle(id, /*require_owner=*/1);
-  h->close_stdin_after_flush = true;
+  if (h->stdin_state == StdinState::Closed) {
+    return;
+  }
+  h->stdin_state = StdinState::ClosingAfterFlush;
   if (h->state == HandleState::Running) {
     flush_stdin(h, id);
   }

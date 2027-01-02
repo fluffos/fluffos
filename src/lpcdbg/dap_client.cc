@@ -414,7 +414,9 @@ void DapClient::close_bev_only() {
     bufferevent_free(bev_);
     bev_ = nullptr;
   }
-  connected_ = false;
+  if (conn_state_ != ConnState::kClosing) {
+    conn_state_ = ConnState::kDisconnected;
+  }
 }
 
 void DapClient::on_read(struct bufferevent* /*bev*/, void* ctx) {
@@ -471,7 +473,7 @@ void DapClient::handle_read() {
       if (!parser_.feed(std::string_view(buf, n), msgs, &msg_bytes, perr)) {
         read_err_ = std::move(perr);
         close_bev_only();
-        if (!closing_) {
+        if (conn_state_ != ConnState::kClosing) {
           enqueue_event(
               nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}},
               read_err_.size() + 64);
@@ -509,7 +511,7 @@ void DapClient::handle_read() {
   } catch (const std::exception& e) {
     read_err_ = std::string("Protocol error: ") + e.what();
     close_bev_only();
-    if (!closing_) {
+    if (conn_state_ != ConnState::kClosing) {
       enqueue_event(
           nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}},
           read_err_.size() + 64);
@@ -528,7 +530,7 @@ void DapClient::handle_bev_event(short what) {
         }
       }
       close_bev_only();
-      if (!closing_) {
+      if (conn_state_ != ConnState::kClosing) {
         enqueue_event(
             nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}});
       }
@@ -560,7 +562,7 @@ bool DapClient::connect(const std::string& host, int port, std::string& err, int
     }
   }
 
-  closing_ = false;
+  conn_state_ = ConnState::kDisconnected;
   read_err_.clear();
   parser_.reset();
 
@@ -656,13 +658,14 @@ bool DapClient::connect(const std::string& host, int port, std::string& err, int
     close();
     return false;
   }
-  connected_ = true;
+  conn_state_ = ConnState::kConnected;
   return true;
 }
 
 void DapClient::close() {
-  closing_ = true;
+  conn_state_ = ConnState::kClosing;
   close_bev_only();
+  conn_state_ = ConnState::kDisconnected;
   inflight_reqs_.clear();
   responses_.clear();
   events_.clear();
@@ -674,7 +677,7 @@ void DapClient::close() {
 int DapClient::next_seq() { return seq_++; }
 
 bool DapClient::write_frame(const nlohmann::json& msg, std::string& err) {
-  if (!bev_ || !connected_) {
+  if (!bev_ || conn_state_ != ConnState::kConnected) {
     err = "Not connected";
     return false;
   }
@@ -684,7 +687,7 @@ bool DapClient::write_frame(const nlohmann::json& msg, std::string& err) {
     err = "Outbound DAP write buffer limit exceeded";
     read_err_ = err;
     close_bev_only();
-    if (!closing_) {
+    if (conn_state_ != ConnState::kClosing) {
       enqueue_event(
           nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}},
           read_err_.size() + 64);
@@ -696,7 +699,7 @@ bool DapClient::write_frame(const nlohmann::json& msg, std::string& err) {
     err = "Failed to queue DAP frame for send";
     read_err_ = err;
     close_bev_only();
-    if (!closing_) {
+    if (conn_state_ != ConnState::kClosing) {
       enqueue_event(
           nlohmann::json{{"type", "event"}, {"event", "_closed"}, {"body", {{"reason", read_err_}}}},
           read_err_.size() + 64);
@@ -721,7 +724,7 @@ bool DapClient::send_async(const std::string& command, const nlohmann::json& arg
 bool DapClient::request(const std::string& command, const nlohmann::json& arguments, int timeout_ms,
                         nlohmann::json& out_resp, std::string& err) {
   out_resp = nlohmann::json();
-  if (!bev_ || !connected_ || !base_) {
+  if (!bev_ || conn_state_ != ConnState::kConnected || !base_) {
     err = "Not connected";
     return false;
   }
@@ -762,7 +765,7 @@ bool DapClient::request(const std::string& command, const nlohmann::json& argume
       responses_.erase(it);
       return true;
     }
-    if (!connected_ || closing_) {
+    if (conn_state_ != ConnState::kConnected) {
       err = read_err_.empty() ? ("Connection closed waiting for '" + command + "'") : read_err_;
       return false;
     }
@@ -817,7 +820,7 @@ bool DapClient::wait_any_event(int timeout_ms, nlohmann::json& out_evt, std::str
     if (pop_event(out_evt)) {
       return true;
     }
-    if (!connected_ || closing_) {
+    if (conn_state_ != ConnState::kConnected) {
       err = read_err_.empty() ? "Connection closed waiting for event" : read_err_;
       return false;
     }
@@ -872,7 +875,7 @@ bool DapClient::wait_event(const std::string& event_name, int timeout_ms, nlohma
     if (find_in_queue()) {
       return true;
     }
-    if (!connected_ || closing_) {
+    if (conn_state_ != ConnState::kConnected) {
       err = read_err_.empty() ? ("Connection closed waiting for event '" + event_name + "'")
                               : read_err_;
       return false;

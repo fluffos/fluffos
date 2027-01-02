@@ -683,10 +683,9 @@ vm::Value check_all_blocks(int flag) {
     /* now do a mark and sweep check to see what should be alloc'd */
     for (const auto& user : users()) {
       DO_MARK(user, TAG_INTERACTIVE);
-      user->ob->extra_ref++;
-      // FIXME(sunyc): I can't explain this, appearently somewhere
-      // is giving interactive object an addtional ref.
-      user->ob->extra_ref++;
+      if (user->phase != ConnPhase::PreLogon && user->ob && user->ob->interactive == user) {
+        user->ob->extra_ref++;
+      }
 
       if (user->input_to) {
         user->input_to->ob->extra_ref++;
@@ -735,6 +734,7 @@ vm::Value check_all_blocks(int flag) {
     mark_free_sentences();
     mark_iptable();
     mark_stack();
+    mark_recompile_state([](void* p) { DO_MARK(p, TAG_OBJ_VARS); });
     vm::mark_live_values();
     mark_command_giver_stack();
     mark_call_outs();

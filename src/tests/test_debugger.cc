@@ -83,26 +83,15 @@ class DebuggerTest : public ::testing::Test {
     s.coro_tids.clear();
     s.tid_coros.clear();
     s.client_supports_invalidated = false;
-    s.attached = false;
-    s.authed = false;
-    s.ever_authed = false;
-    s.stopped = false;
+    s.conn_state = dbg::ClientConnState::kDisconnected;
+    s.was_authed_session = false;
+    s.run_state = dbg::RunState::kRunning;
     s.stopped_post_fetch = false;
-    s.resume = false;
     s.in_hook = false;
     s.in_error_hook = false;
-    s.pause_pending = false;
     s.pause_reason = nullptr;
     s.pause_desc = nullptr;
-    s.step_mode = dbg::StepMode::kNone;
-    s.step_await_coro = 0;
-    s.step_await_mode = dbg::StepMode::kNone;
-    s.step_depth = 0;
-    s.step_file.clear();
-    s.step_line = 0;
-    s.step_instruction = false;
-    dbg::invalidate_step_run_cache();
-    dbg::invalidate_step_depth_cache();
+    dbg::clear_step_state();
     dbg::invalidate_bp_cache();
     s.pre_auth_msgs = 0;
     s.bad_msgs_logged = 0;
@@ -110,8 +99,6 @@ class DebuggerTest : public ::testing::Test {
     s.outq.clear();
     s.inbuf.clear();
     s.frame_state = {};
-    s.pending_close = false;
-    s.force_close = false;
     s.pending_close_since_ms = 0;
     s.connect_time_ms = 0;
     s.client_addr.clear();
@@ -232,7 +219,7 @@ TEST_F(DebuggerTest, HookApiIsNoOpWhenDetached) {
   EXPECT_EQ(g_lpc_debug_flags, 0u) << "debug_break() must not arm anything while detached";
 
   lpc_debugger_on_error("test error", 0);
-  EXPECT_FALSE(dbg::g_session.stopped);
+  EXPECT_FALSE(dbg::g_session.is_stopped());
 
   lpc_debugger_on_program_loaded(nullptr);
   lpc_debugger_on_program_freed(nullptr);
@@ -504,8 +491,8 @@ TEST_F(DebuggerTest, HotReloadReportsABreakpointWhoseLineMoved) {
            "}\n";
   }
   auto& s = dbg::g_session;
-  bool const was_attached = s.attached;
-  s.attached = true;  // breakpoint events go only to an attached client
+  dbg::ClientConnState const was_conn = s.conn_state;
+  s.conn_state = dbg::ClientConnState::kAttached;  // breakpoint events go only to an attached client
   s.outq.clear();
   {
     error_context_t econ{};
@@ -518,7 +505,7 @@ TEST_F(DebuggerTest, HotReloadReportsABreakpointWhoseLineMoved) {
     }
     pop_context(&econ);
   }
-  s.attached = was_attached;
+  s.conn_state = was_conn;
 
   int moved_to = 0;
   for (const auto& text : s.outq) {
@@ -956,17 +943,17 @@ TEST_F(DebuggerTest, SetVariableKeepsDisplacedValueAliveForAPausedStore) {
 
   // Kept while stopped or in hook, then released once resumed and idle (even
   // while still attached).
-  bool const was_attached = dbg::g_session.attached;
-  bool const was_stopped = dbg::g_session.stopped;
-  dbg::g_session.attached = true;
-  dbg::g_session.stopped = true;
+  dbg::ClientConnState const was_conn = dbg::g_session.conn_state;
+  dbg::RunState const was_run = dbg::g_session.run_state;
+  dbg::g_session.conn_state = dbg::ClientConnState::kAttached;
+  dbg::g_session.run_state = dbg::RunState::kStopped;
   dbg::release_displaced();
   EXPECT_EQ(dbg::g_session.displaced.size(), 1u) << "kept while VM is stopped";
-  dbg::g_session.stopped = false;
+  dbg::g_session.run_state = dbg::RunState::kRunning;
   dbg::release_displaced();
   EXPECT_TRUE(dbg::g_session.displaced.empty());
-  dbg::g_session.stopped = was_stopped;
-  dbg::g_session.attached = was_attached;
+  dbg::g_session.run_state = was_run;
+  dbg::g_session.conn_state = was_conn;
   dbg::g_session.handles.clear();
 }
 
@@ -1276,8 +1263,8 @@ TEST_F(DebuggerTest, ReadMudlibFileReturnsRealContentAndRejectsTraversal) {
 // (format_peer_ip() always formats an actual peer IP address).
 TEST_F(DebuggerTest, AttachSucceedsWhenValidDebuggerApproves) {
   auto& s = dbg::g_session;
-  s.attached = false;
-  s.authed = false;
+  s.conn_state = dbg::ClientConnState::kDisconnected;
+  s.was_authed_session = false;
   s.outq.clear();
   s.client_addr = "203.0.113.7";  // an arbitrary non-sentinel "real" peer IP
 
@@ -1289,22 +1276,22 @@ TEST_F(DebuggerTest, AttachSucceedsWhenValidDebuggerApproves) {
   ASSERT_FALSE(s.outq.empty());
   dbg::djson resp = dbg::djson::parse(s.outq.front());
   EXPECT_TRUE(resp["success"].get<bool>()) << resp.dump();
-  EXPECT_TRUE(s.attached);
+  EXPECT_TRUE(s.is_attached());
 
   // Leave the session as this test found it: update_flags() recomputes
-  // g_lpc_debug_flags purely from session state, so a bare `s.attached =
-  // false` without it would leave the real (eval-loop-hot-path) flag
+  // g_lpc_debug_flags purely from session state, so a bare `s.conn_state =
+  // kDisconnected` without it would leave the real (eval-loop-hot-path) flag
   // stuck reporting ATTACHED after this test returns.
-  s.attached = false;
-  s.authed = false;
+  s.conn_state = dbg::ClientConnState::kDisconnected;
+  s.was_authed_session = false;
   s.outq.clear();
   dbg::update_flags();
 }
 
 TEST_F(DebuggerTest, AttachDeniedWhenValidDebuggerRejects) {
   auto& s = dbg::g_session;
-  s.attached = false;
-  s.authed = false;
+  s.conn_state = dbg::ClientConnState::kDisconnected;
+  s.was_authed_session = false;
   s.outq.clear();
   s.client_addr = "DENY_ME_DEBUGGER";
 
@@ -1313,8 +1300,7 @@ TEST_F(DebuggerTest, AttachDeniedWhenValidDebuggerRejects) {
   ASSERT_FALSE(s.outq.empty());
   dbg::djson resp = dbg::djson::parse(s.outq.back());
   EXPECT_FALSE(resp["success"].get<bool>()) << resp.dump();
-  EXPECT_FALSE(s.attached) << "master::valid_debugger() denial must not attach the session";
-  EXPECT_FALSE(s.authed);
+  EXPECT_FALSE(s.is_attached()) << "master::valid_debugger() denial must not attach the session";
 
   s.outq.clear();
 }
@@ -1332,8 +1318,8 @@ TEST_F(DebuggerTest, AttachDeniedWhenValidDebuggerRejects) {
 // the core guarantee; the response-shape checks confirm graceful handling.
 TEST_F(DebuggerTest, MalformedFieldTypesAreHandledWithoutThrowing) {
   auto& s = dbg::g_session;
-  s.attached = false;
-  s.authed = false;
+  s.conn_state = dbg::ClientConnState::kDisconnected;
+  s.was_authed_session = false;
   s.client_addr = "203.0.113.7";
 
   // 1) Non-string "type": rejected before handle_request(), no response queued.
@@ -1364,8 +1350,8 @@ TEST_F(DebuggerTest, MalformedFieldTypesAreHandledWithoutThrowing) {
     EXPECT_EQ(resp["command"].get<std::string>(), "initialize");
   }
 
-  s.attached = false;
-  s.authed = false;
+  s.conn_state = dbg::ClientConnState::kDisconnected;
+  s.was_authed_session = false;
   s.outq.clear();
   dbg::update_flags();
 }
@@ -1422,9 +1408,8 @@ TEST_F(DebuggerTest, ClientJsonIntCoercionNeverInvokesFloatCastUB) {
   // must get an ordinary response, not a driver abort. (These aborted before
   // the fix, on the sanitizer build.)
   auto& s = dbg::g_session;
-  s.attached = true;
-  s.authed = true;
-  s.stopped = true;  // variables/stackTrace/setVariable are gated on being stopped
+  s.conn_state = dbg::ClientConnState::kAttached;
+  s.run_state = dbg::RunState::kStopped;  // variables/stackTrace/setVariable are gated on being stopped
   for (const char* payload : {
            R"({"type":"request","seq":1,"command":"setBreakpoints","arguments":{"source":{"path":"/x"},"breakpoints":[{"line":1e18}]}})",
            R"({"type":"request","seq":2,"command":"setBreakpoints","arguments":{"source":{"path":"/x"},"lines":[99999999999999999999]}})",
@@ -1436,9 +1421,9 @@ TEST_F(DebuggerTest, ClientJsonIntCoercionNeverInvokesFloatCastUB) {
     dbg::dispatch_message(payload);  // must not abort
     ASSERT_FALSE(s.outq.empty()) << "no response for: " << payload;
   }
-  s.attached = false;
-  s.authed = false;
-  s.stopped = false;
+  s.conn_state = dbg::ClientConnState::kDisconnected;
+  s.was_authed_session = false;
+  s.run_state = dbg::RunState::kRunning;
   s.outq.clear();
   dbg::breakpoints_clear_all();
   dbg::update_flags();
@@ -1457,9 +1442,9 @@ TEST_F(DebuggerTest, ClientJsonIntCoercionNeverInvokesFloatCastUB) {
 // Under ENABLE_SANITIZER this test stack-overflow-aborts without the fix.
 TEST_F(DebuggerTest, DeeplyNestedArgumentsDoesNotOverflowStack) {
   auto& s = dbg::g_session;
-  s.attached = false;  // prove the pre-attach reachability
-  s.authed = false;
-  s.stopped = false;
+  s.conn_state = dbg::ClientConnState::kDisconnected;  // prove the pre-attach reachability
+  s.was_authed_session = false;
+  s.run_state = dbg::RunState::kRunning;
   s.client = nullptr;
 
   // Depth chosen well past the observed ~50k overflow threshold on an 8 MiB
@@ -1561,12 +1546,12 @@ TEST_F(DebuggerTest, FunctionBreakpointsBindToDefiningProgramsAndWaitForLoads) {
   EXPECT_EQ(foo_bindings, 1);
 
   // The pending one binds, with a `changed` event, when a definer loads.
-  bool const was_attached = s.attached;
-  s.attached = true;
+  dbg::ClientConnState const was_conn = s.conn_state;
+  s.conn_state = dbg::ClientConnState::kAttached;
   s.outq.clear();
   object_t* later = LoadFixture("int dbgtest_not_yet_defined() { return 7; }\n",
                                 "dbgtest_fb_later");
-  s.attached = was_attached;
+  s.conn_state = was_conn;
   ASSERT_NE(later, nullptr);
   bool bound = false;
   for (const auto& text : s.outq) {
@@ -1705,13 +1690,12 @@ TEST_F(DebuggerTest, HitConditionRejectsZeroModuloAndOverflow) {
 
 TEST_F(DebuggerTest, SlashAndUnderscoreCustomRequestsWork) {
   auto& s = dbg::g_session;
-  bool const was_attached = s.attached;
-  bool const was_authed = s.authed;
-  bool const was_stopped = s.stopped;
+  dbg::ClientConnState const was_conn = s.conn_state;
+  bool const was_authed = s.was_authed_session;
+  dbg::RunState const was_run = s.run_state;
   bool const was_in_hook = s.in_hook;
-  s.attached = true;
-  s.authed = true;
-  s.stopped = false;
+  s.conn_state = dbg::ClientConnState::kAttached;
+  s.run_state = dbg::RunState::kRunning;
   s.in_hook = false;
 
   auto call = [&](const std::string& json_req) -> dbg::djson {
@@ -1765,9 +1749,9 @@ TEST_F(DebuggerTest, SlashAndUnderscoreCustomRequestsWork) {
   EXPECT_FALSE(rloc["success"].get<bool>()) << rloc.dump();
 
   s.outq.clear();
-  s.attached = was_attached;
-  s.authed = was_authed;
-  s.stopped = was_stopped;
+  s.conn_state = was_conn;
+  s.was_authed_session = was_authed;
+  s.run_state = was_run;
   s.in_hook = was_in_hook;
   dbg::update_flags();
 }
@@ -2096,8 +2080,7 @@ TEST_F(DebuggerTest, LocalRootAndSourceReferenceWorkForEditors) {
   }
   ASSERT_GT(found_ref, 0) << srcs.dump();
 
-  s.attached = true;
-  s.authed = true;
+  s.conn_state = dbg::ClientConnState::kAttached;
   s.outq.clear();
   dbg::dispatch_message(
       R"({"type":"request","seq":1,"command":"source","arguments":{"sourceReference":)" +
@@ -2110,8 +2093,8 @@ TEST_F(DebuggerTest, LocalRootAndSourceReferenceWorkForEditors) {
   s.local_root = "C:/mudlib";
   EXPECT_EQ(dbg::canonical_lpc_path("C:\\mudlib\\std\\room.c"), "std/room");
   s.local_root.clear();
-  s.attached = false;
-  s.authed = false;
+  s.conn_state = dbg::ClientConnState::kDisconnected;
+  s.was_authed_session = false;
   s.outq.clear();
   dbg::update_flags();
 }
@@ -2124,9 +2107,8 @@ TEST_F(DebuggerTest, InvalidatedEventTimingAndGating) {
   ASSERT_NE(arr_sv, nullptr);
 
   auto& s = dbg::g_session;
-  s.attached = true;
-  s.authed = true;
-  s.stopped = true;
+  s.conn_state = dbg::ClientConnState::kAttached;
+  s.run_state = dbg::RunState::kStopped;
   s.client_supports_invalidated = true;
 
   s.handles.push_back({dbg::VarHandle::kObject, 0, ob});
@@ -2159,9 +2141,9 @@ TEST_F(DebuggerTest, InvalidatedEventTimingAndGating) {
   EXPECT_EQ(ev3["event"], "invalidated");
 
   s.outq.clear();
-  s.stopped = false;
-  s.attached = false;
-  s.authed = false;
+  s.run_state = dbg::RunState::kRunning;
+  s.conn_state = dbg::ClientConnState::kDisconnected;
+  s.was_authed_session = false;
   s.client_supports_invalidated = false;
   dbg::update_flags();
 }
@@ -2176,10 +2158,10 @@ TEST_F(DebuggerTest, ProgramFreedEmitsUnverifiedBreakpointChangedEvent) {
       deallocate_program(prog);
     }
     s.outq.clear();
-    s.attached = false;
+    s.conn_state = dbg::ClientConnState::kDisconnected;
     dbg::update_flags();
   };
-  s.attached = true;
+  s.conn_state = dbg::ClientConnState::kAttached;
   dbg::djson resp = dbg::set_breakpoints_request(
       {{"source", {{"path", "/dbgtest_unverify_on_free"}}},
        {"breakpoints", dbg::djson::array({{{"line", 2}}})}});
@@ -2207,7 +2189,7 @@ TEST_F(DebuggerTest, ProgramFreedEmitsUnverifiedBreakpointChangedEvent) {
   EXPECT_TRUE(saw_unverified);
 
   s.outq.clear();
-  s.attached = false;
+  s.conn_state = dbg::ClientConnState::kDisconnected;
   dbg::update_flags();
 }
 
@@ -2307,20 +2289,19 @@ TEST_F(DebuggerTest, DebuggerTickPreservesPendingCloseWithinTimeoutAndCapsIt) {
   pair[0] = -1;
 
   s.client = bev;
-  s.authed = false;
   s.connect_time_ms = dbg::monotonic_ms() - (dbg::kAuthTimeoutSecs + 5) * 1000LL;
-  s.pending_close = true;
+  s.conn_state = dbg::ClientConnState::kDrainingClose;
   s.pending_close_since_ms = dbg::monotonic_ms();
   s.client_addr = "127.0.0.1";
 
   dbg::debugger_tick();
-  EXPECT_EQ(s.client, bev) << "pending_close must not be aborted before drain deadline";
-  EXPECT_TRUE(s.pending_close);
+  EXPECT_EQ(s.client, bev) << "draining close must not be aborted before drain deadline";
+  EXPECT_TRUE(s.is_closing());
 
   s.pending_close_since_ms = dbg::monotonic_ms() - dbg::kPendingCloseTimeoutMs - 50;
   dbg::debugger_tick();
-  EXPECT_EQ(s.client, nullptr) << "unresponsive pending_close must be reaped after deadline";
-  EXPECT_FALSE(s.pending_close);
+  EXPECT_EQ(s.client, nullptr) << "unresponsive draining close must be reaped after deadline";
+  EXPECT_FALSE(s.is_closing());
 }
 
 TEST_F(DebuggerTest, ShadowedGlobalsResolveToDerivedInHoverAndSetVariable) {
@@ -2407,13 +2388,12 @@ TEST_F(DebuggerTest, ShadowedGlobalsResolveToDerivedInHoverAndSetVariable) {
 
 TEST_F(DebuggerTest, NullFrameIdTreatedAsOmittedAndCoroutineStackPaginates) {
   auto& s = dbg::g_session;
-  bool const was_attached = s.attached;
-  bool const was_authed = s.authed;
-  bool const was_stopped = s.stopped;
+  dbg::ClientConnState const was_conn = s.conn_state;
+  bool const was_authed = s.was_authed_session;
+  dbg::RunState const was_run = s.run_state;
   bool const was_in_hook = s.in_hook;
-  s.attached = true;
-  s.authed = true;
-  s.stopped = false;
+  s.conn_state = dbg::ClientConnState::kAttached;
+  s.run_state = dbg::RunState::kRunning;
   s.in_hook = false;
 
   s.outq.clear();
@@ -2432,13 +2412,13 @@ TEST_F(DebuggerTest, NullFrameIdTreatedAsOmittedAndCoroutineStackPaginates) {
   EXPECT_FALSE(r1b["success"].get<bool>()) << r1b.dump();
   EXPECT_NE(r1b["message"].get<std::string>().find("stopped"), std::string::npos);
 
-  s.stopped = true;
+  s.run_state = dbg::RunState::kStopped;
   s.outq.clear();
   dbg::dispatch_message(R"({"type":"request","seq":2,"command":"scopes","arguments":{"frameId":null}})");
   ASSERT_FALSE(s.outq.empty());
   dbg::djson r2 = dbg::djson::parse(s.outq.back());
   EXPECT_TRUE(r2["success"].get<bool>()) << r2.dump();
-  s.stopped = false;
+  s.run_state = dbg::RunState::kRunning;
 
   // Also test coroutine stackTrace pagination (startFrame=1 must return empty stackFrames).
   object_t* ob = LoadFixture(
@@ -2473,9 +2453,9 @@ TEST_F(DebuggerTest, NullFrameIdTreatedAsOmittedAndCoroutineStackPaginates) {
   EXPECT_EQ(p1["totalFrames"].get<int>(), 1);
 
   s.outq.clear();
-  s.attached = was_attached;
-  s.authed = was_authed;
-  s.stopped = was_stopped;
+  s.conn_state = was_conn;
+  s.was_authed_session = was_authed;
+  s.run_state = was_run;
   s.in_hook = was_in_hook;
   dbg::update_flags();
 }
@@ -2756,10 +2736,9 @@ TEST_F(DebuggerTest, StepClearsOnUncaughtErrorAndTopLevelFunptr) {
       "dbgtest_step_leak");
   ASSERT_NE(ob, nullptr);
 
-  bool const was_attached = s.attached;
-  bool const was_authed = s.authed;
-  s.attached = true;
-  s.authed = true;
+  dbg::ClientConnState const was_conn = s.conn_state;
+  bool const was_authed = s.was_authed_session;
+  s.conn_state = dbg::ClientConnState::kAttached;
 
   // Part A: uncaught error unwind (restore_context) clears stepping.
   s.step_mode = dbg::StepMode::kOut;
@@ -2785,8 +2764,8 @@ TEST_F(DebuggerTest, StepClearsOnUncaughtErrorAndTopLevelFunptr) {
 
   // Part C: clearing stepping cleans state cleanly.
   s.step_mode = dbg::StepMode::kNone;
-  s.attached = was_attached;
-  s.authed = was_authed;
+  s.conn_state = was_conn;
+  s.was_authed_session = was_authed;
   dbg::update_flags();
 }
 
@@ -3010,10 +2989,8 @@ TEST_F(DebuggerTest, TransportOverflowDrainAndPendingCloseGuard) {
   evutil_socket_t pair[2] = {-1, -1};
   DEFER {
     s.in_transport_callback = false;
-    s.attached = false;
-    s.authed = false;
-    s.pending_close = false;
-    s.force_close = false;
+    s.conn_state = dbg::ClientConnState::kDisconnected;
+    s.was_authed_session = false;
     if (s.client) {
       bufferevent_free(static_cast<struct bufferevent*>(s.client));
       s.client = nullptr;
@@ -3037,10 +3014,7 @@ TEST_F(DebuggerTest, TransportOverflowDrainAndPendingCloseGuard) {
   pair[0] = -1;
 
   s.client = bev;
-  s.authed = true;
-  s.attached = true;
-  s.pending_close = false;
-  s.force_close = false;
+  s.conn_state = dbg::ClientConnState::kAttached;
 
   ASSERT_EQ(bufferevent_write(bev, "stale-payload", 13), 0);
   ASSERT_EQ(evbuffer_get_length(bufferevent_get_output(bev)), 13u);
@@ -3051,20 +3025,19 @@ TEST_F(DebuggerTest, TransportOverflowDrainAndPendingCloseGuard) {
 
   EXPECT_EQ(evbuffer_get_length(bufferevent_get_output(bev)), 0u)
       << "frozen bufev->output must still drain via evbuffer_unfreeze()";
-  EXPECT_TRUE(s.pending_close);
-  EXPECT_TRUE(s.force_close);
+  EXPECT_TRUE(s.is_closing());
+  EXPECT_TRUE(s.is_force_closing());
 
-  // transport_send() must drop subsequent messages while pending_close is true.
+  // transport_send() must drop subsequent messages while closing.
   dbg::send_event("invalidated", dbg::djson::object());
   EXPECT_EQ(evbuffer_get_length(bufferevent_get_output(bev)), 0u);
 
-  // enter_stopped() must refuse to spin when pending_close is already armed.
+  // enter_stopped() must refuse to spin when closing is already armed.
   dbg::enter_stopped("pause", nullptr, nullptr, nullptr);
-  EXPECT_FALSE(s.stopped);
+  EXPECT_FALSE(s.is_stopped());
 
   // Re-buffer bytes and verify transport_shutdown() flushes across the socket via unfreeze.
-  s.pending_close = false;
-  s.force_close = false;
+  s.conn_state = dbg::ClientConnState::kAttached;
   ASSERT_EQ(bufferevent_write(bev, "bye", 3), 0);
   dbg::transport_shutdown();
   EXPECT_EQ(s.client, nullptr);
@@ -3266,19 +3239,18 @@ TEST_F(DebuggerTest, BreakpointCapsAndCompilerHardening) {
   }
 
   auto& s = dbg::g_session;
-  bool const old_attached = s.attached;
-  bool const old_authed = s.authed;
+  dbg::ClientConnState const old_conn = s.conn_state;
+  bool const old_was_authed = s.was_authed_session;
   std::string const old_root = s.local_root;
   int const old_pre_auth_msgs = s.pre_auth_msgs;
   DEFER {
-    s.attached = old_attached;
-    s.authed = old_authed;
+    s.conn_state = old_conn;
+    s.was_authed_session = old_was_authed;
     s.local_root = old_root;
     s.pre_auth_msgs = old_pre_auth_msgs;
     dbg::update_flags();
   };
-  s.attached = true;
-  s.authed = true;
+  s.conn_state = dbg::ClientConnState::kAuthenticating;
   s.local_root = "/mudlib";
   std::string const too_long_root = "/" + std::string(dbg::kMaxSourcePathBytes + 1, 'r');
   for (const char* key : {"localRoot", "mudlibRoot"}) {
@@ -3684,10 +3656,9 @@ TEST_F(DebuggerTest, SetBreakpointsRejectsOversizedRequestArraysBeforeUnbinding)
   ASSERT_NE(ob, nullptr);
 
   auto& s = dbg::g_session;
-  bool const was_attached = s.attached;
-  bool const was_authed = s.authed;
-  s.attached = true;
-  s.authed = true;
+  dbg::ClientConnState const was_conn = s.conn_state;
+  bool const was_authed = s.was_authed_session;
+  s.conn_state = dbg::ClientConnState::kAttached;
 
   dbg::djson s_ok = dbg::set_breakpoints_request(
       {{"source", {{"path", "/dbgtest_req_cap"}}},
@@ -3740,8 +3711,8 @@ TEST_F(DebuggerTest, SetBreakpointsRejectsOversizedRequestArraysBeforeUnbinding)
   EXPECT_EQ(s.bp_by_id.count(fbp_id), 1u);
 
   s.outq.clear();
-  s.attached = was_attached;
-  s.authed = was_authed;
+  s.conn_state = was_conn;
+  s.was_authed_session = was_authed;
   dbg::update_flags();
 }
 
@@ -3803,11 +3774,11 @@ TEST_F(DebuggerTest, RegisterAddrHighFanoutDeduplicatesAndCleansUp) {
   ASSERT_NE(ob->prog, nullptr);
 
   auto& s = dbg::g_session;
-  bool const was_attached = s.attached;
-  s.attached = true;
+  dbg::ClientConnState const was_conn = s.conn_state;
+  s.conn_state = dbg::ClientConnState::kAttached;
   DEFER {
     dbg::breakpoints_clear_all();
-    s.attached = was_attached;
+    s.conn_state = was_conn;
   };
 
   dbg::djson bps = dbg::djson::array();
@@ -3954,8 +3925,7 @@ TEST_F(DebuggerTest, EnterStoppedPreservesOutoftimeAndHookCredit) {
   }
   ASSERT_NE(s.client, nullptr);
 
-  s.attached = true;
-  s.authed = true;
+  s.conn_state = dbg::ClientConnState::kAttached;
   std::string const body = "{\"type\":\"request\",\"seq\":1,\"command\":\"continue\"}";
   std::string const wire = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
   size_t sent = 0;
@@ -3985,11 +3955,11 @@ TEST_F(DebuggerTest, UnbindSingleIdIsTargetedNotFullScan) {
   ASSERT_NE(ob_src, nullptr);
 
   auto& s = dbg::g_session;
-  bool const was_attached = s.attached;
-  s.attached = true;
+  dbg::ClientConnState const was_conn = s.conn_state;
+  s.conn_state = dbg::ClientConnState::kAttached;
   DEFER {
     dbg::breakpoints_clear_all();
-    s.attached = was_attached;
+    s.conn_state = was_conn;
   };
 
   dbg::djson fbps = dbg::djson::array();
@@ -4087,16 +4057,16 @@ TEST_F(DebuggerTest, LogicalAssignShortCircuitValidatesStaleCodepointLvalue) {
 
 TEST_F(DebuggerTest, EvalCapabilitiesAndRunningEvalWork) {
   auto& s = dbg::g_session;
-  bool const was_attached = s.attached;
-  bool const was_authed = s.authed;
-  bool const was_stopped = s.stopped;
+  dbg::ClientConnState const was_conn = s.conn_state;
+  bool const was_authed = s.was_authed_session;
+  dbg::RunState const was_run = s.run_state;
   bool const was_in_hook = s.in_hook;
   DEFER {
     dbg::breakpoints_clear_all();
     s.outq.clear();
-    s.attached = was_attached;
-    s.authed = was_authed;
-    s.stopped = was_stopped;
+    s.conn_state = was_conn;
+    s.was_authed_session = was_authed;
+    s.run_state = was_run;
     s.in_hook = was_in_hook;
     dbg::update_flags();
   };
@@ -4114,9 +4084,8 @@ TEST_F(DebuggerTest, EvalCapabilitiesAndRunningEvalWork) {
   EXPECT_TRUE(init_res["body"]["supportsLogPoints"].get<bool>());
   EXPECT_TRUE(init_res["body"]["supportsEvaluateForHovers"].get<bool>());
 
-  s.attached = true;
-  s.authed = true;
-  s.stopped = false;
+  s.conn_state = dbg::ClientConnState::kAttached;
+  s.run_state = dbg::RunState::kRunning;
   s.in_hook = false;
 
   dbg::djson watch_run = call(
@@ -4136,7 +4105,7 @@ TEST_F(DebuggerTest, EvalCapabilitiesAndRunningEvalWork) {
     EXPECT_EQ(fe["body"]["result"].get<std::string>(), "42");
   }
 
-  s.stopped = true;
+  s.run_state = dbg::RunState::kStopped;
   dbg::djson repl_stop = call(
       R"({"type":"request","seq":5,"command":"evaluate","arguments":{"expression":"1 + 1","context":"repl"}})");
   EXPECT_TRUE(repl_stop["success"].get<bool>()) << repl_stop.dump();
@@ -4365,8 +4334,7 @@ TEST_F(DebuggerTest, SteppingAcrossActiveLpcHookDoesNotStopOrCancel) {
       "dbgtest_step_hook", /*callcreate=*/true);
   ASSERT_NE(ob, nullptr);
 
-  s.attached = true;
-  s.authed = true;
+  s.conn_state = dbg::ClientConnState::kAttached;
   dbg::djson bres = dbg::set_breakpoints_request(
       {{"source", {{"path", "/dbgtest_step_hook"}}},
        {"breakpoints", dbg::djson::array({{{"line", 11}}})}});
@@ -4504,11 +4472,8 @@ TEST_F(DebuggerTest, SteppingAcrossActiveLpcHookDoesNotStopOrCancel) {
 
 TEST_F(DebuggerTest, PipelinedRunControlPreservesPauseAndRejectsDuplicateResume) {
   auto& s = dbg::g_session;
-  s.attached = true;
-  s.authed = true;
-  s.stopped = true;
-  s.resume = false;
-  s.pause_pending = false;
+  s.conn_state = dbg::ClientConnState::kAttached;
+  s.run_state = dbg::RunState::kStopped;
   s.step_mode = dbg::StepMode::kNone;
 
   auto call = [&](const std::string& cmd, const std::string& args_json) -> dbg::djson {
@@ -4521,11 +4486,12 @@ TEST_F(DebuggerTest, PipelinedRunControlPreservesPauseAndRejectsDuplicateResume)
 
   dbg::djson c1 = call("continue", R"({"threadId":1})");
   ASSERT_TRUE(c1["success"].get<bool>()) << c1.dump();
-  EXPECT_TRUE(s.resume);
+  EXPECT_EQ(s.run_state, dbg::RunState::kResuming);
 
   dbg::djson p = call("pause", R"({"threadId":1})");
   ASSERT_TRUE(p["success"].get<bool>()) << p.dump();
-  EXPECT_TRUE(s.pause_pending);
+  EXPECT_EQ(s.run_state, dbg::RunState::kResumingPauseArmed);
+  EXPECT_TRUE(s.is_pause_armed());
   EXPECT_TRUE(g_lpc_debug_flags & LPC_DEBUG_PAUSE_ARMED);
 
   for (const char* dup_cmd : {"next", "stepIn", "stepOut", "continue"}) {
@@ -4590,7 +4556,7 @@ TEST_F(DebuggerTest, HeaderBreakpointsLeadingSlashRecompileInitAndReplaceProgram
     ASSERT_TRUE(hout.good());
     hout << "\n\nint hdr_val() {\n  return 1;\n}\n";
   }
-  dbg::g_session.attached = true;
+  dbg::g_session.conn_state = dbg::ClientConnState::kAttached;
   dbg::g_session.outq.clear();
   {
     error_context_t econ{};
@@ -4786,8 +4752,7 @@ TEST_F(DebuggerTest, NonLoopbackBindRefusedWithoutPasswordAndAuthTimeoutThrottle
   pair[0] = -1;
 
   s.client = bev;
-  s.authed = false;
-  s.pending_close = false;
+  s.conn_state = dbg::ClientConnState::kAuthenticating;
   s.client_addr = "198.51.100.7";
   s.connect_time_ms = dbg::monotonic_ms() - (dbg::kAuthTimeoutSecs + 2) * 1000LL;
   dbg::debugger_tick();
@@ -4795,7 +4760,7 @@ TEST_F(DebuggerTest, NonLoopbackBindRefusedWithoutPasswordAndAuthTimeoutThrottle
   EXPECT_EQ(s.bad_token_by_ip.count("198.51.100.7"), 1u);
 
   s.client_addr = "198.51.100.8";
-  s.authed = false;
+  s.conn_state = dbg::ClientConnState::kAuthenticating;
   s.pre_auth_msgs = dbg::kMaxPreAuthMsgs;
   dbg::dispatch_message(R"({"type":"request","seq":1,"command":"threads"})");
   EXPECT_EQ(s.bad_token_by_ip.count("198.51.100.8"), 1u);
@@ -4866,13 +4831,13 @@ TEST_F(DebuggerTest, CleanDisconnectDoesNotThrottleWhileUnauthCloseDoes) {
   // Clean authenticated disconnect: must NOT add peer to bad_token_by_ip.
   dbg::on_client_established(bev1, "198.51.100.11");
   dbg::dispatch_message(R"({"type":"request","seq":1,"command":"attach","arguments":{}})");
-  ASSERT_TRUE(s.attached);
-  ASSERT_TRUE(s.authed);
-  ASSERT_TRUE(s.ever_authed);
+  ASSERT_TRUE(s.is_attached());
+  ASSERT_TRUE(s.was_authed_session);
 
   dbg::dispatch_message(R"({"type":"request","seq":2,"command":"disconnect"})");
-  EXPECT_FALSE(s.attached);
-  EXPECT_FALSE(s.authed);
+  EXPECT_FALSE(s.is_attached());
+  EXPECT_TRUE(s.is_closing());
+  EXPECT_TRUE(s.was_authed_session);
   if (s.client == bev1) {
     dbg::on_client_closed(bev1);
   } else {
@@ -4986,7 +4951,7 @@ TEST_F(DebuggerTest, HeaderAndPrimaryHotReloadEdgeCases) {
       destr_p(host, true);
       remove_temp_file(hfile);
       remove_temp_file(lfile);
-      s.attached = false;
+      s.conn_state = dbg::ClientConnState::kDisconnected;
       s.outq.clear();
       dbg::breakpoints_clear_all();
     };
@@ -5022,7 +4987,7 @@ TEST_F(DebuggerTest, HeaderAndPrimaryHotReloadEdgeCases) {
               "// L6\n"
               "int down_fn() { return 20; }\n";
     }
-    s.attached = true;
+    s.conn_state = dbg::ClientConnState::kAttached;
     s.outq.clear();
     recomp_p(host);
 
@@ -5105,7 +5070,7 @@ TEST_F(DebuggerTest, HeaderAndPrimaryHotReloadEdgeCases) {
       destr_p(bob, true);
       remove_temp_file(cfile);
       remove_temp_file(bfile);
-      s.attached = false;
+      s.conn_state = dbg::ClientConnState::kDisconnected;
       s.outq.clear();
       dbg::breakpoints_clear_all();
     };
@@ -5140,7 +5105,7 @@ TEST_F(DebuggerTest, HeaderAndPrimaryHotReloadEdgeCases) {
       std::ofstream bout(bfile);
       bout << "int only_var;\n";  // v2: 1 line, no code >= 4
     }
-    s.attached = true;
+    s.conn_state = dbg::ClientConnState::kAttached;
     s.outq.clear();
     recomp_p(bob);
 
@@ -5310,9 +5275,8 @@ TEST_F(DebuggerTest, SafeEvaluatorBuiltinsAndObjectTraversal) {
   ASSERT_NE(ob, nullptr);
 
   auto& s = dbg::g_session;
-  s.attached = true;
-  s.authed = true;
-  s.stopped = false;
+  s.conn_state = dbg::ClientConnState::kAttached;
+  s.run_state = dbg::RunState::kRunning;
 
   dbg::FrameRegs fake_frame;
   fake_frame.ob = ob;
@@ -5489,8 +5453,8 @@ TEST_F(DebuggerTest, EvalTempsArePinnedAndCleanedUpAndCappedSafely) {
   ASSERT_NE(ob, nullptr);
 
   auto& s = dbg::g_session;
-  s.stopped = true;
-  DEFER { dbg::clear_eval_temps(); s.handles.clear(); s.handle_dedup.clear(); s.stopped = false; };
+  s.run_state = dbg::RunState::kStopped;
+  DEFER { dbg::clear_eval_temps(); s.handles.clear(); s.handle_dedup.clear(); s.run_state = dbg::RunState::kRunning; };
 
   std::string err;
   dbg::djson ev = dbg::evaluate_request(
@@ -5912,8 +5876,8 @@ TEST_F(DebuggerTest, Round2EvalEdgeCasesAndPrecisionAndMemory) {
 
   // Sparse mapping pinning accounts for bucket table bytes in eval_temp_bytes.
   auto& s = dbg::g_session;
-  s.stopped = true;
-  DEFER { dbg::clear_eval_temps(); s.handles.clear(); s.handle_dedup.clear(); s.stopped = false; };
+  s.run_state = dbg::RunState::kStopped;
+  DEFER { dbg::clear_eval_temps(); s.handles.clear(); s.handle_dedup.clear(); s.run_state = dbg::RunState::kRunning; };
   dbg::djson ev_sparse = dbg::evaluate_request(
       {{"expression", "find_object(\"/dbgtest_eval_r2\")->g_sparse"}, {"context", "repl"}},
       err, /*allow_frame=*/true);
@@ -5961,9 +5925,8 @@ TEST_F(DebuggerTest, HandleBreakpointHitOutqDetachIsFreeFromUaf) {
       }
     }
     event_base_free(tmp_base);
-    s.attached = false;
-    s.authed = false;
-    s.pending_close = false;
+    s.conn_state = dbg::ClientConnState::kDisconnected;
+    s.was_authed_session = false;
     dbg::update_flags();
   };
 #ifdef _WIN32
@@ -5978,12 +5941,10 @@ TEST_F(DebuggerTest, HandleBreakpointHitOutqDetachIsFreeFromUaf) {
   pair[0] = -1;
 
   s.client = bev;
-  s.attached = true;
-  s.authed = true;
-  s.pending_close = false;
+  s.conn_state = dbg::ClientConnState::kAttached;
   s.in_transport_callback = false;
   s.in_hook = false;
-  s.stopped = false;
+  s.run_state = dbg::RunState::kRunning;
   dbg::update_flags();
 
   char* const target_pc = s.bp_addrs.begin()->first;
@@ -6003,11 +5964,419 @@ TEST_F(DebuggerTest, HandleBreakpointHitOutqDetachIsFreeFromUaf) {
   pc = target_pc;
   lpc_debugger_instruction_hook();
 
-  EXPECT_FALSE(s.attached);
+  EXPECT_FALSE(s.is_attached());
   EXPECT_EQ(s.client, nullptr);
   EXPECT_TRUE(s.bp_addrs.empty());
-  EXPECT_FALSE(s.stopped);
+  EXPECT_FALSE(s.is_stopped());
 }
+
+TEST_F(DebuggerTest, PipelinedInspectAndSetVarRejectedDuringResuming) {
+  object_t* ob = LoadFixture(
+      "int g_val = 42;\n"
+      "mapping g_map = ([ \"k\": 1 ]);\n",
+      "dbgtest_pipe_resume", /*callcreate=*/true);
+  ASSERT_NE(ob, nullptr);
+
+  auto& s = dbg::g_session;
+  s.conn_state = dbg::ClientConnState::kAttached;
+  s.run_state = dbg::RunState::kStopped;
+  s.client_supports_invalidated = true;
+  s.handles.push_back({dbg::VarHandle::kObject, 0, ob});
+  int const obj_ref = dbg::kHandleBase;
+  DEFER {
+    dbg::clear_eval_temps();
+    s.handles.clear();
+    s.handle_dedup.clear();
+    s.client_supports_invalidated = false;
+    s.run_state = dbg::RunState::kRunning;
+    s.conn_state = dbg::ClientConnState::kDisconnected;
+    s.was_authed_session = false;
+    s.outq.clear();
+    dbg::update_flags();
+  };
+
+  auto call = [&](const std::string& req_json) -> dbg::djson {
+    s.outq.clear();
+    dbg::dispatch_message(req_json);
+    EXPECT_FALSE(s.outq.empty()) << req_json;
+    return s.outq.empty() ? dbg::djson() : dbg::djson::parse(s.outq.front());
+  };
+
+  dbg::djson cont =
+      call(R"({"type":"request","seq":1,"command":"continue","arguments":{"threadId":1}})");
+  ASSERT_TRUE(cont["success"].get<bool>()) << cont.dump();
+  ASSERT_EQ(s.run_state, dbg::RunState::kResuming);
+
+  for (const char* req : {
+           R"({"type":"request","seq":2,"command":"stackTrace","arguments":{"threadId":1}})",
+           R"({"type":"request","seq":3,"command":"scopes","arguments":{"frameId":0}})",
+           R"({"type":"request","seq":4,"command":"variables","arguments":{"variablesReference":1}})",
+           R"({"type":"request","seq":5,"command":"disassemble","arguments":{"memoryReference":"0"}})",
+       }) {
+    dbg::djson r = call(req);
+    EXPECT_FALSE(r["success"].get<bool>()) << req << " -> " << r.dump();
+    EXPECT_EQ(r["message"].get<std::string>(), "not stopped") << req;
+  }
+
+  dbg::djson sv_r = call(
+      R"({"type":"request","seq":6,"command":"setVariable","arguments":{"variablesReference":)" +
+      std::to_string(obj_ref) + R"(,"name":"g_val","value":"99"}})");
+  EXPECT_FALSE(sv_r["success"].get<bool>()) << sv_r.dump();
+  EXPECT_EQ(sv_r["message"].get<std::string>(), "not stopped");
+  EXPECT_EQ(s.outq.size(), 1u);
+  svalue_t* g_sv = fixture_global(ob, "g_val");
+  ASSERT_NE(g_sv, nullptr);
+  EXPECT_EQ(g_sv->u.number, 42);
+
+  dbg::djson hov = call(
+      R"({"type":"request","seq":7,"command":"evaluate","arguments":{"expression":"1 + 1","context":"hover"}})");
+  EXPECT_FALSE(hov["success"].get<bool>()) << hov.dump();
+  EXPECT_NE(hov["message"].get<std::string>().find("stopped"), std::string::npos);
+
+  dbg::djson ev = call(
+      R"({"type":"request","seq":8,"command":"evaluate","arguments":{"expression":"find_object(\"/dbgtest_pipe_resume\")->g_map","context":"repl"}})");
+  EXPECT_TRUE(ev["success"].get<bool>()) << ev.dump();
+  EXPECT_EQ(ev["body"]["variablesReference"].get<int>(), 0);
+  EXPECT_TRUE(s.eval_temps.empty());
+}
+
+TEST_F(DebuggerTest, CoroutineFreedClearsAllStepStateOnNormalPath) {
+  auto& s = dbg::g_session;
+  s.conn_state = dbg::ClientConnState::kAttached;
+  s.step_mode = dbg::StepMode::kOver;
+  s.step_await_coro = 42;
+  s.step_await_mode = dbg::StepMode::kOver;
+  s.step_depth = 3;
+  s.step_file = "foo.lpc";
+  s.step_line = 10;
+  s.step_instruction = true;
+  s.outq.clear();
+  dbg::update_flags();
+  ASSERT_TRUE(g_lpc_debug_flags & LPC_DEBUG_STEPPING);
+  DEFER {
+    dbg::clear_step_state();
+    s.conn_state = dbg::ClientConnState::kDisconnected;
+    s.was_authed_session = false;
+    s.outq.clear();
+    dbg::update_flags();
+  };
+
+  lpc_debugger_on_coroutine_freed(42);
+
+  EXPECT_EQ(s.step_mode, dbg::StepMode::kNone);
+  EXPECT_EQ(s.step_await_coro, 0u);
+  EXPECT_EQ(s.step_await_mode, dbg::StepMode::kNone);
+  EXPECT_EQ(s.step_depth, 0);
+  EXPECT_TRUE(s.step_file.empty());
+  EXPECT_EQ(s.step_line, 0);
+  EXPECT_FALSE(s.step_instruction);
+  EXPECT_FALSE(g_lpc_debug_flags & LPC_DEBUG_STEPPING);
+  ASSERT_FALSE(s.outq.empty());
+  dbg::djson ev = dbg::djson::parse(s.outq.back());
+  EXPECT_EQ(ev["event"], "output");
+}
+
+TEST_F(DebuggerTest, ReattachRejectedWhileAlreadyAttached) {
+  auto& s = dbg::g_session;
+  s.conn_state = dbg::ClientConnState::kDisconnected;
+  s.was_authed_session = false;
+  s.client_addr = "203.0.113.7";
+  s.outq.clear();
+  DEFER {
+    s.conn_state = dbg::ClientConnState::kDisconnected;
+    s.was_authed_session = false;
+    s.local_root.clear();
+    s.client_addr.clear();
+    s.outq.clear();
+    dbg::update_flags();
+  };
+
+  dbg::dispatch_message(
+      R"({"type":"request","seq":1,"command":"attach","arguments":{"localRoot":"/first"}})");
+  ASSERT_FALSE(s.outq.empty());
+  dbg::djson r1 = dbg::djson::parse(s.outq.front());
+  ASSERT_TRUE(r1["success"].get<bool>()) << r1.dump();
+  ASSERT_TRUE(s.is_attached());
+  EXPECT_EQ(s.local_root, "/first");
+
+  s.outq.clear();
+  dbg::dispatch_message(
+      R"({"type":"request","seq":2,"command":"attach","arguments":{"localRoot":"/evil"}})");
+  ASSERT_EQ(s.outq.size(), 1u);
+  dbg::djson r2 = dbg::djson::parse(s.outq.back());
+  EXPECT_FALSE(r2["success"].get<bool>()) << r2.dump();
+  EXPECT_NE(r2["message"].get<std::string>().find("already attached"), std::string::npos);
+  EXPECT_TRUE(s.is_attached());
+  EXPECT_EQ(s.local_root, "/first");
+}
+
+#ifndef _WIN32
+TEST_F(DebuggerTest, FastReconnectPreemptsDrainingCloseClient) {
+  auto& s = dbg::g_session;
+  ASSERT_TRUE(dbg::transport_init({0, "127.0.0.1", true}));
+
+  evutil_socket_t c1 = -1;
+  evutil_socket_t c2 = -1;
+  DEFER {
+    dbg::detach_client(true);
+    dbg::transport_shutdown();
+    if (c1 != -1) evutil_closesocket(c1);
+    if (c2 != -1) evutil_closesocket(c2);
+    s.bad_token_by_ip.clear();
+    s.outq.clear();
+  };
+  ASSERT_FALSE(s.listeners.empty());
+
+  evutil_socket_t const lfd = evconnlistener_get_fd(s.listeners[0]);
+  ASSERT_GE(lfd, 0);
+  struct sockaddr_in sin{};
+  socklen_t slen = sizeof(sin);
+  ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
+
+  struct sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = sin.sin_port;
+  dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+  auto send_frame = [](evutil_socket_t fd, const std::string& json_body) {
+    std::string const wire =
+        "Content-Length: " + std::to_string(json_body.size()) + "\r\n\r\n" + json_body;
+    size_t sent = 0;
+    while (sent < wire.size()) {
+      ssize_t const n = send(fd, wire.data() + sent, wire.size() - sent, 0);
+      ASSERT_GT(n, 0);
+      sent += static_cast<size_t>(n);
+    }
+  };
+
+  c1 = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(c1, 0);
+  ASSERT_EQ(connect(c1, reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst)), 0);
+  for (int i = 0; i < 50 && !s.client; ++i) {
+    dbg::transport_pump();
+    if (!s.client) usleep(1000);
+  }
+  ASSERT_NE(s.client, nullptr);
+  struct bufferevent* const bev1 = s.client;
+
+  send_frame(c1, R"({"type":"request","seq":1,"command":"attach","arguments":{}})");
+  for (int i = 0; i < 50 && !s.is_attached(); ++i) {
+    dbg::transport_pump();
+    if (!s.is_attached()) usleep(1000);
+  }
+  ASSERT_TRUE(s.is_attached());
+  ASSERT_TRUE(s.was_authed_session);
+
+  // Put client 1 into kDrainingClose with its disconnect response buffered (disable EV_WRITE so the
+  // event loop does not drain bev1 before on_accept handles client 2).
+  evutil_socket_t const fd1 = bufferevent_getfd(bev1);
+  ASSERT_NE(fd1, -1);
+  ASSERT_EQ(bufferevent_disable(bev1, EV_WRITE), 0);
+  dbg::dispatch_message(R"({"type":"request","seq":2,"command":"disconnect"})");
+  ASSERT_EQ(s.client, bev1);
+  ASSERT_EQ(s.conn_state, dbg::ClientConnState::kDrainingClose);
+  EXPECT_EQ(g_lpc_debug_flags, 0u);
+  struct evbuffer* const bev1_out = bufferevent_get_output(bev1);
+  ASSERT_NE(bev1_out, nullptr);
+  EXPECT_GT(evbuffer_get_length(bev1_out), 0u);
+
+  // Reconnect immediately from client 2: on_accept must flush bev1, close it, and accept client 2.
+  c2 = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(c2, 0);
+  ASSERT_EQ(connect(c2, reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst)), 0);
+  for (int i = 0; i < 50 && s.conn_state == dbg::ClientConnState::kDrainingClose; ++i) {
+    dbg::transport_pump();
+    if (s.conn_state == dbg::ClientConnState::kDrainingClose) usleep(1000);
+  }
+  ASSERT_NE(s.client, nullptr);
+  EXPECT_EQ(s.conn_state, dbg::ClientConnState::kAuthenticating);
+  EXPECT_NE(bufferevent_getfd(s.client), fd1);
+  EXPECT_TRUE(s.bad_token_by_ip.empty());
+
+  // Client 1 must have received its flushed disconnect response before being closed.
+  char c1_buf[512];
+  std::string c1_bytes;
+  for (int i = 0; i < 50; ++i) {
+    struct pollfd pfd{c1, POLLIN, 0};
+    int pr = 0;
+    do {
+      pr = poll(&pfd, 1, 20);
+    } while (pr < 0 && errno == EINTR);
+    if (pr <= 0) break;
+    ssize_t const n = recv(c1, c1_buf, sizeof(c1_buf), 0);
+    if (n <= 0) break;
+    c1_bytes.append(c1_buf, static_cast<size_t>(n));
+  }
+  EXPECT_NE(c1_bytes.find("\"command\":\"disconnect\""), std::string::npos);
+
+  // Client 2 must be able to attach immediately without spurious single-client rejection.
+  send_frame(c2, R"({"type":"request","seq":1,"command":"attach","arguments":{}})");
+  for (int i = 0; i < 50 && !s.is_attached(); ++i) {
+    dbg::transport_pump();
+    if (!s.is_attached()) usleep(1000);
+  }
+  EXPECT_TRUE(s.is_attached());
+}
+
+TEST_F(DebuggerTest, UnauthenticatedDrainingClosePreemptRejectsReconnectingPeer) {
+  auto& s = dbg::g_session;
+  ASSERT_TRUE(dbg::transport_init({0, "127.0.0.1", true}));
+
+  evutil_socket_t c1 = -1;
+  evutil_socket_t c2 = -1;
+  DEFER {
+    dbg::detach_client(true);
+    dbg::transport_shutdown();
+    if (c1 != -1) evutil_closesocket(c1);
+    if (c2 != -1) evutil_closesocket(c2);
+    s.bad_token_by_ip.clear();
+    s.outq.clear();
+  };
+  ASSERT_FALSE(s.listeners.empty());
+
+  evutil_socket_t const lfd = evconnlistener_get_fd(s.listeners[0]);
+  ASSERT_GE(lfd, 0);
+  struct sockaddr_in sin{};
+  socklen_t slen = sizeof(sin);
+  ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
+
+  struct sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = sin.sin_port;
+  dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+  c1 = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(c1, 0);
+  ASSERT_EQ(connect(c1, reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst)), 0);
+  for (int i = 0; i < 50 && !s.client; ++i) {
+    dbg::transport_pump();
+    if (!s.client) usleep(1000);
+  }
+  ASSERT_NE(s.client, nullptr);
+  ASSERT_EQ(s.conn_state, dbg::ClientConnState::kAuthenticating);
+  ASSERT_FALSE(s.was_authed_session);
+
+  // Hold bev1 in kDrainingClose from an unauthenticated disconnect so bad_token_by_ip
+  // has not been recorded yet when client 2 connects from the same loopback IP.
+  ASSERT_EQ(bufferevent_disable(s.client, EV_WRITE), 0);
+  dbg::dispatch_message(R"({"type":"request","seq":1,"command":"disconnect"})");
+  ASSERT_EQ(s.conn_state, dbg::ClientConnState::kDrainingClose);
+  ASSERT_TRUE(s.bad_token_by_ip.empty());
+
+  c2 = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(c2, 0);
+  ASSERT_EQ(connect(c2, reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst)), 0);
+  for (int i = 0; i < 50 && s.conn_state == dbg::ClientConnState::kDrainingClose; ++i) {
+    dbg::transport_pump();
+    if (s.conn_state == dbg::ClientConnState::kDrainingClose) usleep(1000);
+  }
+  EXPECT_EQ(s.client, nullptr);
+  EXPECT_EQ(s.bad_token_by_ip.count("127.0.0.1"), 1u);
+
+  struct pollfd pfd{c2, POLLIN | POLLHUP, 0};
+  int pr = 0;
+  do {
+    pr = poll(&pfd, 1, 100);
+  } while (pr < 0 && errno == EINTR);
+  EXPECT_GT(pr, 0);
+  char buf[32];
+  ssize_t const n = recv(c2, buf, sizeof(buf), 0);
+  EXPECT_LE(n, 0);
+}
+
+TEST_F(DebuggerTest, EnterStoppedClearsPauseArmedFlag) {
+  auto& s = dbg::g_session;
+  ASSERT_TRUE(dbg::transport_init({0, "127.0.0.1", true}));
+
+  evutil_socket_t c1 = -1;
+  DEFER {
+    dbg::detach_client(true);
+    dbg::transport_shutdown();
+    if (c1 != -1) evutil_closesocket(c1);
+    s.bad_token_by_ip.clear();
+    s.outq.clear();
+  };
+  ASSERT_FALSE(s.listeners.empty());
+
+  evutil_socket_t const lfd = evconnlistener_get_fd(s.listeners[0]);
+  ASSERT_GE(lfd, 0);
+  struct sockaddr_in sin{};
+  socklen_t slen = sizeof(sin);
+  ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen), 0);
+
+  struct sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = sin.sin_port;
+  dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+  auto send_frame = [](evutil_socket_t fd, const std::string& json_body) {
+    std::string const wire =
+        "Content-Length: " + std::to_string(json_body.size()) + "\r\n\r\n" + json_body;
+    size_t sent = 0;
+    while (sent < wire.size()) {
+      ssize_t const n = send(fd, wire.data() + sent, wire.size() - sent, 0);
+      ASSERT_GT(n, 0);
+      sent += static_cast<size_t>(n);
+    }
+  };
+
+  c1 = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(c1, 0);
+  ASSERT_EQ(connect(c1, reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst)), 0);
+  for (int i = 0; i < 50 && !s.client; ++i) {
+    dbg::transport_pump();
+    if (!s.client) usleep(1000);
+  }
+  ASSERT_NE(s.client, nullptr);
+
+  send_frame(c1, R"({"type":"request","seq":1,"command":"attach","arguments":{}})");
+  for (int i = 0; i < 50 && !s.is_attached(); ++i) {
+    dbg::transport_pump();
+    if (!s.is_attached()) usleep(1000);
+  }
+  ASSERT_TRUE(s.is_attached());
+
+  dbg::dispatch_message(R"({"type":"request","seq":2,"command":"pause","arguments":{"threadId":1}})");
+  ASSERT_TRUE(s.is_pause_armed());
+  ASSERT_NE(g_lpc_debug_flags & LPC_DEBUG_PAUSE_ARMED, 0u);
+
+  struct ProbeCtx {
+    evutil_socket_t fd = -1;
+    bool ran = false;
+    bool was_stopped = false;
+    bool pause_armed_while_stopped = true;
+    uint32_t flags_while_stopped = 0;
+  } ctx{c1};
+
+  auto on_probe = [](evutil_socket_t /*fd*/, short /*what*/, void* arg) {
+    auto* p = static_cast<ProbeCtx*>(arg);
+    p->ran = true;
+    p->was_stopped = dbg::g_session.is_stopped();
+    p->pause_armed_while_stopped = dbg::g_session.is_pause_armed();
+    p->flags_while_stopped = g_lpc_debug_flags;
+    std::string const body = R"({"type":"request","seq":3,"command":"continue","arguments":{"threadId":1}})";
+    std::string const wire = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    size_t sent = 0;
+    while (sent < wire.size()) {
+      ssize_t const n = send(p->fd, wire.data() + sent, wire.size() - sent, 0);
+      if (n <= 0) break;
+      sent += static_cast<size_t>(n);
+    }
+  };
+  struct timeval tv{0, 0};
+  ASSERT_EQ(event_base_once(s.base, -1, EV_TIMEOUT, on_probe, &ctx, &tv), 0);
+
+  dbg::enter_stopped("pause", nullptr, nullptr, nullptr);
+
+  EXPECT_TRUE(ctx.ran);
+  EXPECT_TRUE(ctx.was_stopped);
+  EXPECT_FALSE(ctx.pause_armed_while_stopped);
+  EXPECT_EQ(ctx.flags_while_stopped & LPC_DEBUG_PAUSE_ARMED, 0u);
+  EXPECT_NE(ctx.flags_while_stopped & LPC_DEBUG_ATTACHED, 0u);
+  EXPECT_EQ(s.run_state, dbg::RunState::kRunning);
+  EXPECT_EQ(g_lpc_debug_flags & LPC_DEBUG_PAUSE_ARMED, 0u);
+}
+#endif
 
 TEST_F(DebuggerTest, UnwindHooksAreNoexcept) {
   static_assert(noexcept(lpc_debugger_on_program_freed(nullptr)));

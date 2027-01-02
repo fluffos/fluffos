@@ -28,7 +28,7 @@ void on_telnet_dont_msp(interactive_t* ip) {
 }
 
 void telnet_send_msp_oob(interactive_t* ip, const char* msg, size_t len) {
-  if (ip->iflags & USING_MSP) {
+  if (ip && !conn_closing(ip) && ip->telnet && (ip->iflags & USING_MSP)) {
     telnet_subnegotiation(ip->telnet, TELNET_TELOPT_MSP, msg, len);
   }
 }
