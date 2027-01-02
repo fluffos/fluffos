@@ -1687,10 +1687,11 @@ vm::Value f_secure_random(vm::EfunArgs&, LPC_INT n) {
 /* A file's text as an LPC string: the malloced buffer itself when it is
  * already valid UTF-8 (no copy), a sanitized copy otherwise. Either way it
  * stops at the first NUL, as the sanitized copy always did. */
-/* `cap` is an upper bound on the text (e.g. read_bytes' rlen, or MSTR_SIZE).
- * Text still ends at the first NUL within that bound — same as before the
- * Coverity change. Do not call MSTR_SIZE(str) here: Coverity treats reading
- * the malloc header through a file-derived pointer as a tainted offset. */
+/* `cap` is an upper bound on the text (e.g. read_bytes' rlen, or read_file's
+ * out_len). Text still ends at the first NUL within that bound — same as before
+ * the Coverity change. Do not call MSTR_SIZE(str) here or at callers on
+ * file-derived pointers: Coverity treats reading the malloc header through a
+ * file-derived pointer as a tainted offset. */
 vm::Value file_text_value(char* str, size_t cap) {
   size_t const len = strnlen(str, cap);
   if (u8_validate(reinterpret_cast<const uint8_t*>(str), len)) {
@@ -1754,12 +1755,12 @@ vm::Value f_read_file(vm::EfunArgs&, vm::StringArg file, std::optional<LPC_INT> 
   char* str;
   LPC_INT start = start_arg.value_or(0), len = len_arg.value_or(0);
 
-  str = read_file(file.c_str(), start, len);
+  size_t cap = 0;
+  str = read_file(file.c_str(), start, len, &cap);
   if (!str) {
     return 0;
   }
-  /* Bound the NUL scan by the counted allocation size. */
-  return file_text_value(str, MSTR_SIZE(str));
+  return file_text_value(str, cap);
 }
 
 #endif
