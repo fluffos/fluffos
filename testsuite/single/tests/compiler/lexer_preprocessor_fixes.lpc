@@ -1,0 +1,139 @@
+// End-to-end LPC regression tests for Stage 2 lexer & preprocessor state
+// machine fixes (bugs in macros, #if short-circuiting, 64-bit math,
+// float literals, heredocs, templates in macros, and dead-branch skipping).
+
+#define e 999
+#define RANGE_END 2
+#define ID_PP(x) x
+
+int self_loop_var = 7;
+#define SELF_WRAP(v) (v)
+#define self_loop_var SELF_WRAP(self_loop_var)
+
+#define RAW_VAL 1 + 2
+#define PASTE_RAW(a, b) a##b
+#define CALL_BOTH(a) ({ #a, a })
+
+#define OBJ_PASTE obj_ ## var
+#define TPL_INNER 55
+#define MAKE_TPL(v) `val:${v + TPL_INNER}:TPL_INNER:'`
+#define MAKE_TPL_BRACE(a) `sum=${ ({ a, TPL_INNER })[1] }`
+
+#define TWO(a, b) ((a) + (b))
+#define PARTIAL TWO(1,
+#define WRAP_PARTIAL(x) x 2)
+
+#define TEST_M 7
+#define TEST_N NOPE_UNDEF
+
+int asm(int x) {
+  int y = x + 1;
+  return y;
+}
+
+#if 0 && (1 / 0)
+#define SC_ZERO_AND 1
+#else
+#define SC_ZERO_AND 0
+#endif
+
+#if 1 || (1 / 0)
+#define SC_ONE_OR 1
+#else
+#define SC_ONE_OR 0
+#endif
+
+#if 0 ? (1 / 0) : 1
+#define SC_TERN_FALSE 1
+#else
+#define SC_TERN_FALSE 0
+#endif
+
+#if 1 ? 1 : (1 % 0)
+#define SC_TERN_TRUE 1
+#else
+#define SC_TERN_TRUE 0
+#endif
+
+#if (0x7fffffffffffffff + 1) < 0 && (1 << 63) < 0 && ((-1) << 1) == -2
+#define ARITH64_OK 1
+#else
+#define ARITH64_OK 0
+#endif
+
+#if defined(TEST_M) && defined(TEST_N) && TEST_M == 7
+#define DEFINED_OK 1
+#else
+#define DEFINED_OK 0
+#endif
+
+#if 0
+/* #endif inside block comment
+   /* nested slash-star in dead branch should not end or warn */
+// #endif in line comment
+string dead_s = "#endif";
+string dead_cont = "line \
+#endif";
+int should_never_compile = 1;
+#endif
+
+#define ONE_DOT 1.
+
+void do_tests() {
+  int RAW_VAL_suf = 88;
+  int obj_var = 123;
+  int asm_val = 9;
+  int *arr = ({ 10, 20, 30, 40 });
+  int hdr_ln = 0;
+  int after_hdr_ln = 0;
+
+  // asm is no longer a reserved word
+  ASSERT_EQ(10, asm(asm_val));
+
+  // Live hide-set respected inside argument pre-expansion
+  ASSERT_EQ(7, self_loop_var);
+
+  // scan_pp_number preserves exponents with `e` defined, keeps `..` intact
+  ASSERT_EQ(100.0, ID_PP(1e+2));
+  ASSERT_EQ(({ 10, 20, 30 }), ID_PP(arr[0..RANGE_END]));
+
+  // Float exponents after dot & trailing dot at macro expansion EOF
+  ASSERT_EQ(100.0, 1.e2);
+  ASSERT_EQ(1.0, 1_0.e-1);
+  ASSERT_EQ(2.0, ONE_DOT * 2.0);
+
+  // # / ## use raw args; ordinary params use expanded args even in string expansion
+  ASSERT_EQ(({ "RAW_VAL", 3 }), ID_PP(CALL_BOTH(RAW_VAL)));
+  ASSERT_EQ(88, ID_PP(PASTE_RAW(RAW_VAL, _suf)));
+
+  // Object-like ## token pasting
+  ASSERT_EQ(123, OBJ_PASTE);
+
+  // Template literals in macro bodies preserve text/quotes & expand ${...} with braces
+  ASSERT_EQ("val:65:TPL_INNER:'", ID_PP(MAKE_TPL(10)));
+  ASSERT_EQ("sum=55", MAKE_TPL_BRACE(1));
+
+  // Unclosed '(' in nested fragment stays literal until rescanned
+  ASSERT_EQ(3, WRAP_PARTIAL(PARTIAL));
+
+  // #if short-circuiting & 64-bit arithmetic & defined()
+  ASSERT_EQ(0, SC_ZERO_AND);
+  ASSERT_EQ(1, SC_ONE_OR);
+  ASSERT_EQ(1, SC_TERN_FALSE);
+  ASSERT_EQ(1, SC_TERN_TRUE);
+  ASSERT_EQ(1, ARITH64_OK);
+  ASSERT_EQ(1, DEFINED_OK);
+
+  // GCC `# N` line directive
+# 500
+  int gcc_ln = __LINE__;
+  ASSERT_EQ(500, gcc_ln);
+
+  // SC_HEREDOC_AFTER_TERM & trailing code line number
+  string hdr_s = @HDR trailing_ident
+hello
+HDR + ((hdr_ln = __LINE__) ? "" : "");
+  after_hdr_ln = __LINE__;
+  ASSERT_EQ("trailing_ident\nhello\n", hdr_s);
+  ASSERT_EQ(hdr_ln + 1, after_hdr_ln);
+}

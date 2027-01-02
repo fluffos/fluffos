@@ -35,6 +35,7 @@
 #include "base/internal/debugmalloc.h"
 #include "base/internal/stralloc.h"
 #include "compiler/internal/compiler.h"
+#include "compiler/internal/disassembler.h"
 #include "compiler/internal/grammar_rules.h"
 #include "compiler/internal/grammar.autogen.h"
 #include "compiler/internal/lexer.h"
@@ -46,6 +47,8 @@
 #include "mainlib.h"
 #include "vm/internal/base/interpret.h"
 #include "vm/vm.h"
+
+#include <nlohmann/json.hpp>
 
 // ---------------------------------------------------------------------------
 // Scratchpad arena (scratchpad.cc): direct unit coverage of the monotonic
@@ -3526,4 +3529,314 @@ TEST(FloatTruncationWarning, NoWarningsPragmaSuppresses) {
                                          "/ft_pragma"));
   // ...and the pragma does not leak into the next compile.
   EXPECT_EQ(1, float_truncation_warnings("int f() { return 2.75; }\n", "/ft_after_pragma"));
+}
+
+// ---------------------------------------------------------------------------
+// Regression suite for compiler front-end, codegen, and disassembler fixes.
+// ---------------------------------------------------------------------------
+namespace {
+bool has_diag_substring(const std::string& needle) {
+  for (const Diagnostic& d : compiler_diags) {
+    if (d.message.find(needle) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool has_warning_substring(const std::string& needle) {
+  for (const Diagnostic& d : compiler_diags) {
+    if (d.is_warning && d.message.find(needle) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+}  // namespace
+
+TEST(CompilerFrontendFixes, SemValueBalanceClassDuplicateVoidStarAndLambda) {
+  ensure_compile_env();
+
+  // Duplicate class member redeclaring an efun name must error without
+  // dropping the efun's sem_value to 0 (and poison future compiles).
+  program_t* bad_dup = compile_file("class Poison { int write; int write; }\n", "/sem_dup_cls");
+  EXPECT_EQ(bad_dup, nullptr);
+  EXPECT_TRUE(has_diag_substring("redeclare class member"));
+  if (bad_dup) deallocate_program(bad_dup);
+
+  program_t* after_dup = compile_file("void f() { write(\"ok\"); }\n", "/sem_after_dup_cls");
+  ASSERT_NE(after_dup, nullptr);
+  deallocate_program(after_dup);
+
+  // Void and void* class members must be rejected.
+  program_t* bad_void = compile_file("class BadVoid { void x; }\n", "/sem_void_cls");
+  EXPECT_EQ(bad_void, nullptr);
+  if (bad_void) deallocate_program(bad_void);
+
+  program_t* bad_vstar = compile_file("class BadVoidStar { void *x; }\n", "/sem_vstar_cls");
+  EXPECT_EQ(bad_vstar, nullptr);
+  if (bad_vstar) deallocate_program(bad_vstar);
+
+  // Redeclaring an efun name in the same function errors AFTER add_local_name(),
+  // which previously only incremented sem_value once while cleanup decremented
+  // twice, permanently erasing the efun across subsequent compiles.
+  program_t* bad_redecl = compile_file("void f() { int write; int write; }\n", "/sem_redecl_loc");
+  EXPECT_EQ(bad_redecl, nullptr);
+  EXPECT_TRUE(has_diag_substring("redeclare local name"));
+  if (bad_redecl) deallocate_program(bad_redecl);
+
+  program_t* after_redecl =
+      compile_file("void f() { write(\"still_here\"); }\n", "/sem_after_redecl");
+  ASSERT_NE(after_redecl, nullptr);
+  deallocate_program(after_redecl);
+
+  // Lambda deactivation/reactivation must balance sem_value and let inside
+  // the lambda see the efun instead of a deactivated outer local.
+  program_t* lam = compile_file(
+      "void f() {\n"
+      "  int write = 1;\n"
+      "  function fn = function(int a) { write(\"inside\"); return a; };\n"
+      "}\n",
+      "/sem_lambda");
+  ASSERT_NE(lam, nullptr);
+  deallocate_program(lam);
+
+  program_t* after_lam = compile_file("void g() { write(\"post_lam\"); }\n", "/sem_after_lam");
+  ASSERT_NE(after_lam, nullptr);
+  deallocate_program(after_lam);
+}
+
+TEST(CompilerFrontendFixes, WhileLiteralMatchingInternalOpcodesAndDeepBranchLink) {
+  ensure_compile_env();
+
+  // Loop conditions 31/33/34/35 match F_NEXT_FOREACH/F_LOOP_COND_* numeric ids;
+  // i_generate_loop must check test->kind before treating them as opcodes.
+  for (int val : {31, 32, 33, 34, 35}) {
+    std::string code =
+        "int f() { int i = 0; while (" + std::to_string(val) +
+        ") { if (++i == 2) break; } return i; }\n";
+    program_t* lp = compile_file(code, "/while_lit_opcode");
+    ASSERT_NE(lp, nullptr) << val;
+    std::string jdump = dump_prog_json(lp, 1).dump();
+    EXPECT_EQ(jdump.find("loop_cond_"), std::string::npos) << val << ": " << jdump;
+    EXPECT_EQ(jdump.find("next_foreach"), std::string::npos) << val << ": " << jdump;
+    EXPECT_EQ(jdump.find("<truncated>"), std::string::npos) << val << ": " << jdump;
+    EXPECT_NE(jdump.find("\"bbranch\""), std::string::npos) << val << ": " << jdump;
+    deallocate_program(lp);
+  }
+
+  // >500 left-associative `||` nodes build a deep NODE_BRANCH_LINK spine that
+  // hits kMaxGenerateNodeDepth without OOB writes or fatal() in
+  // i_update_forward_branch_links.
+  std::string deep = "int f(int x) { return x";
+  for (int i = 0; i < 600; i++) {
+    deep += " || x";
+  }
+  deep += "; }\n";
+  program_t* bad_deep = compile_file(deep, "/deep_branch_link");
+  EXPECT_EQ(bad_deep, nullptr);
+  EXPECT_TRUE(has_diag_substring("Expression nested too deeply"));
+  if (bad_deep) deallocate_program(bad_deep);
+}
+
+TEST(CompilerFrontendFixes, ValidateFunctionCallDefaultArgsAndRecovery) {
+  ensure_compile_env();
+
+  // Excess argument count must fail under strict_types.
+  program_t* excess = compile_file(
+      "#pragma strict_types\n"
+      "void target(int a) {}\n"
+      "void caller() { target(1, 2); }\n",
+      "/vfc_excess");
+  EXPECT_EQ(excess, nullptr);
+  EXPECT_TRUE(has_diag_substring("Wrong number of arguments"));
+  if (excess) deallocate_program(excess);
+
+  // Defaulted parameter position must still type-check when explicitly passed.
+  program_t* bad_def_type = compile_file(
+      "#pragma strict_types\n"
+      "void target(int a, string b: (: \"x\" :)) {}\n"
+      "void caller() { target(1, 99); }\n",
+      "/vfc_bad_def_type");
+  EXPECT_EQ(bad_def_type, nullptr);
+  EXPECT_TRUE(has_diag_substring("Bad type for argument 2"));
+  EXPECT_TRUE(has_diag_substring("string vs int"));
+  if (bad_def_type) deallocate_program(bad_def_type);
+
+  // Forward prototype and recursive self-call with omitted default arg must work.
+  program_t* fwd_rec = compile_file(
+      "#pragma strict_types\n"
+      "int fwd(int a, int b: (: 10 :));\n"
+      "int call_fwd() { return fwd(5); }\n"
+      "int fwd(int a, int b: (: 10 :)) { return a + b; }\n"
+      "int rec(int n, int acc: (: 0 :)) {\n"
+      "  return n <= 0 ? acc : rec(n - 1, acc + n);\n"
+      "}\n"
+      "int call_rec() { return rec(3); }\n",
+      "/vfc_fwd_rec");
+  ASSERT_NE(fwd_rec, nullptr);
+  deallocate_program(fwd_rec);
+
+  // Error exits in rule_func (non-contiguous defaults or >16 args) must still
+  // reset compiling_async_function and locals so subsequent code isn't poisoned.
+  program_t* non_contig = compile_file(
+      "async void bad(int a: (: 1 :), int b) {}\n"
+      "class After { int k; }\n",
+      "/vfc_non_contig");
+  EXPECT_EQ(non_contig, nullptr);
+  if (non_contig) deallocate_program(non_contig);
+
+  program_t* too_many = compile_file(
+      "async void bad(int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8,\n"
+      "               int a9, int a10, int a11, int a12, int a13, int a14, int a15, int a16,\n"
+      "               int a17: (: 1 :)) {}\n",
+      "/vfc_too_many");
+  EXPECT_EQ(too_many, nullptr);
+  if (too_many) deallocate_program(too_many);
+
+  // Confirm compiling_async_function did not leak into the next compile.
+  program_t* after_async_err = compile_file(
+      "void not_async(promise p) { await p; }\n", "/vfc_after_async_err");
+  EXPECT_EQ(after_async_err, nullptr);
+  EXPECT_TRUE(has_diag_substring("async"));
+  if (after_async_err) deallocate_program(after_async_err);
+}
+
+TEST(CompilerFrontendFixes, ClassAfterInitGlobalsAndIdenticalRedefinition) {
+  ensure_compile_env();
+
+  program_t* prog = compile_file(
+      "#pragma strict_types\n"
+      "mixed g = catch { int tmp = 1; };\n"
+      "class Box { string s; int n; }\n"
+      "class Box { string s; int n; }\n"
+      "string get_s(class Box b) { return b->s; }\n",
+      "/class_after_init");
+  ASSERT_NE(prog, nullptr);
+  EXPECT_EQ(prog->num_classes, 1);
+  deallocate_program(prog);
+}
+
+TEST(CompilerFrontendFixes, ConstantFoldTypesAndBooleanWarningAndArrayBounds) {
+  ensure_compile_env();
+
+  const char* const strict_mismatches[] = {
+      "#pragma strict_types\nstring f() { return !0; }\n",
+      "#pragma strict_types\nstring f() { return ~0; }\n",
+      "#pragma strict_types\nstring f() { return 0 | 42; }\n",
+      "#pragma strict_types\nstring f() { return 0 ^ 42; }\n",
+  };
+  for (const char* src : strict_mismatches) {
+    program_t* bad = compile_file(src, "/fold_strict_type");
+    EXPECT_EQ(bad, nullptr) << src;
+    if (bad) deallocate_program(bad);
+  }
+
+  program_t* nullish_bitwise = compile_file(
+      "#pragma warnings\n"
+      "int f(mixed a, mixed b) { return (a ?? 0) | (b ?? 0); }\n",
+      "/nullish_bitwise");
+  ASSERT_NE(nullish_bitwise, nullptr);
+  EXPECT_FALSE(has_warning_substring("bitwise operation on boolean values"));
+  deallocate_program(nullish_bitwise);
+
+  // 2^32 index into constant array must NOT truncate to 0 and fold to 42.
+  program_t* oob64 = compile_file("int f() { return ({ 42 })[4294967296]; }\n", "/idx_4gb");
+  EXPECT_EQ(oob64, nullptr);
+  EXPECT_TRUE(has_diag_substring("Illegal index to array constant"));
+  if (oob64) deallocate_program(oob64);
+
+  // Indexing an array literal containing a local variable must NOT fold to F_LOCAL
+  // and turn into an assignable lvalue.
+  program_t* nonconst_lval =
+      compile_file("void f() { int z = 7; ({ z, 2 })[0] = 99; }\n", "/nonconst_arr_lval");
+  EXPECT_EQ(nonconst_lval, nullptr);
+  EXPECT_TRUE(has_diag_substring("Illegal lvalue"));
+  if (nonconst_lval) deallocate_program(nonconst_lval);
+}
+
+TEST(CompilerFrontendFixes, DisassemblerAndStageOutputFixes) {
+  ensure_compile_env();
+
+  // Function omitting a return type (exact_types == 0) has no saved argument
+  // types table, so function_sig_string() emits `args: N min args: M` with a
+  // space before `min args:` and prints `min_arg` rather than `num_arg`.
+  program_t* untyped_def = compile_file(
+      "def_fn(mixed a, mixed b: (: 1 :)) { return a + b; }\n",
+      "/disasm_def_args");
+  ASSERT_NE(untyped_def, nullptr);
+  // coverity[secure_temp] - tmpfile() opens O_EXCL and unlinks immediately.
+  FILE* out = tmpfile();
+  ASSERT_NE(out, nullptr);
+  dump_prog(untyped_def, out, 1 | 2);
+  rewind(out);
+  std::string text;
+  char buf[4096];
+  size_t nr = 0;
+  while ((nr = fread(buf, 1, sizeof(buf), out)) > 0) text.append(buf, nr);
+  fclose(out);
+  EXPECT_NE(text.find("args: 2 min args: 1"), std::string::npos) << text;
+  EXPECT_EQ(text.find("2min args"), std::string::npos) << text;
+  deallocate_program(untyped_def);
+
+  program_t* prog = compile_file(
+      "int wloop(int n) { int s = 0; while (n--) s += n; return s; }\n"
+      "int sw(int x) {\n"
+      "  switch (x) {\n"
+      "    case 1..10: return 1;\n"
+      "    case 20: return 2;\n"
+      "    default: return 0;\n"
+      "  }\n"
+      "}\n",
+      "/disasm_fixes");
+  ASSERT_NE(prog, nullptr);
+
+  // Check F_WHILE_DEC target offset resolves to a real instruction address in rows.
+  std::vector<DisasmRow> rows = disassemble_program_rows_vec(prog);
+  bool found_while_dec = false;
+  for (const DisasmRow& r : rows) {
+    if (r.mnemonic == "while_dec") {
+      found_while_dec = true;
+      auto lp = r.operands.find('(');
+      auto rp = r.operands.find(')', lp == std::string::npos ? 0 : lp);
+      ASSERT_NE(lp, std::string::npos);
+      ASSERT_NE(rp, std::string::npos);
+      size_t target = static_cast<size_t>(std::stoul(r.operands.substr(lp + 1, rp - lp - 1), nullptr, 16));
+      bool addr_matches_row = false;
+      for (const DisasmRow& cand : rows) {
+        if (cand.addr == target) {
+          addr_matches_row = true;
+          break;
+        }
+      }
+      EXPECT_TRUE(addr_matches_row) << "while_dec target=" << std::hex << target << " ops=" << r.operands;
+    }
+  }
+  EXPECT_TRUE(found_while_dec);
+
+  // Check integer switch JSON entries include "key".
+  nlohmann::json j = dump_prog_json(prog, 1);
+  bool checked_sw = false;
+  for (const auto& pr : j["programs"]) {
+    for (const auto& fn : pr["functions"]) {
+      for (const auto& ins : fn["instructions"]) {
+        if (ins.value("m", "") == "switch" && ins.contains("cases")) {
+          checked_sw = true;
+          ASSERT_FALSE(ins["cases"].empty());
+          for (const auto& swc : ins["cases"]) {
+            EXPECT_TRUE(swc.contains("key")) << swc.dump();
+          }
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(checked_sw);
+
+  deallocate_program(prog);
+
+  // StageOutput repeated dumps with string literals must free A_STRINGS refs.
+  std::string s1 = run_stage_dump("string f() { return \"stage_str_leak_check\"; }\n", false);
+  std::string s2 = run_stage_dump("string g() { return \"stage_str_leak_check\"; }\n", false);
+  EXPECT_NE(s1.find("stage_str_leak_check"), std::string::npos);
+  EXPECT_NE(s2.find("stage_str_leak_check"), std::string::npos);
 }

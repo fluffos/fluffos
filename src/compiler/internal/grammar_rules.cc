@@ -32,6 +32,13 @@ static int pending_func_decl_line;
 
 void rule_program(parse_node_t* program_node) { comp_trees[TREE_MAIN] = program_node; }
 
+int apply_global_modifiers(int mods) {
+  if (mods & DECL_ACCESS) {
+    return mods | (global_modifiers & ~DECL_ACCESS);
+  }
+  return mods | global_modifiers;
+}
+
 bool rule_inheritence(parse_node_t** result_node, int type_mod,
                       const ScratchString* inherit_file_name) {
   object_t* ob;
@@ -41,10 +48,8 @@ bool rule_inheritence(parse_node_t** result_node, int type_mod,
   int acc_mod;
 #endif
 
-  type_mod |= global_modifiers;
-
 #ifdef SENSIBLE_MODIFIERS
-  acc_mod = (type_mod & DECL_ACCESS) & ~global_modifiers;
+  acc_mod = type_mod & DECL_ACCESS;
   if (acc_mod & (acc_mod - 1)) {
     char buf[256];
     char* end = EndOf(buf);
@@ -56,6 +61,8 @@ bool rule_inheritence(parse_node_t** result_node, int type_mod,
     yyerror("%s", buf);
   }
 #endif
+
+  type_mod = apply_global_modifiers(type_mod);
 
   if (!(type_mod & DECL_ACCESS)) type_mod |= DECL_PUBLIC;
   if (var_defined) {
@@ -170,21 +177,21 @@ LPC_INT rule_func_type(LPC_INT type, LPC_INT optional_star, const ScratchString*
   func_present = 1;
   flags = PACKED_TYPE_MODS(type);
 
-  flags |= global_modifiers;
-
 #ifdef SENSIBLE_MODIFIERS
-  acc_mod = (flags & DECL_ACCESS) & ~global_modifiers;
+  acc_mod = flags & DECL_ACCESS;
   if (acc_mod & (acc_mod - 1)) {
     char buf[256];
     char* end = EndOf(buf);
     char* p;
 
     p = strput(buf, end, "Multiple access modifiers (");
-    p = get_type_modifiers(p, end, flags);
+    p = get_type_modifiers(p, end, acc_mod);
     p = strput(p, end, ") for function");
     yyerror("%s", buf);
   }
 #endif
+
+  flags = apply_global_modifiers(flags);
 
   if (!(flags & DECL_ACCESS)) flags |= DECL_PUBLIC;
 #ifdef SENSIBLE_MODIFIERS
@@ -346,9 +353,8 @@ void rule_func(parse_node_t** function, LPC_INT type, LPC_INT optional_star, con
             if (i > default_args_limit || argument.num_arg > default_args_limit) {
               yyerror("Functions with default arguments can only have %d args",
                       static_cast<int>(default_args_limit));
-              return;
+              break;
             }
-            FUNCTION_DEF(fun)->min_arg--;
             // The helper's name must be unique across the whole inherit
             // chain: it is defined DECL_NOMASK, so a parent and child both
             // defining foo(int a: (: ... :)) with colliding helper names is
@@ -391,7 +397,7 @@ void rule_func(parse_node_t** function, LPC_INT type, LPC_INT optional_star, con
                 yyerror(
                     "Function arguments with default value closure must be specified "
                     "continuously.");
-                return;
+                break;
               }
             }
           }
@@ -403,11 +409,13 @@ void rule_func(parse_node_t** function, LPC_INT type, LPC_INT optional_star, con
     *function = 0;
   compiling_async_function = 0;
   free_all_local_names(!!(*block_or_semi));
+  max_num_locals = g_compile.init_max_num_locals;
 }
 
 ident_hash_elem_t* rule_define_class(LPC_INT* classname_idx_out, const ScratchString* class_name) {
   ident_hash_elem_t* ihe;
 
+  free_all_local_names(0);
   ihe = find_or_add_ident(PROG_STRING(*classname_idx_out = store_prog_string(class_name)),
                           FOA_GLOBAL_SCOPE);
   if (ihe->dn.class_num == -1) {
@@ -439,7 +447,7 @@ void rule_define_class_members(struct ident_hash_elem_t* class_ihe, LPC_INT clas
       while (i--) {
         /* check for matching names and types */
         if (strcmp(PROG_STRING(sme[i].membername), locals_ptr[i].ihe->name) != 0 ||
-            sme[i].type != (type_of_locals_ptr[i] & ~LOCAL_MODS)) {
+            sme[i].type != (type_of_locals_ptr[locals_ptr[i].runtime_index] & ~LOCAL_MODS)) {
           raise_error = 1;
           break;
         }
@@ -449,7 +457,7 @@ void rule_define_class_members(struct ident_hash_elem_t* class_ihe, LPC_INT clas
 
   if (raise_error) {
     yyerror("Illegal to redefine class '%s',", PROG_STRING(classname_idx));
-  } else {
+  } else if (class_ihe == nullptr) {
     sd = (class_def_t*)allocate_in_mem_block(A_CLASS_DEF, sizeof(class_def_t));
     i = sd->size = current_number_of_locals;
     sd->index = mem_block[A_CLASS_MEMBER].current_size / sizeof(class_member_entry_t);
@@ -460,10 +468,11 @@ void rule_define_class_members(struct ident_hash_elem_t* class_ihe, LPC_INT clas
 
     while (i--) {
       sme[i].membername = store_prog_string(locals_ptr[i].ihe->name);
-      sme[i].type = type_of_locals_ptr[i] & ~LOCAL_MODS;
+      sme[i].type = type_of_locals_ptr[locals_ptr[i].runtime_index] & ~LOCAL_MODS;
     }
   }
   free_all_local_names(0);
+  max_num_locals = g_compile.init_max_num_locals;
   /* Reads 1 while the very next top-level def is parsed -- see
      rule_def_global_var()'s combined-declaration diagnostic. */
   g_compile.class_def_cooldown = 2;

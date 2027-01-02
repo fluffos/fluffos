@@ -55,6 +55,9 @@ void rule_def_global_var(LPC_INT type_val) {
    * declared in a global initializer's block shifted them all and
    * `int id(int a) { return a; }` silently returned 0. __INIT's own frame is
    * sized from the compile-wide high-water mark (compile_max_num_locals). */
+  if (max_num_locals > g_compile.init_max_num_locals) {
+    g_compile.init_max_num_locals = max_num_locals;
+  }
   release_local_names(0);
 
   if (!(type_val & ~(DECL_MODS))) {
@@ -95,7 +98,7 @@ void rule_new_name(LPC_INT star_modifier, const ScratchString* identifier) {
     current_type = PACKED_TYPE_MODS(current_type) | PACKED_TYPE_BASIC(current_type);
   }
 
-  current_type |= global_modifiers;
+  current_type = apply_global_modifiers(current_type);
 
   if (!(current_type & DECL_ACCESS)) current_type |= DECL_PUBLIC;
 
@@ -128,7 +131,7 @@ void rule_new_name_with_init(LPC_INT star_modifier, const ScratchString* identif
     current_type = PACKED_TYPE_MODS(current_type) | PACKED_TYPE_BASIC(current_type);
   }
 
-  current_type |= global_modifiers;
+  current_type = apply_global_modifiers(current_type);
 
   if (!(current_type & DECL_ACCESS)) current_type |= DECL_PUBLIC;
 

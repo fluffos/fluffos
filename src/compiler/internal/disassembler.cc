@@ -400,7 +400,7 @@ static std::string function_sig_string(program_t* prog, int idx) {
     } else {
       out += fmt::format(FMT_STRING("args: {}"), funp.num_arg);
       if (funp.min_arg != funp.num_arg) {
-        out += fmt::format(FMT_STRING("min args: {}"), funp.num_arg);
+        out += fmt::format(FMT_STRING(" min args: {}"), funp.min_arg);
       }
     }
   }
@@ -414,7 +414,7 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
   int i, j;
   LPC_INT iarg;
   unsigned short sarg;
-  unsigned short offset;
+  unsigned int offset;
   char *pc, buff[2048];
   int next_func;
 
@@ -898,7 +898,7 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
           break;
         }
         COPY_SHORT(&sarg, pc + 1);
-        offset = (pc - code) - sarg;
+        offset = (pc + 1 - code) - sarg;
         sprintf(buff, "LV%d--, branch %04x (%04x)", EXTRACT_UCHAR(pc), static_cast<unsigned>(sarg),
                 static_cast<unsigned>(offset));
         pc += 3;
@@ -982,9 +982,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         }
         COPY_SHORT(&sarg, pc);
         if (sarg >= num_simul_efun || !simuls[sarg].func) {
-          sprintf(buff, "<invalid %d> %d\n", sarg, pc[2]);
+          snprintf(buff, sizeof(buff), "<invalid %d> %u", sarg,
+                   static_cast<unsigned>(EXTRACT_UCHAR(pc + 2)));
         } else {
-          snprintf(buff, sizeof(buff), "\"%s\" args: %d", simuls[sarg].func->funcname, pc[2]);
+          snprintf(buff, sizeof(buff), "\"%s\" args: %u", simuls[sarg].func->funcname,
+                   static_cast<unsigned>(EXTRACT_UCHAR(pc + 2)));
         }
         pc += 3;
         break;
@@ -1050,10 +1052,11 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
               break;
             }
             COPY_SHORT(&sarg, &pc[2]);
-            sprintf(buff,
-                    "<anonymous function, %d args, %d locals, ends at "
-                    "%04tu>\nCode:",
-                    pc[0], pc[1], (pc + 3 + sarg - code));
+            snprintf(buff, sizeof(buff),
+                     "<anonymous function, %u args, %u locals, ends at "
+                     "%04tu>\nCode:",
+                     static_cast<unsigned>(EXTRACT_UCHAR(pc)),
+                     static_cast<unsigned>(EXTRACT_UCHAR(pc + 1)), (pc + 4 + sarg - code));
             pc += 4;
             break;
         }
@@ -1232,10 +1235,10 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
             if (ttype == 1 || !parg) {
               if (sarg == 1) {
                 if (sink.f) fprintf(sink.f, "\t%-4p\t<range start>\n", parg);
-                if (swcases) swcases->push_back({{"range_start", true}});
+                if (swcases) swcases->push_back({{"key", key}, {"range_start", true}});
               } else {
                 if (sink.f) fprintf(sink.f, "\t%-4p\t%04x\n", parg, addr + sarg);
-                if (swcases) swcases->push_back({{"to", addr + sarg}});
+                if (swcases) swcases->push_back({{"key", key}, {"to", addr + sarg}});
               }
             } else {
               if (sink.f) fprintf(sink.f, "\t\"%s\"\t%04x\n", disassem_string(parg), addr + sarg);

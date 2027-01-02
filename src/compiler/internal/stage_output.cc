@@ -8,6 +8,7 @@
 #include "compiler/internal/grammar.autogen.h"
 #include "compiler/internal/lexer_rules_pp.h"
 #include "base/internal/scratchpad.h"
+#include "thirdparty/scope_guard/scope_guard.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -180,6 +181,27 @@ static bool dump_stage_tokens_impl(int fd, const char* name, StageDumpMode mode,
     mem_block[i].current_size = 0;
     mem_block[i].max_size = START_BLOCK_SIZE;
   }
+  DEFER {
+    if (current_file) {
+      free_string(const_cast<char*>(current_file));
+      current_file = nullptr;
+    }
+    if (mem_block[A_STRINGS].block) {
+      int const nstr = mem_block[A_STRINGS].current_size / static_cast<int>(sizeof(char*));
+      auto** strings = reinterpret_cast<char**>(mem_block[A_STRINGS].block);
+      for (int i = 0; i < nstr; i++) {
+        if (strings[i]) {
+          free_string(strings[i]);
+        }
+      }
+    }
+    for (int i = 0; i < NUMAREAS; i++) {
+      FREE(mem_block[i].block);
+      mem_block[i].block = nullptr;
+      mem_block[i].current_size = 0;
+      mem_block[i].max_size = 0;
+    }
+  };
   // Shared-string table discipline (same as the test harness): zeroed
   // tags mark every hash chain empty, so store_prog_string() never walks
   // stale string_idx entries into a previous call's FREED A_STRINGS block
@@ -195,7 +217,17 @@ static bool dump_stage_tokens_impl(int fd, const char* name, StageDumpMode mode,
   compiler_context_t lex_ctx;
   void* scanner = nullptr;
   yylex_init_extra(&lex_ctx, &scanner);
+  DEFER {
+    // Unified cleanup for success, load failure, AND error() unwind: buffers
+    // down first while scanner/lex_ctx are still alive, then end_new_file(),
+    // then the scanner; outer DEFER then releases current_file and mem_block.
+    lpc_lex_teardown_active();
+    end_new_file();
+    lpc_lex_scanner_destroyed(scanner);
+    yylex_destroy(scanner);
+  };
   bool ok = start_new_file_fd(fd, scanner);
+  lex_ctx.scan_mode = LpcScanMode::kTokensOnly;
   if (!ok) {
     fprintf(stderr, "lpcc: cannot read %s\n", name);
   }
@@ -243,17 +275,6 @@ static bool dump_stage_tokens_impl(int fd, const char* name, StageDumpMode mode,
     // Source bytes aren't guaranteed UTF-8; replace instead of throwing.
     fputs(envelope.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).c_str(), out);
     fputc('\n', out);
-  }
-
-  // Unified cleanup for success AND load failure: buffers down first,
-  // then the scanner, then the compile-shaped environment.
-  lpc_lex_teardown_active();
-  lpc_lex_scanner_destroyed(scanner);
-  yylex_destroy(scanner);
-  free_string(const_cast<char*>(current_file));
-  current_file = nullptr;
-  for (int i = 0; i < NUMAREAS; i++) {
-    FREE(mem_block[i].block);
   }
   return ok;
 }
