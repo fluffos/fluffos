@@ -69,7 +69,8 @@ enum telnet_state_t {
 	TELNET_STATE_DONT,
 	TELNET_STATE_SB,
 	TELNET_STATE_SB_DATA,
-	TELNET_STATE_SB_DATA_IAC
+	TELNET_STATE_SB_DATA_IAC,
+	TELNET_STATE_SB_COMPRESS_END
 };
 typedef enum telnet_state_t telnet_state_t;
 
@@ -553,7 +554,7 @@ static int _environ_telnet(telnet_t *telnet, unsigned char type,
 		ev.type = TELNET_EV_ENVIRON;
 		telnet->eh(telnet, &ev, telnet->ud);
 
-		return 1;
+		return 0;
 	}
 
 	/* very second byte must be VAR or USERVAR, if present */
@@ -657,7 +658,7 @@ static int _environ_telnet(telnet_t *telnet, unsigned char type,
 
 	/* clean up */
 	free(values);
-	return 1;
+	return 0;
 }
 
 /* process an MSSP subnegotiation buffer */
@@ -675,7 +676,7 @@ static int _mssp_telnet(telnet_t *telnet, char* buffer, size_t size) {
 	}
 
 	/* first byte must be a VAR */
-	if ((unsigned)buffer[0] != TELNET_MSSP_VAR) {
+	if ((unsigned char)buffer[0] != TELNET_MSSP_VAR) {
 		_error(telnet, __LINE__, __func__, TELNET_EPROTOCOL, 0,
 				"MSSP subnegotiation has invalid data");
 		return 0;
@@ -683,29 +684,32 @@ static int _mssp_telnet(telnet_t *telnet, char* buffer, size_t size) {
 
 	/* count the arguments, any part that starts with VALUE */
 	for (count = 0, i = 0; i != size; ++i) {
-		if ((unsigned)buffer[i] == TELNET_MSSP_VAL) {
+		if ((unsigned char)buffer[i] == TELNET_MSSP_VAL) {
 			++count;
 		}
 	}
 
 	/* allocate argument array, bail on error */
-	if ((values = (struct telnet_environ_t *)calloc(count,
-			sizeof(struct telnet_environ_t))) == 0) {
-		_error(telnet, __LINE__, __func__, TELNET_ENOMEM, 0,
-				"calloc() failed: %s", strerror(errno));
-		return 0;
+	if (count > 0) {
+		if ((values = (struct telnet_environ_t *)calloc(count,
+				sizeof(struct telnet_environ_t))) == 0) {
+			_error(telnet, __LINE__, __func__, TELNET_ENOMEM, 0,
+					"calloc() failed: %s", strerror(errno));
+			return 0;
+		}
+	} else {
+		values = 0;
 	}
-
-	ev.mssp.values = values;
-	ev.mssp.size = count;
 
 	/* allocate strings in argument array */
 	out = last = buffer;
-	next_type = buffer[0];
-	for (i = 0, c = buffer + 1; c < buffer + size;) {
+	next_type = (unsigned char)buffer[0];
+	i = 0;
+	c = buffer + 1;
+	while (1) {
 		/* search for end marker */
-		while (c < buffer + size && (unsigned)*c != TELNET_MSSP_VAR &&
-				(unsigned)*c != TELNET_MSSP_VAL) {
+		while (c < buffer + size && (unsigned char)*c != TELNET_MSSP_VAR &&
+				(unsigned char)*c != TELNET_MSSP_VAL) {
 			*out++ = *c++;
 		}
 		*out++ = '\0';
@@ -724,10 +728,15 @@ static int _mssp_telnet(telnet_t *telnet, char* buffer, size_t size) {
 			return 0;
 		}
 
-		/* remember our next type and increment c for next loop run */
+		if (c >= buffer + size) {
+			break;
+		}
 		last = out;
-		next_type = *c++;
+		next_type = (unsigned char)*c++;
 	}
+
+	ev.mssp.values = values;
+	ev.mssp.size = i;
 
 	/* invoke event with our arguments */
 	ev.type = TELNET_EV_MSSP;
@@ -981,6 +990,18 @@ static void _process(telnet_t *telnet, const char *buffer, size_t size) {
 	for (i = start = 0; i != size; ++i) {
 		byte = buffer[i];
 		switch (telnet->state) {
+		/* SE after IAC SB 85 WILL (MCCPv1) is discarded too; it may arrive
+		 * in a later buffer, so it needs a state of its own */
+		case TELNET_STATE_SB_COMPRESS_END:
+			telnet->state = TELNET_STATE_DATA;
+			if (byte == TELNET_SE) {
+				start = i + 1;
+				break;
+			}
+			/* any other byte is ordinary input */
+			start = i;
+			/* fall through */
+
 		/* regular data */
 		case TELNET_STATE_DATA:
 			/* on an IAC byte, pass through all pending bytes and
@@ -1099,8 +1120,7 @@ static void _process(telnet_t *telnet, const char *buffer, size_t size) {
 				 * and a valid subnegotiation (IAC SB 86 IAC SE). libtelnet for now
 				 * just captures and discards MCCPv1 sequences.
 				 */
-				start = i + 2;
-				telnet->state = TELNET_STATE_DATA;
+				telnet->state = TELNET_STATE_SB_COMPRESS_END;
 			/* buffer the byte, or bail if we can't */
 			} else if (_buffer_byte(telnet, byte) != TELNET_EOK) {
 				start = i + 1;
@@ -1153,10 +1173,14 @@ static void _process(telnet_t *telnet, const char *buffer, size_t size) {
 				start = i + 1;
 				telnet->state = TELNET_STATE_IAC;
 
-				/* process subnegotiation; see comment in
-				 * TELNET_STATE_SB_DATA_IAC about invoking telnet_recv()
+				/* process subnegotiation; MCCP2 requires a well-formed
+				 * IAC SB COMPRESS2 IAC SE sequence, never activate it from
+				 * error recovery.
 				 */
-				if (_subnegotiate(telnet) != 0) {
+				if (telnet->sb_telopt == TELNET_TELOPT_COMPRESS2) {
+					_process(telnet, (char *)&byte, 1);
+				} else if (_subnegotiate(telnet) != 0) {
+					telnet->state = TELNET_STATE_DATA;
 					telnet_recv(telnet, &buffer[start], size - start);
 					return;
 				} else {
@@ -1219,6 +1243,9 @@ void telnet_recv(telnet_t *telnet, const char *buffer,
 				} else {
 					total_out += produced;
 					_process(telnet, inflate_buffer, produced);
+					/* the stream may be gone after the events */
+					if (telnet->z == 0)
+						return;
 				}
 			} else
 				_error(telnet, __LINE__, __func__, TELNET_ECOMPRESS, 1,

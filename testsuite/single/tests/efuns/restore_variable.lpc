@@ -1,7 +1,19 @@
 #define ERR(i, x) ASSERT2(catch(restore_variable(x)), sprintf("Unexpected successful restore idx %d,\n %O\n", i, x))
 #define IS(x, y) ASSERT_EQ(y, restore_variable(x))
 
-string *value_errs = ({ "\"\"x", "\"\\", "\"\\x\\", "\"\\x\"x", "-x", "\"", "\"\\", "\"\r\"\r" });
+string *value_errs = ({
+  "\"\"x",
+  "\"\\",
+  "\"\\x\\",
+  "\"\\x\"x",
+  "-x",
+  "\"",
+  "\"\\",
+  "\"\r\"\r",
+  "({([])]),})",
+  "({1,/)",
+  "(/1,})"
+});
 mapping values = ([
   "\"\r\"": "\n",
   "\"\\\"\"": "\"",
@@ -13,6 +25,7 @@ mapping values = ([
   "22": 22,
   "1.2": 1.2,
   "333": 333,
+  "([])": ([]),
   "({})": ({}),
   "({,})": ({ 0 }),
   "\"∮ E⋅da = Q,  n → ∞, ∑ f(i) = ���∏ g(i), ∀x∈ℝ: ⌈x⌉ = −⌊−x⌋, α ∧ ¬β = ¬(¬α ∨ �β)\"": "∮ E⋅da = Q,  n → ∞, ∑ f(i) = ���∏ g(i), ∀x∈ℝ: ⌈x⌉ = −⌊−x⌋, α ∧ ¬β = ¬(¬α ∨ �β)",
@@ -28,6 +41,12 @@ void do_tests() {
   foreach (x, y in values) {
     IS(x, y);
   }
+
+  // top-level empty containers
+  IS("([])", ([]));
+  IS("({})", ({}));
+  ASSERT_EQ(0, sizeof(restore_variable("(//)")));
+  ASSERT2(catch(restore_variable("({([])]),})")), "trailing ]) inside array must fail");
 
   // arrays
   foreach (x, y in values) {

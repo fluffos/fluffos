@@ -132,3 +132,7 @@ int ws_telnet_callback(struct lws* wsi, enum lws_callback_reasons reason, void* 
 void ws_telnet_send(struct lws* wsi, const char* data, size_t len) {
   ws_queue_send(wsi, PROTOCOL_WS_TELNET, data, len);
 }
+
+size_t ws_telnet_truncate_bytes(const unsigned char* data, size_t len, bool window_full) {
+  return telnet_truncate(data, len, window_full);
+}

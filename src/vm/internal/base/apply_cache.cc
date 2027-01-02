@@ -6,6 +6,7 @@
 #include <memory>
 
 #include "base/internal/tracing.h"
+#include "applies_table.autogen.h"
 #include "vm/internal/base/program.h"
 
 static inline void fill_lookup_table(program_t* prog);
@@ -42,6 +43,9 @@ static inline void fill_lookup_table_recurse(
   for (int i = 0; i < prog->num_functions_defined; i++) {
     auto idx = i + prog->last_inherited;
     if (prog->function_flags[idx] & (FUNC_UNDEFINED | FUNC_PROTOTYPE)) {
+      continue;
+    }
+    if (prog->function_table[i].funcname[0] == APPLY___INIT_SPECIAL_CHAR) {
       continue;
     }
 

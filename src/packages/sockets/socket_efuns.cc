@@ -791,6 +791,23 @@ int socket_accept(int fd, svalue_t* read_callback, svalue_t* write_callback) {
     return EESETSOCKOPT;
   }
 
+  // If parent socket has TLS enabled, validate and allocate SSL before
+  // claiming a socket slot or creating libevent handlers.
+  SSL* ssl = nullptr;
+  if (lpc_socks[fd].flags & S_TLS_SUPPORT) {
+    if (lpc_socks[fd].ssl_ctx == nullptr) {
+      debug(sockets, "socket_accept: parent socket has no SSL_CTX.\n");
+      evutil_closesocket(accept_fd);
+      return EEACCEPT;
+    }
+    ssl = SSL_new(lpc_socks[fd].ssl_ctx);
+    if (ssl == nullptr) {
+      debug(sockets, "socket_accept: SSL_new error.\n");
+      evutil_closesocket(accept_fd);
+      return EEACCEPT;
+    }
+  }
+
   i = find_new_socket();
   if (i >= 0) {
     new_lpc_socket_event_listener(i, &lpc_socks[i], accept_fd);
@@ -814,23 +831,7 @@ int socket_accept(int fd, svalue_t* read_callback, svalue_t* write_callback) {
     set_write_callback(i, write_callback);
     copy_close_callback(i, fd);
 
-    // If parent socket has TLS enabled, initialize SSL for accepted connection
-    if (lpc_socks[i].flags & S_TLS_SUPPORT) {
-      if (lpc_socks[fd].ssl_ctx == nullptr) {
-        debug(sockets, "socket_accept: parent socket has no SSL_CTX.\n");
-        evutil_closesocket(accept_fd);
-        clear_socket(i, 1);
-        return EEACCEPT;
-      }
-
-      auto* ssl = SSL_new(lpc_socks[fd].ssl_ctx);
-      if (ssl == nullptr) {
-        debug(sockets, "socket_accept: SSL_new error.\n");
-        evutil_closesocket(accept_fd);
-        clear_socket(i, 1);
-        return EEACCEPT;
-      }
-
+    if (ssl != nullptr) {
       lpc_socks[i].ssl = ssl;
       lpc_socks[i].ssl_ctx = nullptr;         // Don't copy ctx, parent owns it
       lpc_socks[i].flags |= S_TLS_IS_SERVER;  // Mark as server-side TLS
@@ -853,6 +854,9 @@ int socket_accept(int fd, svalue_t* read_callback, svalue_t* write_callback) {
     debug(sockets, "socket_accept: accept on socket %d\n", fd);
     debug(sockets, "socket_accept: new socket %d on fd %d\n", i, accept_fd);
   } else {
+    if (ssl != nullptr) {
+      SSL_free(ssl);
+    }
     evutil_closesocket(accept_fd);
   }
 
@@ -1312,10 +1316,7 @@ static void call_callback(int fd, int what, vm::Call& call) {
 
   if (lpc_socks[fd].flags & what) {
     call.safe_call(callback.f);
-  } else if (callback.s) {
-    if (callback.s[0] == APPLY___INIT_SPECIAL_CHAR) {
-      error("Illegal function name.\n");
-    }
+  } else if (callback.s && lpc_socks[fd].owner_ob) {
     call.safe_apply(callback.s, lpc_socks[fd].owner_ob, ORIGIN_INTERNAL);
   }
 }
@@ -1423,7 +1424,7 @@ void socket_read_select_handler(int fd) {
           if (lpc_socks[fd].flags & S_BINARY || !u8_validate(buf)) {
             buffer_t* b;
 
-            b = allocate_buffer(cc);
+            b = try_allocate_buffer(cc);
             if (b) {
               memcpy(b->item, buf, cc);
               call.push(vm::Value::refed(b));
@@ -1538,18 +1539,28 @@ void socket_read_select_handler(int fd) {
           lpc_socks[fd].r_buf[lpc_socks[fd].r_len] = '\0';
           value = const0;
           {
-            vm::Call call;
-            call.push(fd);
-            if (restore_svalue(lpc_socks[fd].r_buf, &value) == 0) {
-              call.push(vm::Value::owned(value)); /* the call takes it over */
-            } else {
-              call.push(vm::Value::undefined());
-            }
-            FREE(lpc_socks[fd].r_buf);
+            /* Detach the buffer first: a failed restore runs the error handler,
+             * and LPC there may close this socket. */
+            char* r_buf = lpc_socks[fd].r_buf;
             lpc_socks[fd].flags |= S_HEADER;
             lpc_socks[fd].r_buf = nullptr;
             lpc_socks[fd].r_off = 0;
             lpc_socks[fd].r_len = 0;
+            int const rc = restore_svalue_from_peer(r_buf, &value);
+            FREE(r_buf);
+            if (lpc_socks[fd].state != STATE_DATA_XFER) {
+              if (rc == 0) {
+                free_svalue(&value, "socket_read_select_handler");
+              }
+              return;
+            }
+            vm::Call call;
+            call.push(fd);
+            if (rc == 0) {
+              call.push(vm::Value::owned(value)); /* the call takes it over */
+            } else {
+              call.push(vm::Value::undefined());
+            }
             debug(sockets, ("read_socket_handler: apply read callback\n"));
             call_callback(fd, S_READ_FP, call);
           }
@@ -1577,7 +1588,7 @@ void socket_read_select_handler(int fd) {
             if (lpc_socks[fd].flags & S_BINARY) {
               buffer_t* b;
 
-              b = allocate_buffer(cc);
+              b = try_allocate_buffer(cc);
               if (b) {
                 memcpy(b->item, buf, cc);
                 call.push(vm::Value::refed(b));
@@ -1629,7 +1640,7 @@ void socket_read_select_handler(int fd) {
             if (lpc_socks[fd].flags & S_BINARY) {
               buffer_t* b;
 
-              b = allocate_buffer(cc);
+              b = try_allocate_buffer(cc);
               if (b) {
                 memcpy(b->item, buf, cc);
                 call.push(vm::Value::refed(b));
@@ -1650,6 +1661,7 @@ void socket_read_select_handler(int fd) {
   switch (lpc_socks[fd].mode) {
     case MUD:
     case STREAM:
+    case DATAGRAM:
       if (cc == -1) {
         auto e = evutil_socket_geterror(lpc_socks[fd].fd);
         debug(sockets, "read_socket_handler: %d (fd %d), error: (%d) %s.\n", fd, lpc_socks[fd].fd,

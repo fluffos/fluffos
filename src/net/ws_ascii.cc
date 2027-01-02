@@ -1,5 +1,7 @@
 #include "base/std.h"
 
+#include <algorithm>
+
 #include <event2/buffer.h>
 
 #include <libwebsockets.h>
@@ -16,9 +18,9 @@ size_t ascii_truncate(ws_session* /*pss*/, unsigned char* data, size_t len, bool
   auto numbytes = u8_truncate(data, len);
 #ifdef DEBUG
   if (numbytes > 0 && !u8_validate(data, numbytes)) {
-    char buf1[2048 + 1] = {};
-    strncpy(buf1, reinterpret_cast<const char*>(data), numbytes);
-    debug_message("Illegal UTF8 Websocket output string: %s.", buf1);
+    debug_message("Illegal UTF8 Websocket output string: %.*s.",
+                  static_cast<int>(std::min<size_t>(numbytes, 2048)),
+                  reinterpret_cast<const char*>(data));
   }
 #endif
   return numbytes;
@@ -82,4 +84,8 @@ int ws_ascii_callback(struct lws* wsi, enum lws_callback_reasons reason, void* u
 // happens in LWS_CALLBACK_SERVER_WRITEABLE.
 void ws_ascii_send(struct lws* wsi, const char* data, size_t len) {
   ws_queue_send(wsi, PROTOCOL_WS_ASCII, data, len);
+}
+
+size_t ws_ascii_truncate_bytes(const unsigned char* data, size_t len) {
+  return ascii_truncate(nullptr, const_cast<unsigned char*>(data), len, false);
 }

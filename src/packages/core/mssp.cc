@@ -39,6 +39,9 @@ void on_telnet_do_mssp(interactive_t* ip) {
   /* the stats mapping (an empty one when the master gave none), held until
    * the reply is sent */
   vm::Value stats = res.is(T_MAPPING) ? res.take() : vm::Value::refed(allocate_mapping(0));
+  if (conn_closing(ip) || !ip->telnet) {
+    return;
+  }
   mapping_t* map = stats->u.map;
 
   telnet_begin_sb(ip->telnet, TELNET_TELOPT_MSSP);
@@ -64,7 +67,7 @@ void on_telnet_do_mssp(interactive_t* ip) {
     }
   }
   if (!tmp) {
-    char num[5] = {};
+    char num[16] = {};
     snprintf(num, sizeof(num), "%d", users_num(true));
     telnet_printf(ip->telnet, reinterpret_cast<const char*>(TELNET_MSSP_VALUE), "PLAYERS", num);
   }

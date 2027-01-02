@@ -69,7 +69,7 @@ std::vector<interactive_t*> g_closed_interactives;
 // If a complete command is buffered, ask the connection's transport to
 // arrange a process_user_command() run on the driver's scheduler.
 void maybe_schedule_user_command(interactive_t* user) {
-  if (user->iflags & CMD_IN_BUF) {
+  if (user->phase == ConnPhase::Attached && (user->iflags & CMD_IN_BUF)) {
     user->transport->schedule_command();
   }
 }
@@ -183,6 +183,9 @@ void on_user_logon(interactive_t* user) {
   } else if (ob->flags & O_DESTRUCTED) {
     // logon() may decide not to allow user connect by destroying objects.
     remove_interactive(ob, true);
+  }
+  if (!conn_closing(user) && user->phase == ConnPhase::Attached) {
+    maybe_schedule_user_command(user);
   }
   set_command_giver(nullptr);
 }
@@ -364,7 +367,10 @@ void flush_message_all() {
 size_t comm_reserve_input_space(interactive_t* ip, size_t min_space) {
   size_t text_space = sizeof(ip->text) - ip->text_end;
   if (text_space < min_space) {
-    if (ip->text_start > 0) {
+    if (ip->text_start >= ip->text_end) {
+      ip->text_start = ip->text_end = 0;
+      text_space = sizeof(ip->text);
+    } else if (ip->text_start > 0) {
       memmove(ip->text, ip->text + ip->text_start, ip->text_end - ip->text_start);
       text_space += ip->text_start;
       ip->text_end -= ip->text_start;
@@ -477,7 +483,7 @@ static const int ANSI_SUBSTITUTE = 0x20;
  * keystrokes); comm_remove_charmode() re-reads such bytes through here.
  * A backspace never erases below `floor`.
  */
-static void put_line_mode_byte(interactive_t* ip, unsigned char c, int floor = 0) {
+static void put_line_mode_byte(interactive_t* ip, unsigned char c, int floor) {
   switch (c) {
     case 0x08:  // BACKSPACE
     case 0x7f:  // DEL
@@ -508,7 +514,7 @@ void on_user_input(interactive_t* ip, const char* data, size_t len) {
       return; /* the hook removed the user; the caller's scope keeps ip */
     }
   }
-  for (int i = 0; i < len; i++) {
+  for (size_t i = 0; i < len; i++) {
     if (ip->text_end == sizeof(ip->text) - 1) {
       // No more space
       break;
@@ -519,7 +525,7 @@ void on_user_input(interactive_t* ip, const char* data, size_t len) {
       // intact (arrow and function keys).
       ip->text[ip->text_end++] = c;
     } else {
-      put_line_mode_byte(ip, c);
+      put_line_mode_byte(ip, c, ip->text_start);
     }
   }
 }
@@ -649,7 +655,7 @@ static char* first_cmd_in_buf(interactive_t* ip) {
 static char* get_user_command(interactive_t* ip) {
   char* user_command = nullptr;
 
-  if (!ip || !ip->ob || (ip->ob->flags & O_DESTRUCTED)) {
+  if (!ip || ip->phase != ConnPhase::Attached || !ip->ob || (ip->ob->flags & O_DESTRUCTED)) {
     return nullptr;
   }
 

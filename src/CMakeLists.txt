@@ -911,6 +911,19 @@ else ()
 
     add_executable(fuzz_compile "main_fuzz_compile.cc")
     target_link_libraries(fuzz_compile PUBLIC ${FLUFFOS_LINK})
+
+    add_executable(fuzz_libtelnet "main_fuzz_libtelnet.cc")
+    target_link_libraries(fuzz_libtelnet PRIVATE libtelnet)
+    find_package(ZLIB)
+    if (ZLIB_FOUND)
+      target_link_libraries(fuzz_libtelnet PRIVATE ${ZLIB_LIBRARIES})
+      target_include_directories(fuzz_libtelnet PRIVATE ${ZLIB_INCLUDE_DIRS})
+    endif ()
+
+    if (NOT WIN32)
+      add_executable(fuzz_net "main_fuzz_net.cc")
+      target_link_libraries(fuzz_net PUBLIC ${FLUFFOS_LINK})
+    endif ()
   endif ()
 
   add_executable(o2json "main_o2json.cc")

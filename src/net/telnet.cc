@@ -14,6 +14,7 @@
 #include "net/transport.h"
 #include "packages/core/mssp.h"
 #include "thirdparty/libtelnet/libtelnet.h"  // for telnet_t, telnet_event_t*
+#include "thirdparty/utfcpp/source/utf8.h"
 #include "vm/internal/hooks.h"
 #include "vm/vm.h"
 #include "vm/internal/base/vm_stack.h"
@@ -158,48 +159,86 @@ struct telnet_t* net_telnet_init(interactive_t* user) {
                      user);
 }
 
-static inline void on_telnet_data(const char* buffer, unsigned long size, interactive_t* ip) {
-  char* transdata = const_cast<char*>(buffer);
-  auto translen = size;
+static void deliver_telnet_utf8(interactive_t* ip, std::string_view input) {
+  if (const auto tail = u8_incomplete_tail(input)) {
+    memcpy(ip->u8_carry, input.data() + input.size() - tail, tail);
+    ip->u8_carry_len = static_cast<int>(tail);
+    input.remove_suffix(tail);
+  }
+  if (input.empty()) {
+    return;
+  }
+  if (utf8::is_valid(input)) {
+    on_user_input(ip, input.data(), input.size());
+  } else {
+    auto sanitized = u8_sanitize(input);
+    on_user_input(ip, sanitized.data(), sanitized.size());
+  }
+}
 
-  // Handle charset transcoding
-  if (ip->trans) {
-    UErrorCode error_code = U_ZERO_ERROR;
-    translen = ucnv_toAlgorithmic(UConverterType::UCNV_UTF8, ip->trans, nullptr, 0, buffer, size,
-                                  &error_code);
-    if (error_code == U_BUFFER_OVERFLOW_ERROR) {
-      error_code = U_ZERO_ERROR;
-      transdata = (char*)DMALLOC(translen, TAG_TEMPORARY, "on_telnet_data: transcoding");
-      auto written = ucnv_toAlgorithmic(UConverterType::UCNV_UTF8, ip->trans, transdata, translen,
-                                        buffer, size, &error_code);
-      DEBUG_CHECK(written != translen, "Bug: translation buffer size calculation error");
-      if (U_FAILURE(error_code)) {
-        debug_message("add_message: Translation failed!");
-        transdata = const_cast<char*>(buffer);
-        translen = size;
-      };
+static void on_telnet_data_carry(interactive_t* ip, const char* data, size_t len) {
+  int const carry_len = ip->u8_carry_len;
+  ip->u8_carry_len = 0;
+  size_t const total = static_cast<size_t>(carry_len) + len;
+  if (total <= 4096) {
+    char carry_buf[4096];
+    memcpy(carry_buf, ip->u8_carry, carry_len);
+    memcpy(carry_buf + carry_len, data, len);
+    deliver_telnet_utf8(ip, std::string_view(carry_buf, total));
+  } else {
+    std::string carry_str;
+    carry_str.reserve(total);
+    carry_str.append(ip->u8_carry, carry_len);
+    carry_str.append(data, len);
+    deliver_telnet_utf8(ip, carry_str);
+  }
+}
+
+static void on_telnet_data_transcoded(const char* buffer, unsigned long size, interactive_t* ip) {
+  auto dispatch = [&](const char* data, size_t len) {
+    if (ip->u8_carry_len != 0) {
+      on_telnet_data_carry(ip, data, len);
+    } else {
+      deliver_telnet_utf8(ip, std::string_view(data, len));
+    }
+  };
+
+  char stack_trans[4096];
+  UErrorCode error_code = U_ZERO_ERROR;
+  int32_t const src_len = static_cast<int32_t>(size);
+  int32_t const written = ucnv_toAlgorithmic(
+      UConverterType::UCNV_UTF8, ip->trans, stack_trans,
+      static_cast<int32_t>(sizeof(stack_trans)), buffer, src_len, &error_code);
+  if (U_SUCCESS(error_code) && written >= 0) {
+    dispatch(stack_trans, static_cast<size_t>(written));
+    return;
+  }
+  if (error_code == U_BUFFER_OVERFLOW_ERROR && written > 0) {
+    std::string transcoded(static_cast<size_t>(written), '\0');
+    error_code = U_ZERO_ERROR;
+    int32_t const written2 = ucnv_toAlgorithmic(
+        UConverterType::UCNV_UTF8, ip->trans, transcoded.data(), written, buffer, src_len,
+        &error_code);
+    if (U_SUCCESS(error_code) && written2 >= 0) {
+      DEBUG_CHECK(written2 != written, "Bug: translation buffer size calculation error");
+      dispatch(transcoded.data(), static_cast<size_t>(written2));
+      return;
     }
   }
+  debug_message("on_telnet_data: Translation failed!\n");
+  dispatch(buffer, size);
+}
 
-  // A multi-byte character split across TCP segments must not be sanitized
-  // into U+FFFD: hold the incomplete tail back until the rest arrives.
-  std::string data;
-  data.reserve(ip->u8_carry_len + translen);
-  data.append(ip->u8_carry, ip->u8_carry_len);
-  ip->u8_carry_len = 0;
-  data.append(transdata, translen);
-  if (const auto tail = u8_incomplete_tail(data)) {
-    memcpy(ip->u8_carry, data.data() + data.size() - tail, tail);
-    ip->u8_carry_len = static_cast<int>(tail);
-    data.resize(data.size() - tail);
+static inline void on_telnet_data(const char* buffer, unsigned long size, interactive_t* ip) {
+  if (ip->trans) {
+    on_telnet_data_transcoded(buffer, size, ip);
+    return;
   }
-
-  auto sanitized = u8_sanitize(data);
-  on_user_input(ip, sanitized.c_str(), sanitized.length());
-
-  if (transdata != buffer) {
-    FREE(transdata);
+  if (ip->u8_carry_len != 0) {
+    on_telnet_data_carry(ip, buffer, size);
+    return;
   }
+  deliver_telnet_utf8(ip, std::string_view(buffer, size));
 }
 
 static inline void on_telnet_send(const char* buffer, unsigned long size, interactive_t* ip) {
@@ -411,6 +450,22 @@ static inline void on_telnet_dont(unsigned char cmd, interactive_t* ip) {
   }
 }
 
+static void dispatch_subneg_string(interactive_t* ip, int rc_enable, const char* apply_name,
+                                   const char* tag, const char* buf, size_t size) {
+  if (!CONFIG_INT(rc_enable)) {
+    return;
+  }
+  // Make sure the reported string length matches the NUL-terminated text.
+  size_t const len = strnlen(buf, size);
+  char* str = new_string(len, tag);
+  memcpy(str, buf, len);
+  str[len] = '\0';
+
+  push_malloced_string(str);
+  set_eval(max_eval_cost);
+  safe_apply(apply_name, ip->ob, 1, ORIGIN_DRIVER);
+}
+
 static inline void on_telnet_subnegotiation(unsigned char cmd, const char* buf, unsigned long size,
                                             interactive_t* ip) {
   // NOTE: I received bug report that with following data sequences:
@@ -511,28 +566,12 @@ static inline void on_telnet_subnegotiation(unsigned char cmd, const char* buf, 
       }
       break;
     }
-    case TELNET_TELOPT_GMCP: {
-      // We need to make sure the string will be NULL-termed.
-      char* str = new_string(size, "telnet gmcp");
-      str[size] = '\0';
-      strncpy(str, buf, size);
-
-      push_malloced_string(str);
-      set_eval(max_eval_cost);
-      safe_apply(APPLY_GMCP, ip->ob, 1, ORIGIN_DRIVER);
+    case TELNET_TELOPT_GMCP:
+      dispatch_subneg_string(ip, __RC_ENABLE_GMCP__, APPLY_GMCP, "telnet gmcp", buf, size);
       break;
-    }
-    case TELNET_TELOPT_MSDP: {
-      // We need to make sure the string will be NULL-termed.
-      char* str = new_string(size, "telnet msdp");
-      str[size] = '\0';
-      strncpy(str, buf, size);
-
-      push_malloced_string(str);
-      set_eval(max_eval_cost);
-      safe_apply(APPLY_MSDP, ip->ob, 1, ORIGIN_DRIVER);
+    case TELNET_TELOPT_MSDP:
+      dispatch_subneg_string(ip, __RC_ENABLE_MSDP__, APPLY_MSDP, "telnet msdp", buf, size);
       break;
-    }
     default: {
       // translate NUL to 'I', apparently
       char* str = new_string(size, "telnet suboption");
@@ -687,6 +726,9 @@ void telnet_event_handler(telnet_t* telnet, telnet_event_t* ev, void* user_data)
       break;
     }
     case TELNET_EV_ZMP: {
+      if (!CONFIG_INT(__RC_ENABLE_ZMP__)) {
+        break;
+      }
       ip->iflags |= USING_ZMP;
       on_telnet_do_zmp(ev->zmp.argv, ev->zmp.argc, ip);
       break;
@@ -706,6 +748,9 @@ void telnet_event_handler(telnet_t* telnet, telnet_event_t* ev, void* user_data)
       break;
     }
     case TELNET_EV_MSSP: {
+      if (!CONFIG_INT(__RC_ENABLE_MSSP__)) {
+        break;
+      }
       on_telnet_do_mssp(ip);
       break;
     }
@@ -881,6 +926,15 @@ void on_telnet_do_msdp(interactive_t* ip) {
 /* ZMP */
 
 void on_telnet_do_zmp(const char** argv, unsigned long argc, interactive_t* ip) {
+  // The peer decides how many arguments there are. allocate_array() error()s
+  // above the configured limit, and no error context exists on this path, so
+  // that would end the driver: drop such a message before anything is pushed.
+  const auto max_arr = CONFIG_INT(__MAX_ARRAY_SIZE__);
+  if (argc == 0 || max_arr < 0 || argc - 1 > static_cast<unsigned long>(max_arr)) {
+    debug(telnet, "on_telnet_do_zmp: message with %lu arguments dropped.\n", argc);
+    return;
+  }
+
   ip->iflags |= USING_ZMP;
 
   // Push the command

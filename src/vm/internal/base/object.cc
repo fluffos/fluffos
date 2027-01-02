@@ -524,7 +524,7 @@ static int restore_size(const char** str, int is_mapping) {
       case '"': {
         while ((c = *cp++) != '"') {
           if ((c == '\0') || (c == '\\' && !*cp++)) {
-            return 0;
+            return -1;
           }
         }
 
@@ -687,35 +687,56 @@ static int restore_interior_string(char** val, svalue_t* sv) {
   return 0;
 }
 
-static int parse_numeric(char** cpp, unsigned char c, svalue_t* dest) {
+static int parse_exponent(char** cpp, unsigned char* out_c, double* out_scale) {
   char* cp = *cpp;
-  LPC_INT res_int = 0;
+  unsigned char c = *cp++;
+  int sign;
+  if (c == '+') {
+    sign = 1;
+  } else if (c == '-') {
+    sign = -1;
+  } else {
+    return 0;
+  }
+  int expo = 0;
+  while ((c = *cp++) && isdigit(c)) {
+    if (expo < 1000) {
+      expo = expo * 10 + (c - '0');
+    }
+  }
+  *out_c = c;
+  *out_scale = pow(10.0, sign * expo);
+  *cpp = cp;
+  return 1;
+}
+
+static int parse_numeric(char** cpp, unsigned char c, svalue_t* dest, char delim = '\0') {
+  using ULPC_INT = std::make_unsigned_t<LPC_INT>;
+  char* cp = *cpp;
+  ULPC_INT ures_int = 0;
   LPC_FLOAT res_float = 0;
   int neg = 0;
 
   if (c == '-') {
     neg = 1;
-    res_int = 0;
-    res_float = 0;
     c = *cp++;
     if (!isdigit(c)) {
       return 0;
     }
-  } else {
-    neg = 0;
   }
-  res_int = c - '0';
+  ures_int = static_cast<ULPC_INT>(c - '0');
   res_float = c - '0';
 
   while ((c = *cp++) && isdigit(c)) {
-    res_int *= 10;
-    res_int += c - '0';
-
-    res_float *= 10;
-    res_float += c - '0';
+    ures_int = ures_int * 10u + static_cast<ULPC_INT>(c - '0');
+    res_float = res_float * 10 + (c - '0');
   }
+
+  bool is_real = false;
+  LPC_FLOAT f1 = res_float;
   if (c == '.') {
-    LPC_FLOAT f1 = 0.0, f2 = 10.0;
+    is_real = true;
+    LPC_FLOAT frac = 0.0, f2 = 10.0;
 
     c = *cp++;
     if (!c) {
@@ -725,68 +746,37 @@ static int parse_numeric(char** cpp, unsigned char c, svalue_t* dest) {
     if (!isdigit(c)) {
       return 0;
     }
-
     do {
-      f1 += (c - '0') / f2;
+      frac += (c - '0') / f2;
       f2 *= 10;
     } while ((c = *cp++) && isdigit(c));
-
-    f1 += res_float;
-    if (c == 'e') {
-      int expo = 0;
-
-      if ((c = *cp++) == '+') {
-        while ((c = *cp++) && isdigit(c)) {
-          expo *= 10;
-          expo += (c - '0');
-        }
-        f1 *= pow(10.0, expo);
-      } else if (c == '-') {
-        while ((c = *cp++) && isdigit(c)) {
-          expo *= 10;
-          expo += (c - '0');
-        }
-        f1 *= pow(10.0, -expo);
-      } else {
-        return 0;
-      }
-    }
-
-    dest->type = T_REAL;
-    dest->u.real = (neg ? -f1 : f1);
-    *cpp = cp;
-    return 1;
-  } else if (c == 'e') {
-    int expo = 0;
-    LPC_FLOAT f1;
-
-    if ((c = *cp++) == '+') {
-      while ((c = *cp++) && isdigit(c)) {
-        expo *= 10;
-        expo += (c - '0');
-      }
-      f1 = res_float * pow(10.0, expo);
-    } else if (c == '-') {
-      while ((c = *cp++) && isdigit(c)) {
-        expo *= 10;
-        expo += (c - '0');
-      }
-      f1 = res_float * pow(10.0, -expo);
-    } else {
+    f1 += frac;
+  }
+  if (c == 'e') {
+    is_real = true;
+    double scale = 1.0;
+    if (!parse_exponent(&cp, &c, &scale)) {
       return 0;
     }
+    f1 *= scale;
+  }
 
+  if (delim != '\0' && c != delim) {
+    return 0;
+  }
+  if (c == '\0') {
+    cp--;
+  }
+  if (is_real) {
     dest->type = T_REAL;
-    dest->u.real = (neg ? -f1 : f1);
-    *cpp = cp;
-    return 1;
+    dest->u.real = neg ? -f1 : f1;
   } else {
     dest->type = T_NUMBER;
-    dest->u.number = (neg ? -res_int : res_int);
+    dest->u.number = neg ? static_cast<LPC_INT>(0u - ures_int) : static_cast<LPC_INT>(ures_int);
     dest->subtype = 0;
-    *cpp = cp;
-    return 1;
   }
+  *cpp = cp;
+  return 1;
 }
 
 static void add_map_stats(mapping_t* m, int count) {
@@ -798,10 +788,107 @@ static void add_map_stats(mapping_t* m, int count) {
   m->count = count;
 }
 
+/* What restore_mapping() holds until it is done. A nested restore can throw,
+ * which skips every return below it. */
+namespace {
+struct UnfinishedMapping {
+  mapping_t* m;
+  const int& count;
+
+  void release() { m = nullptr; }
+
+  ~UnfinishedMapping() {
+    if (m) {
+      add_map_stats(m, count);
+      free_mapping(m);
+    }
+  }
+};
+
+struct PendingSvalue {
+  svalue_t* sv;
+
+  void release() { sv = nullptr; }
+
+  ~PendingSvalue() {
+    if (sv) {
+      free_svalue(sv, "restore_mapping: unfinished");
+    }
+  }
+};
+}  // namespace
+
+static int restore_mapping(char** str, svalue_t* sv);
+
+static int restore_delimited_value(char** str, svalue_t* dest, char delim, int generic_err,
+                                   bool hashed_string = false, bool preserve_err = false) {
+  char* cp = *str;
+  char c = *cp++;
+  int err;
+
+  switch (c) {
+    case '"':
+      *str = cp;
+      err = hashed_string ? restore_hash_string(str, dest) : restore_interior_string(str, dest);
+      if (err) {
+        return (hashed_string || preserve_err) ? err : generic_err;
+      }
+      cp = *str;
+      break;
+
+    case '(':
+      save_svalue_depth++;
+      if (*cp == '[') {
+        *str = ++cp;
+        err = restore_mapping(str, dest);
+      } else if (*cp == '{') {
+        *str = ++cp;
+        err = restore_array(str, dest);
+      } else if (*cp == '/') {
+        *str = ++cp;
+        err = restore_class(str, dest);
+      } else {
+        return generic_err;
+      }
+      if (err) {
+        return err;
+      }
+      cp = *str;
+      break;
+
+    case '-':
+    case '0':
+    case '1':
+    case '2':
+    case '3':
+    case '4':
+    case '5':
+    case '6':
+    case '7':
+    case '8':
+    case '9':
+      if (!parse_numeric(&cp, c, dest, delim)) {
+        return ROB_NUMERAL_ERROR;
+      }
+      *str = cp;
+      return 0;
+
+    default:
+      return generic_err;
+  }
+
+  if (*cp != delim) {
+    free_svalue(dest, "restore_delimited_value: bad delimiter");
+    *dest = const0;
+    return generic_err;
+  }
+  *str = cp + 1;
+  return 0;
+}
+
 static int restore_mapping(char** str, svalue_t* sv) {
   int size, i, mask, count = 0;
   unsigned long oi;
-  char c;
   mapping_t* m;
   svalue_t key, value;
   mapping_node_t **a, *elt, *elt2;
@@ -820,153 +907,52 @@ static int restore_mapping(char** str, svalue_t* sv) {
   }
 
   if (!size) {
-    *str += 2;
+    if (cp[0] != ']' || cp[1] != ')') {
+      return ROB_MAPPING_ERROR;
+    }
+    *str = cp + 2;
     sv->u.map = allocate_mapping(0);
     sv->type = T_MAPPING;
     return 0;
   }
-  m = allocate_mapping(size >> 1); /* have to clean up after this or */
-  a = m->table;                    /* we'll leak */
+  m = allocate_mapping(size >> 1);
+  UnfinishedMapping unfinished{m, count};
+  a = m->table;
   mask = m->table_size;
 
   while (true) {
-    switch (c = *cp++) {
-      case '"': {
-        *str = cp;
-        if ((err = restore_hash_string(str, &key))) {
-          goto key_error;
-        }
-        cp = *str;
-        cp++;
-        break;
+    if (*cp == ':') {
+      cp++;
+      key = const0;
+    } else if (*cp == ']') {
+      if (cp[1] != ')') {
+        return ROB_MAPPING_ERROR;
       }
-
-      case '(': {
-        save_svalue_depth++;
-        if (*cp == '[') {
-          *str = ++cp;
-          if ((err = restore_mapping(str, &key))) {
-            goto key_error;
-          }
-        } else if (*cp == '{') {
-          *str = ++cp;
-          if ((err = restore_array(str, &key))) {
-            goto key_error;
-          }
-        } else if (*cp == '/') {
-          *str = ++cp;
-          if ((err = restore_class(str, &key))) {
-            goto key_error;
-          }
-        } else {
-          goto generic_key_error;
-        }
-        cp = *str;
-        cp++;
-        break;
-      }
-
-      case ':': {
-        key.u.number = 0;
-        key.type = T_NUMBER;
-        key.subtype = 0;
-        break;
-      }
-
-      case ']':
-        *str = ++cp;
-        add_map_stats(m, count);
-        sv->type = T_MAPPING;
-        sv->u.map = m;
-        return 0;
-
-      case '-':
-      case '0':
-      case '1':
-      case '2':
-      case '3':
-      case '4':
-      case '5':
-      case '6':
-      case '7':
-      case '8':
-      case '9':
-        if (!parse_numeric(&cp, c, &key)) {
-          goto key_numeral_error;
-        }
-        break;
-
-      default:
-        goto generic_key_error;
+      *str = cp + 2;
+      unfinished.release();
+      add_map_stats(m, count);
+      sv->type = T_MAPPING;
+      sv->u.map = m;
+      return 0;
+    } else if ((err = restore_delimited_value(&cp, &key, ':', ROB_MAPPING_ERROR,
+                                              /*hashed_string=*/true))) {
+      return err;
     }
 
     /* At this point, key is a valid, referenced svalue and we're
        responsible for it */
+    PendingSvalue pending_key{&key};
 
-    switch (c = *cp++) {
-      case '"': {
-        *str = cp;
-        if ((err = restore_interior_string(str, &value))) {
-          goto value_error;
-        }
-        cp = *str;
-        cp++;
-        break;
-      }
-
-      case '(': {
-        save_svalue_depth++;
-        if (*cp == '[') {
-          *str = ++cp;
-          if ((err = restore_mapping(str, &value))) {
-            goto value_error;
-          }
-        } else if (*cp == '{') {
-          *str = ++cp;
-          if ((err = restore_array(str, &value))) {
-            goto value_error;
-          }
-        } else if (*cp == '/') {
-          *str = ++cp;
-          if ((err = restore_class(str, &value))) {
-            goto value_error;
-          }
-        } else {
-          goto generic_value_error;
-        }
-        cp = *str;
-        cp++;
-        break;
-      }
-
-      case '-':
-      case '0':
-      case '1':
-      case '2':
-      case '3':
-      case '4':
-      case '5':
-      case '6':
-      case '7':
-      case '8':
-      case '9':
-        if (!parse_numeric(&cp, c, &value)) {
-          goto value_numeral_error;
-        }
-        break;
-
-      case ',': {
-        value.u.number = 0;
-        value.type = T_NUMBER;
-        value.subtype = 0;
-        break;
-      }
-
-      default:
-        goto generic_value_error;
+    if (*cp == ',') {
+      cp++;
+      value = const0;
+    } else if ((err = restore_delimited_value(&cp, &value, ',', ROB_MAPPING_ERROR,
+                                              /*hashed_string=*/false, /*preserve_err=*/true))) {
+      return err;
     }
 
     /* both key and value are valid, referenced svalues */
+    pending_key.release();
 
     oi = MAP_SVAL_HASH(key);
     i = oi & mask;
@@ -992,8 +978,6 @@ static int restore_mapping(char** str, svalue_t* sv) {
         mask <<= 1;
         mask--;
       } else {
-        add_map_stats(m, count);
-        free_mapping(m);
         free_svalue(&key, "restore_mapping: out of memory");
         free_svalue(&value, "restore_mapping: out of memory");
         error("Out of memory\n");  // RestoreScratchScope resets the scratch state
@@ -1001,8 +985,7 @@ static int restore_mapping(char** str, svalue_t* sv) {
     }
 
     if (++count > MAX_MAPPING_SIZE) {
-      add_map_stats(m, count - 1);
-      free_mapping(m);
+      count--;
       free_svalue(&key, "restore_mapping: mapping too large");
       free_svalue(&value, "restore_mapping: mapping too large");
       mapping_too_large();  // error()s; RestoreScratchScope resets the scratch state
@@ -1013,240 +996,51 @@ static int restore_mapping(char** str, svalue_t* sv) {
     *(elt->values + 1) = value;
     (a[i] = elt)->next = elt2;
   }
-
-/* something went wrong */
-value_numeral_error:
-  free_svalue(&key, "restore_mapping: numeral value error");
-key_numeral_error:
-  add_map_stats(m, count);
-  free_mapping(m);
-  return ROB_NUMERAL_ERROR;
-generic_value_error:
-  free_svalue(&key, "restore_mapping: generic value error");
-generic_key_error:
-  add_map_stats(m, count);
-  free_mapping(m);
-  return ROB_MAPPING_ERROR;
-value_error:
-  free_svalue(&key, "restore_mapping: value error");
-key_error:
-  add_map_stats(m, count);
-  free_mapping(m);
-  return err;
 }
 
-static int restore_class(char** str, svalue_t* ret) {
+static int restore_sequence(char** str, svalue_t* ret, bool is_class) {
+  const int generic_err = is_class ? ROB_CLASS_ERROR : ROB_ARRAY_ERROR;
   int size;
-  char c;
-  svalue_t* sv;
   char* cp = *str;
-  int err;
 
   if (save_svalue_depth) {
     if (!get_restore_size(&size)) {
-      return ROB_CLASS_ERROR;
+      return generic_err;
     }
   } else if ((size = restore_size((const char**)str, 0)) < 0) {
-    return ROB_CLASS_ERROR;
+    return generic_err;
   }
 
-  // allocate_class_by_size() validates `size` and error()s cleanly on an
-  // out-of-range one; RestoreScratchScope resets the scratch state on the way.
-  // Owned via RAII -- same reasoning as restore_array()'s v_owned above: a
-  // nested restore call below can throw and skip the goto-based `error:`
-  // cleanup, leaking this class.
-  std::unique_ptr<array_t, void (*)(array_t*)> v_owned(allocate_class_by_size(size), free_class);
-  array_t* v = v_owned.get(); /* after this point we have to clean up
-                                         or we'll leak */
-  sv = v->item;
+  // allocate_array()/allocate_class_by_size() validate `size` and error()
+  // cleanly on an out-of-range one; RestoreScratchScope resets the scratch
+  // state on the way. RAII ownership covers nested throws uniformly.
+  std::unique_ptr<array_t, void (*)(array_t*)> v_owned(
+      is_class ? allocate_class_by_size(size) : allocate_array(size),
+      is_class ? free_class : free_array);
+  svalue_t* sv = v_owned->item;
 
   while (size--) {
-    switch (c = *cp++) {
-      case '"':
-        *str = cp;
-        if ((err = restore_interior_string(str, sv))) {
-          goto generic_error;
-        }
-        cp = *str;
-        cp++;
-        sv++;
-        break;
-
-      case ',':
-        sv++;
-        break;
-
-      case '(': {
-        save_svalue_depth++;
-        if (*cp == '[') {
-          *str = ++cp;
-          if ((err = restore_mapping(str, sv))) {
-            goto error;
-          }
-        } else if (*cp == '{') {
-          *str = ++cp;
-          if ((err = restore_array(str, sv))) {
-            goto error;
-          }
-        } else if (*cp == '/') {
-          *str = ++cp;
-          if ((err = restore_class(str, sv))) {
-            goto error;
-          }
-        } else {
-          goto generic_error;
-        }
-        sv++;
-        cp = *str;
-        cp++;
-        break;
-      }
-
-      case '-':
-      case '0':
-      case '1':
-      case '2':
-      case '3':
-      case '4':
-      case '5':
-      case '6':
-      case '7':
-      case '8':
-      case '9':
-        if (parse_numeric(&cp, c, sv)) {
-          sv++;
-        } else {
-          goto numeral_error;
-        }
-        break;
-
-      default:
-        goto generic_error;
+    if (*cp == ',') {
+      cp++;
+    } else if (int const err = restore_delimited_value(&cp, sv, ',', generic_err)) {
+      return err;
     }
+    sv++;
   }
 
-  cp += 2;
-  *str = cp;
+  char const close = is_class ? '/' : '}';
+  if (cp[0] != close || cp[1] != ')') {
+    return generic_err;
+  }
+  *str = cp + 2;
   ret->u.arr = v_owned.release();
-  ret->type = T_CLASS;
+  ret->type = is_class ? T_CLASS : T_ARRAY;
   return 0;
-/* something went wrong */
-numeral_error:
-  err = ROB_NUMERAL_ERROR;
-  goto error;
-generic_error:
-  err = ROB_CLASS_ERROR;
-error:
-  return err;
 }
 
-static int restore_array(char** str, svalue_t* ret) {
-  int size;
-  char c;
-  svalue_t* sv;
-  char* cp = *str;
-  int err;
+static int restore_class(char** str, svalue_t* ret) { return restore_sequence(str, ret, true); }
 
-  if (save_svalue_depth) {
-    if (!get_restore_size(&size)) {
-      return ROB_ARRAY_ERROR;
-    }
-  } else if ((size = restore_size((const char**)str, 0)) < 0) {
-    return ROB_ARRAY_ERROR;
-  }
-
-  // allocate_array() error()s on an out-of-range `size` ("Illegal array
-  // size"); RestoreScratchScope resets the scratch state on the way.
-  // Owned via RAII: a nested restore_mapping()/restore_array()/
-  // restore_class() call below can itself throw (a deeper oversized
-  // element, OOM, mapping-too-large), which would skip the goto-based
-  // `error:` cleanup entirely and leak this array. The destructor covers
-  // every exit uniformly, so the explicit free_array() at `error:` below
-  // is no longer needed either.
-  std::unique_ptr<array_t, void (*)(array_t*)> v_owned(allocate_array(size), free_array);
-  array_t* v = v_owned.get(); /* after this point we have to clean up
-                                 or we'll leak */
-  sv = v->item;
-
-  while (size--) {
-    switch (c = *cp++) {
-      case '"':
-        *str = cp;
-        if ((err = restore_interior_string(str, sv))) {
-          goto generic_error;
-        }
-        cp = *str;
-        cp++;
-        sv++;
-        break;
-
-      case ',':
-        sv++;
-        break;
-
-      case '(': {
-        save_svalue_depth++;
-        if (*cp == '[') {
-          *str = ++cp;
-          if ((err = restore_mapping(str, sv))) {
-            goto error;
-          }
-        } else if (*cp == '{') {
-          *str = ++cp;
-          if ((err = restore_array(str, sv))) {
-            goto error;
-          }
-        } else if (*cp == '/') {
-          *str = ++cp;
-          if ((err = restore_class(str, sv))) {
-            goto error;
-          }
-        } else {
-          goto generic_error;
-        }
-        sv++;
-        cp = *str;
-        cp++;
-        break;
-      }
-
-      case '-':
-      case '0':
-      case '1':
-      case '2':
-      case '3':
-      case '4':
-      case '5':
-      case '6':
-      case '7':
-      case '8':
-      case '9':
-        if (parse_numeric(&cp, c, sv)) {
-          sv++;
-        } else {
-          goto numeral_error;
-        }
-        break;
-
-      default:
-        goto generic_error;
-    }
-  }
-
-  cp += 2;
-  *str = cp;
-  ret->u.arr = v_owned.release();
-  ret->type = T_ARRAY;
-  return 0;
-/* something went wrong */
-numeral_error:
-  err = ROB_NUMERAL_ERROR;
-  goto error;
-generic_error:
-  err = ROB_ARRAY_ERROR;
-error:
-  return err;
-}
+static int restore_array(char** str, svalue_t* ret) { return restore_sequence(str, ret, false); }
 
 static int restore_string(char* val, svalue_t* sv) {
   char* cp = val;
@@ -1361,9 +1155,33 @@ int restore_svalue(char* cp, svalue_t* v) {
     default:
       v->type = T_NUMBER;
       v->u.number = 0;
+      v->subtype = 0;
   }
 
   return 0;
+}
+
+/*
+ * restore_svalue() for text a network peer sent. The peer picks the sizes, a
+ * size above the configured limits makes the restore error(), and nothing on
+ * the socket path has set up an error context: such an error would end the
+ * driver. Here it is reported like any other bad input. The error handler
+ * runs LPC, so the caller's connection may be closed on return.
+ */
+int restore_svalue_from_peer(char* cp, svalue_t* v) {
+  int ret;
+  error_context_t econ;
+
+  set_eval(max_eval_cost);
+  save_context(&econ);
+  try {
+    ret = restore_svalue(cp, v);
+  } catch (const char*) {
+    restore_context(&econ);
+    ret = ROB_GENERAL_ERROR;
+  }
+  pop_context(&econ);
+  return ret;
 }
 
 /* for this case, we're being careful and want to leave the value alone on
