@@ -131,63 +131,74 @@ bool scan_dir(const char* path, int flags, int max_entries, std::vector<DirEntry
 
   struct dirent* de;
   struct stat st;
-  char* endtemp;
   char temppath[MAX_FNAME_SIZE + MAX_PATH_LEN + 2];
+  char dirpath[MAX_FNAME_SIZE + MAX_PATH_LEN + 2];
   char regexppath[MAX_FNAME_SIZE + MAX_PATH_LEN + 2];
-  char* p;
+  char* p = nullptr;
+  bool list_dir = false;
 
   out->clear();
   memset(&st, 0, sizeof(st));
 
   if (strlen(path) < 2) {
-    temppath[0] = path[0] ? path[0] : '.';
-    temppath[1] = '\000';
-    p = temppath;
+    if (path[0] == '\0' || path[0] == '.') {
+      strcpy(dirpath, ".");
+      list_dir = true;
+    } else {
+      temppath[0] = path[0];
+      temppath[1] = '\0';
+    }
   } else {
     strncpy(temppath, path, MAX_FNAME_SIZE + MAX_PATH_LEN + 1);
     temppath[MAX_FNAME_SIZE + MAX_PATH_LEN + 1] = '\0';
 
     /*
-     * If path ends with '/' or "/." remove it
+     * If path ends with '/' or "/.", list that directory directly without
+     * calling stat() first (avoids a stat() -> opendir() TOCTOU).
      */
-    if ((p = strrchr(temppath, '/')) == nullptr) {
-      p = temppath;
-    }
-    if (p[0] == '/' && ((p[1] == '.' && p[2] == '\0') || p[1] == '\0')) {
-      *p = '\0';
+    p = strrchr(temppath, '/');
+    if (p != nullptr && ((p[1] == '.' && p[2] == '\0') || p[1] == '\0')) {
+      size_t const dir_len = static_cast<size_t>(p - temppath);
+      if (dir_len == 0) {
+        strcpy(dirpath, ".");
+      } else {
+        memcpy(dirpath, temppath, dir_len);
+        dirpath[dir_len] = '\0';
+      }
+      list_dir = true;
     }
   }
 
-  if (stat(temppath, &st) < 0) {
-    if (*p == '\0') {
-      return false;
+  if (!list_dir) {
+    if (stat(temppath, &st) == 0) {
+      const char* name = (p != nullptr && p[1] != '\0') ? p + 1 : temppath;
+      out->push_back({name, dir_entry_size(&st), static_cast<LPC_INT>(st.st_mtime)});
+      return true;
     }
-    if (p != temppath) {
+    if (p != nullptr && p != temppath) {
       strcpy(regexppath, p + 1);
-      *p = '\0';
+      size_t const dir_len = static_cast<size_t>(p - temppath);
+      memcpy(dirpath, temppath, dir_len);
+      dirpath[dir_len] = '\0';
     } else {
-      strcpy(regexppath, p);
-      strcpy(temppath, ".");
+      strcpy(regexppath, temppath);
+      strcpy(dirpath, ".");
     }
     do_match = 1;
-  } else if (*p != '\0' && strcmp(temppath, ".") != 0) {
-    if (*p == '/' && *(p + 1) != '\0') {
-      p++;
-    }
-    out->push_back({p, dir_entry_size(&st), static_cast<LPC_INT>(st.st_mtime)});
-    return true;
   }
-  if ((dirp = opendir(temppath)) == nullptr) {
+  if ((dirp = opendir(dirpath)) == nullptr) {
     return false;
   }
-  endtemp = temppath + strlen(temppath);
+#ifdef _WIN32
+  char* endtemp = dirpath + strlen(dirpath);
 
   // Append '/' only if it fits (leaving room for the terminator); the
   // directory path can be up to MAX_FNAME_SIZE+MAX_PATH_LEN long.
-  if ((size_t)(endtemp - temppath) + 2 <= sizeof(temppath)) {
+  if ((size_t)(endtemp - dirpath) + 2 <= sizeof(dirpath)) {
     *endtemp++ = '/';
     *endtemp = '\0';
   }
+#endif
 
   for (de = readdir(dirp); de && count < max_entries; de = readdir(dirp)) {
     namelen = strlen(de->d_name);
@@ -198,20 +209,23 @@ bool scan_dir(const char* path, int flags, int max_entries, std::vector<DirEntry
       continue;
     }
     if (flags == -1) {
-      /*
-       * We'll have to .... sigh.... stat() the file to get some add'tl
-       * info.
-       */
-      size_t const avail = sizeof(temppath) - (size_t)(endtemp - temppath);
+#ifndef _WIN32
+      int const dfd = dirfd(dirp);
+      if (dfd < 0 || fstatat(dfd, de->d_name, &st, 0) != 0) {
+        memset(&st, 0, sizeof(st));
+      }
+#else
+      size_t const avail = sizeof(dirpath) - (size_t)(endtemp - dirpath);
       if (namelen < avail) {
         memcpy(endtemp, de->d_name, namelen + 1);
-        if (stat(temppath, &st) != 0) {
+        if (stat(dirpath, &st) != 0) {
           memset(&st, 0, sizeof(st));
         }
       } else {
         // Combined path too long to form; can't stat it, report zeroed info.
         memset(&st, 0, sizeof(st));
       }
+#endif
     }
     out->push_back({std::string(de->d_name, namelen), dir_entry_size(&st),
                     static_cast<LPC_INT>(st.st_mtime)});
@@ -355,7 +369,7 @@ int write_file(const char* file, const char* str, int flags) {
  * start/lines (and the offsets/lengths of read_bytes/write_bytes below) are
  * LPC ints: narrowing them to int would wrap 0x100000002 back to line 2.
  */
-char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
+char* read_file(const char* file, LPC_INT start, LPC_INT lines, size_t* out_len) {
   const auto read_file_max_size = static_cast<int>(
       std::clamp<LPC_INT>(CONFIG_INT(__MAX_READ_FILE_SIZE__), 0, INT_MAX / 2));
 
@@ -385,24 +399,35 @@ char* read_file(const char* file, LPC_INT start, LPC_INT lines) {
   }
 
   const char* why = nullptr;
-  const char* text =
-      read_file_text(real_filev->u.string, start, lines, read_file_max_size, the_buff, &why);
+  size_t text_len = 0;
+  const char* text = read_file_text(real_filev->u.string, start, lines, read_file_max_size,
+                                    the_buff, &text_len, &why);
   if (!text) {
     debug(file, "read_file: %s: %s.\n", why, file);
     return nullptr;
   }
-  return string_copy(text, "read_file: result");
+  size_t const max_str =
+      static_cast<size_t>(std::max<LPC_INT>(CONFIG_INT(__MAX_STRING_LENGTH__), 0));
+  size_t const copy_len = std::min(text_len, max_str);
+  char* res = new_string(copy_len, "read_file: result");
+  memcpy(res, text, copy_len);
+  res[copy_len] = '\0';
+  if (out_len) {
+    *out_len = copy_len;
+  }
+  return res;
 }
 
 /*
  * read_file()'s file work, shared with async_read_file() so both return the
  * same text. `real_file` has been through check_valid_path(); `buff` holds
  * 2 * max_size + 1 bytes. Returns the NUL-terminated text, which lies inside
- * `buff`, or nullptr with *why saying what went wrong. Touches no LPC state,
- * so a worker thread may run it on a buffer of its own.
+ * `buff` (with its length stored in *out_len if non-null), or nullptr with
+ * *why saying what went wrong. Touches no LPC state, so a worker thread may
+ * run it on a buffer of its own.
  */
 const char* read_file_text(const char* real_file, LPC_INT start, LPC_INT lines, int max_size,
-                           char* buff, const char** why) {
+                           char* buff, size_t* out_len, const char** why) {
   if (max_size < 0) {
     *why = "invalid max size";
     return nullptr;
@@ -429,6 +454,9 @@ const char* read_file_text(const char* real_file, LPC_INT start, LPC_INT lines, 
     if (fs::is_empty(fs_real_file)) {
       /* zero length file */
       the_buff[0] = '\0';
+      if (out_len) {
+        *out_len = 0;
+      }
       return the_buff;
     }
 
@@ -543,6 +571,7 @@ const char* read_file_text(const char* real_file, LPC_INT start, LPC_INT lines, 
 
   *ptr_end = '\0';
 
+  size_t len;
   if (strchr(ptr_start, '\r') != nullptr) {
     // Deal with CRLF: drop the '\r' of each "\r\n", in place.
     char* out = const_cast<char*>(ptr_start);
@@ -553,6 +582,12 @@ const char* read_file_text(const char* real_file, LPC_INT start, LPC_INT lines, 
       *out++ = *in;
     }
     *out = '\0';
+    len = static_cast<size_t>(out - ptr_start);
+  } else {
+    len = strnlen(ptr_start, static_cast<size_t>(ptr_end - ptr_start));
+  }
+  if (out_len) {
+    *out_len = len;
   }
   return ptr_start;
 }

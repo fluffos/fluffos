@@ -301,12 +301,13 @@ void* read_file_thread(struct Request* req) {
     return nullptr;
   }
   const char* why = nullptr;
-  const char* text =
-      read_file_text(req->path.c_str(), req->start, req->lines, req->max_size, buf.get(), &why);
+  size_t text_len = 0;
+  const char* text = read_file_text(req->path.c_str(), req->start, req->lines, req->max_size,
+                                    buf.get(), &text_len, &why);
   if (text) {
     /* Keep the text only: the request waits for the main thread to deliver
        it, and many finished reads each holding a whole buffer add up. */
-    req->data.assign(text);
+    req->data.assign(text, text_len);
     req->ret = 0;
   } else {
     req->data.clear();
