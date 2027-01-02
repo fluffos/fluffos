@@ -12,6 +12,8 @@
 // event delivery, then resume), so it is declared with an EXIT LATCH: the
 // run's recap waits for it and its checks are counted like any other.
 
+#include <file.h>
+
 #ifdef __PACKAGE_ASYNC__
 void classic_cb(mixed res) { /* classic form still works */ }
 
@@ -28,7 +30,7 @@ async void run_native() {
   ASSERT(arrayp(d));
   ASSERT(sizeof(d) > 0);
 
-  await async_write("/data/apw_test.txt", "payload\n", 1);
+  await async_write("/data/apw_test.txt", "payload\n", WRITE_OVERWRITE);
   ASSERT_EQ("payload\n", read_file("/data/apw_test.txt"));
   rm("/data/apw_test.txt");
 
@@ -37,6 +39,13 @@ async void run_native() {
   err = acatch(await async_read("/no/such/file/anywhere"));
   ASSERT(intp(err));
   ASSERT(err < 0);
+
+  // async_write: 0 from acatch on success, -1 when the file can't be opened
+  err = acatch(await async_write("/data/apw_test.txt", "payload\n", WRITE_OVERWRITE));
+  ASSERT_EQ(0, err);
+  rm("/data/apw_test.txt");
+  err = acatch(await async_write("/no/such/dir/file", "payload\n", WRITE_OVERWRITE));
+  ASSERT_EQ(-1, err);
 
   RELEASE_LATCH("async package promise form");
 }
